@@ -1,0 +1,69 @@
+name: Pinned Forge
+description: Install the verified Forge backend and prefetch locked Rust inputs.
+inputs:
+  target:
+    description: Cargo target. Defaults to the runner's native target.
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Set up Forge v0.2.2 and Rust 1.100.1
+      shell: bash
+      env:
+        BUILD_TARGET: ${{ inputs.target }}
+      run: |
+        set -euo pipefail
+        version=v0.2.2
+        toolchain=1.100.1
+        case "$RUNNER_OS:$RUNNER_ARCH" in
+          Linux:X64)
+            host=x86_64-unknown-linux-gnu
+            checksum=a92491827e2e86e78f88b8476c1823f5c2b3e44f337a26683eaa8546c506c358
+            ;;
+          macOS:ARM64)
+            host=aarch64-apple-darwin
+            checksum=a1146d2c02e5be25e2da72801b16ed3f1f28d2fed60d528f31269cdfc5b47e7d
+            ;;
+          Windows:X64)
+            host=x86_64-pc-windows-msvc
+            checksum=498938fe0ee80a2b966e993ce7a3a8f0b3a6944fc045124add14e7521526d3b1
+            ;;
+          *) echo "::error::No pinned Forge distribution for $RUNNER_OS/$RUNNER_ARCH"; exit 1 ;;
+        esac
+        archive="forge-$version-$host.tar.gz"
+        temp_directory="$RUNNER_TEMP"
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          temp_directory=$(cygpath -u "$temp_directory")
+        fi
+        directory=$(mktemp -d "$temp_directory/utilitycss-forge.XXXXXXXX")
+        curl -qfsSL --proto '=https' --retry 2 --max-time 120 \
+          "https://github.com/0xtlt/forge/releases/download/$version/$archive" -o "$directory/$archive"
+        if command -v sha256sum > /dev/null; then
+          verifier=(sha256sum --check)
+        else
+          verifier=(shasum -a 256 --check)
+        fi
+        (cd "$directory" && printf '%s  %s\n' "$checksum" "$archive" | "${verifier[@]}")
+        tar -xzf "$directory/$archive" -C "$directory"
+        executable="$directory/bin/forge"
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          executable="$executable.exe"
+        fi
+        "$executable" --forge-version
+        rustup toolchain install "$toolchain" --profile minimal --component clippy --component rustfmt
+        target=${BUILD_TARGET:-$host}
+        rustup target add --toolchain "$toolchain" "$target"
+        cargo "+$toolchain" fetch --locked --target "$target"
+        bin_directory="$directory/bin"
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          executable=$(cygpath -w "$executable")
+          bin_directory=$(cygpath -w "$bin_directory")
+        fi
+        echo "$bin_directory" >> "$GITHUB_PATH"
+        {
+          echo "RUSTUP_TOOLCHAIN=$toolchain"
+          echo "UTILITYCSS_FORGE=$executable"
+          echo "FORGE_NO_LLVM_FALLBACK=1"
+          echo "FORGE_OFFLINE=1"
+          echo "FORGE_NATIVE_CACHE=0"
+        } >> "$GITHUB_ENV"

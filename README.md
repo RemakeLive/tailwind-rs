@@ -28,7 +28,7 @@ for a local checkout until a 1.0 release.
 ### Clone and install JavaScript workspaces
 
 ```bash
-git clone https://github.com/nglmercer/tailwind-rs.git
+git clone https://github.com/RemakeLive/tailwind-rs.git
 cd tailwind-rs
 npm install
 ```

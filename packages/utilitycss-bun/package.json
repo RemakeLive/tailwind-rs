@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Bun bundler and fullstack adapter for utilitycss.",
   "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/nglmercer/tailwind-rs",
+  "repository": "https://github.com/RemakeLive/tailwind-rs",
   "type": "module",
   "engines": {
     "bun": ">=1.4.0"

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Thin Node.js adapter for the utilitycss native compiler binding.",
   "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/nglmercer/tailwind-rs",
+  "repository": "https://github.com/RemakeLive/tailwind-rs",
   "type": "module",
   "engines": {
     "node": ">=20.0.0"

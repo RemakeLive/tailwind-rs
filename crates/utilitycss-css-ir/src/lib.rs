@@ -801,13 +801,13 @@ fn scope_complex_selector(scope: &str, selector: &str) -> String {
                         // contributed (for example an id inside a nested & list) survives.
                         return format!("{scope} :is({original}):not(*)");
                     }
-                    (Some(c), None) if c == '>' => {
+                    (Some('>'), None) => {
                         folded = Some(scope.to_owned());
                         rest = &rest[cut..];
                         consumed = true;
                         break;
                     }
-                    (Some(c), Some(_)) if c == '>' => {
+                    (Some('>'), Some(_)) => {
                         rest = &rest[cut..];
                         consumed = true;
                         break;

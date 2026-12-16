@@ -34,7 +34,7 @@ export function AppShell({ activeCategory, searchQuery, searchResultCount, onCat
           </a>
           <div className="docs-header-actions">
             <ComponentSearch value={searchQuery} onChange={onSearchChange} resultCount={searchResultCount} />
-            <a className="docs-header-link" href="https://github.com/nglmercer/tailwind-rs" target="_blank" rel="noreferrer">GitHub</a>
+            <a className="docs-header-link" href="https://github.com/RemakeLive/tailwind-rs" target="_blank" rel="noreferrer">GitHub</a>
             <span className="docs-header-count">{catalog.length} components</span>
           </div>
         </div>
