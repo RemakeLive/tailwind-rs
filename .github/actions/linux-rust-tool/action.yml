@@ -1,0 +1,48 @@
+name: Verified Linux Rust utility
+description: Install a pinned upstream Linux x64 utility without recompiling it.
+inputs:
+  tool:
+    description: cargo-audit, cargo-deny, or wasm-bindgen.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Verify and install tool
+      shell: bash
+      env:
+        TOOL: ${{ inputs.tool }}
+      run: |
+        set -euo pipefail
+        case "$TOOL" in
+          cargo-audit)
+            repository=rustsec/rustsec
+            tag=cargo-audit/v0.23.0
+            archive=cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz
+            checksum=4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+            ;;
+          cargo-deny)
+            repository=EmbarkStudios/cargo-deny
+            tag=0.22.3
+            archive=cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+            checksum=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+            ;;
+          wasm-bindgen)
+            repository=wasm-bindgen/wasm-bindgen
+            tag=0.2.127
+            archive=wasm-bindgen-0.2.127-x86_64-unknown-linux-musl.tar.gz
+            checksum=61d4a7dc85acfa0d2354ccc0b8361928c7e52a746d17f28ebaa795ed3dc1614a
+            ;;
+          *) echo "::error::Unrecognized Linux Rust utility"; exit 1 ;;
+        esac
+        directory=$(mktemp -d "$RUNNER_TEMP/utilitycss-tool.XXXXXXXX")
+        cd "$directory"
+        curl -qfsSL --proto '=https' --retry 2 --max-time 120 \
+          "https://github.com/$repository/releases/download/$tag/$archive" -o "$archive"
+        printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c -
+        tar -xzf "$archive"
+        executable=$(find . -type f -name "$TOOL" -print -quit)
+        test -n "$executable"
+        mkdir bin
+        install -m 0755 "$executable" "bin/$TOOL"
+        "bin/$TOOL" --version
+        echo "$directory/bin" >> "$GITHUB_PATH"

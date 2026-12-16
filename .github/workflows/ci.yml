@@ -31,14 +31,16 @@ jobs:
         # Sibling crates are versioned together but are not published yet. Workspace tests and
         # Clippy provide compilation coverage; package here validates manifests and tarballs.
         run: cargo package --allow-dirty --workspace --no-verify
+      - uses: ./.github/actions/linux-rust-tool
+        with:
+          tool: cargo-audit
       - name: Audit Rust dependencies
-        run: |
-          cargo install cargo-audit --locked
-          cargo audit
+        run: cargo audit
+      - uses: ./.github/actions/linux-rust-tool
+        with:
+          tool: cargo-deny
       - name: Check dependency policy and licenses
-        run: |
-          cargo install cargo-deny --locked
-          cargo deny check
+        run: cargo deny --locked check
 
   rust-msrv:
     name: Rust 1.88 MSRV
@@ -94,6 +96,12 @@ jobs:
         run: bun run build:native
       - name: Build JavaScript adapters
         run: bun run build
+      - name: Cache Bun package downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('examples/bun/bun.lock') }}
+          restore-keys: bun-downloads-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Install Bun example dependencies
         run: bun install --cwd examples/bun --frozen-lockfile
       - name: Typecheck Bun example
@@ -123,8 +131,9 @@ jobs:
           CARGO_PROFILE_RELEASE_PANIC: abort
         run: forge build --locked --no-store -p utilitycss-wasm --release --target wasm32-unknown-unknown
       - run: npm run build --workspace=@utilitycss/wasm
-      - name: Install matching wasm-bindgen CLI
-        run: cargo install wasm-bindgen-cli --version 0.2.127 --locked
+      - uses: ./.github/actions/linux-rust-tool
+        with:
+          tool: wasm-bindgen
       - name: Generate JavaScript WASM bindings
         run: |
           wasm-bindgen target/wasm32-unknown-unknown/release/utilitycss_wasm.wasm \
@@ -163,7 +172,7 @@ jobs:
           cache: npm
       - uses: ./.github/actions/forge
         with:
-          target: ${{ matrix.target }}
+          target: ${{ matrix.target == 'x86_64-apple-darwin' && matrix.target || '' }}
       - name: Install LLVM linker (Windows)
         # .cargo/config.toml selects `lld-link` for MSVC targets; the
         # windows-latest image does not ship it, so install LLVM explicitly.
