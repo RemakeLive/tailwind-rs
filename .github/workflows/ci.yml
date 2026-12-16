@@ -120,7 +120,7 @@ jobs:
       - run: npm ci
       - name: Build Rust WASM crate
         env:
-          RUSTFLAGS: '-Cpanic=abort'
+          CARGO_PROFILE_RELEASE_PANIC: abort
         run: forge build --locked --no-store -p utilitycss-wasm --release --target wasm32-unknown-unknown
       - run: npm run build --workspace=@utilitycss/wasm
       - name: Install matching wasm-bindgen CLI
@@ -148,19 +148,22 @@ jobs:
             os: macos-15
             target: aarch64-apple-darwin
           - name: macOS x64
-            os: macos-15-intel
+            os: macos-15
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Enable Intel Node smoke tests on Apple Silicon
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
+          architecture: ${{ matrix.target == 'x86_64-apple-darwin' && 'x64' || '' }}
           cache: npm
       - uses: ./.github/actions/forge
-        if: matrix.target != 'x86_64-apple-darwin'
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
-        if: matrix.target == 'x86_64-apple-darwin' # Forge has no Intel macOS host distribution.
+        with:
+          target: ${{ matrix.target }}
       - name: Install LLVM linker (Windows)
         # .cargo/config.toml selects `lld-link` for MSVC targets; the
         # windows-latest image does not ship it, so install LLVM explicitly.
@@ -172,7 +175,7 @@ jobs:
         run: npm ci
       - name: Build native target
         env:
-          CARGO: ${{ env.UTILITYCSS_FORGE || 'cargo' }}
+          CARGO: ${{ env.UTILITYCSS_FORGE }}
         run: npm run build:native --workspace=@utilitycss/napi -- --target ${{ matrix.target }}
       - name: Build Node adapter
         run: npm run build --workspace=@utilitycss/node
