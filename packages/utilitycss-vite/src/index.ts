@@ -1,3 +1,6 @@
+import { readFile, readdir } from "node:fs/promises";
+import { resolve } from "node:path";
+
 import {
   createCompiler,
   type Compiler,
@@ -54,6 +57,9 @@ export interface ViteTransformResult {
 /** The subset of the Vite plugin contract implemented here. */
 export interface UtilityCssVitePlugin {
   readonly name: "utilitycss";
+  readonly enforce: "pre";
+  configResolved(config: { root: string; publicDir: string | false; build: { outDir: string } }): void;
+  buildStart(this: { addWatchFile(file: string): void }): Promise<void>;
   resolveId(id: string): string | undefined;
   load(id: string): string | undefined;
   transform(this: VitePluginContext, code: string, id: string): Promise<ViteTransformResult | null>;
@@ -73,6 +79,10 @@ export function utilitycss(options: ViteOptions = {}): UtilityCssVitePlugin {
   const virtualModuleId = options.virtualModuleId ?? "virtual:utilitycss.css";
   const resolvedVirtualId = `\0${virtualModuleId}`;
   const include = options.include ?? [/\.(?:html?|astro|(?:m|c)?jsx?|(?:m|c)?tsx?|vue|svelte)$/i];
+
+  let root = "";
+  let excludedDirectories = new Set<string>();
+  let vueSources = new Set<string>();
 
   const isCss = (id: string): boolean => /\.css(?:$|[?#])/i.test(id);
 
@@ -106,6 +116,34 @@ export function utilitycss(options: ViteOptions = {}): UtilityCssVitePlugin {
 
   return {
     name: "utilitycss",
+    enforce: "pre",
+    configResolved(config): void {
+      root = config.root;
+      excludedDirectories = new Set([resolve(root, config.build.outDir)]);
+      if (config.publicDir) {
+        excludedDirectories.add(resolve(root, config.publicDir));
+      }
+    },
+    async buildStart(): Promise<void> {
+      if (!root) {
+        return;
+      }
+      const nextVueSources = new Set<string>();
+      for await (const file of vueFiles(root, excludedDirectories)) {
+        if (shouldInclude(file)) {
+          const id = normalizeModuleId(file);
+          compiler.updateSource(id, await readFile(file, "utf8"), id);
+          nextVueSources.add(id);
+          this.addWatchFile(file);
+        }
+      }
+      for (const id of vueSources) {
+        if (!nextVueSources.has(id)) {
+          compiler.removeSource(id);
+        }
+      }
+      vueSources = nextVueSources;
+    },
     resolveId(id: string): string | undefined {
       return id === virtualModuleId ? resolvedVirtualId : undefined;
     },
@@ -134,7 +172,8 @@ export function utilitycss(options: ViteOptions = {}): UtilityCssVitePlugin {
         reportDiagnostics(result.diagnostics, this);
         return { code: result.css, map: null };
       }
-      if (shouldInclude(normalizedId)) {
+      // Vue submodules contain compiled JavaScript and share the SFC's normalized ID.
+      if (shouldInclude(normalizedId) && !(/\.vue$/i.test(normalizedId) && /[?#]/.test(id))) {
         compiler.updateSource(normalizedId, code, normalizedId);
         reportDiagnostics(compiler.build().diagnostics, this);
       }
@@ -170,6 +209,19 @@ export function utilitycss(options: ViteOptions = {}): UtilityCssVitePlugin {
       }
     }
   };
+}
+
+async function* vueFiles(root: string, excluded: ReadonlySet<string>): AsyncGenerator<string> {
+  const entries = await readdir(root, { withFileTypes: true });
+  entries.sort((left, right) => left.name < right.name ? -1 : left.name === right.name ? 0 : 1);
+  for (const entry of entries) {
+    const path = resolve(root, entry.name);
+    if (entry.isDirectory() && !entry.name.startsWith(".") && entry.name !== "node_modules" && !excluded.has(path)) {
+      yield* vueFiles(path, excluded);
+    } else if (entry.isFile() && /\.vue$/i.test(entry.name)) {
+      yield path;
+    }
+  }
 }
 
 function normalizeModuleId(id: string): string {
