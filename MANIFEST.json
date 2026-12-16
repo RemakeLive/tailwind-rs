@@ -12,7 +12,7 @@
       "MANIFEST.json"
     ]
   },
-  "file_count": 280,
+  "file_count": 281,
   "files": [
     ".cargo/config.toml",
     ".gitattributes",
@@ -84,6 +84,7 @@
     "crates/utilitycss-stylesheet/tests/apply_fixtures.rs",
     "crates/utilitycss-swc/Cargo.toml",
     "crates/utilitycss-swc/src/lib.rs",
+    "crates/utilitycss-swc/src/vue.rs",
     "crates/utilitycss-syntax/Cargo.toml",
     "crates/utilitycss-syntax/src/lib.rs",
     "crates/utilitycss-theme/Cargo.toml",

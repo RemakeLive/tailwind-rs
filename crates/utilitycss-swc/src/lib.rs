@@ -7,6 +7,10 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod vue;
+
+pub use vue::vue_class_literal_ranges;
+
 use std::{collections::BTreeSet, fmt};
 
 use swc_common::{sync::Lrc, BytePos, FileName, SourceMap, Span as SwcSpan, Spanned};

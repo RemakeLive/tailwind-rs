@@ -17,6 +17,7 @@ fn main() {
     benchmark_spans(ITERATIONS);
     benchmark_scan_and_parse(ITERATIONS);
     benchmark_static_extraction(ITERATIONS / 100);
+    benchmark_vue_bindings(ITERATIONS / 100);
     benchmark_swc_extraction(ITERATIONS / 10);
     benchmark_compiler(ITERATIONS / 100);
     benchmark_introspection(ITERATIONS / 100);
@@ -42,6 +43,27 @@ fn benchmark_static_extraction(iterations: u32) {
     }
     println!(
         "static extraction: {iterations} iterations over 2,000 attributes/comments in {:?} (candidates={extracted})",
+        started.elapsed()
+    );
+}
+
+fn benchmark_vue_bindings(iterations: u32) {
+    let source = r#"
+<script lang="ts" setup>
+const layout = 'flex gap-4';
+const tabClass = (active: boolean) => active ? 'bg-red-500' : 'bg-transparent';
+</script>
+<template><button :class="[layout, tabClass(active)]" /></template>
+"#;
+    let started = Instant::now();
+    let mut extracted = 0;
+    for _ in 0..iterations {
+        extracted += extract_for_framework(black_box(source), Framework::Vue)
+            .expect("benchmark fixture fits")
+            .len();
+    }
+    println!(
+        "Vue binding extraction: {iterations} iterations in {:?} (candidates={extracted})",
         started.elapsed()
     );
 }
