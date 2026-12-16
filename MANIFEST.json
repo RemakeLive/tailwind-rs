@@ -12,11 +12,12 @@
       "MANIFEST.json"
     ]
   },
-  "file_count": 278,
+  "file_count": 279,
   "files": [
     ".cargo/config.toml",
     ".gitattributes",
     ".github/SECURITY.md",
+    ".github/actions/forge/action.yml",
     ".github/workflows/ci.yml",
     ".gitignore",
     "AGENTS.md",

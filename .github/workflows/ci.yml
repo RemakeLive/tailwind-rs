@@ -119,6 +119,8 @@ jobs:
           target: wasm32-unknown-unknown
       - run: npm ci
       - name: Build Rust WASM crate
+        env:
+          RUSTFLAGS: '-Cpanic=abort'
         run: forge build --locked --no-store -p utilitycss-wasm --release --target wasm32-unknown-unknown
       - run: npm run build --workspace=@utilitycss/wasm
       - name: Install matching wasm-bindgen CLI

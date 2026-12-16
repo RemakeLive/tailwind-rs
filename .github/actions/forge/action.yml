@@ -38,10 +38,10 @@ runs:
         directory=$(mktemp -d "$temp_directory/utilitycss-forge.XXXXXXXX")
         curl -qfsSL --proto '=https' --retry 2 --max-time 120 \
           "https://github.com/0xtlt/forge/releases/download/$version/$archive" -o "$directory/$archive"
-        if command -v sha256sum > /dev/null; then
-          verifier=(sha256sum --check)
+        if [[ "$RUNNER_OS" == macOS ]]; then
+          verifier=(shasum -a 256 -c)
         else
-          verifier=(shasum -a 256 --check)
+          verifier=(sha256sum -c)
         fi
         (cd "$directory" && printf '%s  %s\n' "$checksum" "$archive" | "${verifier[@]}")
         tar -xzf "$directory/$archive" -C "$directory"
@@ -58,6 +58,7 @@ runs:
         if [[ "$RUNNER_OS" == Windows ]]; then
           executable=$(cygpath -w "$executable")
           bin_directory=$(cygpath -w "$bin_directory")
+          echo "FORGE_EXPERIMENTAL_WINDOWS=1" >> "$GITHUB_ENV"
         fi
         echo "$bin_directory" >> "$GITHUB_PATH"
         {
