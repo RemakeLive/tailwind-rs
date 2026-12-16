@@ -14,15 +14,15 @@ use std::{
 use serde::Serialize;
 use utilitycss_css_ir::{CssDeclaration, CssDocument, CssRule, CssSerializationMode, OrderKey};
 use utilitycss_diagnostics::{Diagnostic, DiagnosticBag, DiagnosticCode, Severity};
-use utilitycss_scanner::{ExtractionMode, scan_checked};
+use utilitycss_scanner::{scan_checked, ExtractionMode};
+use utilitycss_span::{validate_source_len, SourceSizeError};
 use utilitycss_span::{SourceId, Span};
-use utilitycss_span::{SourceSizeError, validate_source_len};
-use utilitycss_syntax::{CandidateAstOwned, GRAMMAR_VERSION, parse, selector_subject_end};
+use utilitycss_syntax::{parse, selector_subject_end, CandidateAstOwned, GRAMMAR_VERSION};
 use utilitycss_theme::Theme;
-use utilitycss_utilities::{ResolvedUtility, UtilityErrorKind, UtilityRegistry, resolve};
+use utilitycss_utilities::{resolve, ResolvedUtility, UtilityErrorKind, UtilityRegistry};
 use utilitycss_variants::{
-    VariantRegistry, apply, container_width_constraint_ordering, ordered_theme_breakpoints,
-    validate_selector, width_variant_ordering,
+    apply, container_width_constraint_ordering, ordered_theme_breakpoints, validate_selector,
+    width_variant_ordering, VariantRegistry,
 };
 
 pub use utilitycss_css_ir::{BrowserSupportReport, BrowserTarget, CssFeature};
@@ -3383,9 +3383,10 @@ mod tests {
         let compiler = Compiler::new(CompilerConfig::new());
         let explanation = compiler.explain(ExplainRequest::new("container!"));
 
-        assert!(
-            explanation.css.as_deref().is_some_and(|css| css.contains("max-width:640px!important"))
-        );
+        assert!(explanation
+            .css
+            .as_deref()
+            .is_some_and(|css| css.contains("max-width:640px!important")));
     }
 
     #[test]
@@ -3510,14 +3511,12 @@ mod tests {
             ))
             .expect("source ID is valid");
 
-        assert!(
-            compiler
-                .build()
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| diagnostic.code().as_str() == "browser.unsupported-feature"
-                    && diagnostic.message().contains("cascade-layers"))
-        );
+        assert!(compiler
+            .build()
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code().as_str() == "browser.unsupported-feature"
+                && diagnostic.message().contains("cascade-layers")));
     }
 
     #[test]
@@ -3534,14 +3533,12 @@ mod tests {
             ))
             .expect("source ID is valid");
 
-        assert!(
-            compiler
-                .build()
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| diagnostic.code().as_str() == "browser.unsupported-feature"
-                    && diagnostic.message().contains("container-units"))
-        );
+        assert!(compiler
+            .build()
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code().as_str() == "browser.unsupported-feature"
+                && diagnostic.message().contains("container-units")));
     }
 
     #[test]
@@ -3893,14 +3890,14 @@ mod tests {
             .filter_map(|rule| rule.declarations())
             .flatten()
             .collect::<Vec<_>>();
-        assert!(
-            declarations.iter().any(|declaration| declaration.property() == "border-top-width"
-                && declaration.value() == "1px")
-        );
-        assert!(
-            declarations.iter().any(|declaration| declaration.property() == "margin-left"
-                && declaration.value() == "auto")
-        );
+        assert!(declarations
+            .iter()
+            .any(|declaration| declaration.property() == "border-top-width"
+                && declaration.value() == "1px"));
+        assert!(declarations
+            .iter()
+            .any(|declaration| declaration.property() == "margin-left"
+                && declaration.value() == "auto"));
         assert!(
             declarations
                 .iter()
@@ -3965,15 +3962,14 @@ mod tests {
         }));
 
         let manifest = compiler.capability_manifest();
-        assert!(
-            manifest.utilities.iter().any(|utility| utility.names.iter().any(|name| name == "p"))
-        );
-        assert!(
-            manifest
-                .variants
-                .iter()
-                .any(|variant| variant.names.iter().any(|name| name == "hover"))
-        );
+        assert!(manifest
+            .utilities
+            .iter()
+            .any(|utility| utility.names.iter().any(|name| name == "p")));
+        assert!(manifest
+            .variants
+            .iter()
+            .any(|variant| variant.names.iter().any(|name| name == "hover")));
         assert!(compiler.capability_manifest_json().contains("grammar_version"));
     }
 
@@ -3993,11 +3989,9 @@ mod tests {
             "#/$defs/modifierKind"
         );
         assert_eq!(schema["$defs"]["valueSchema"]["properties"]["allowed_values"]["type"], "array");
-        assert!(
-            schema["required"]
-                .as_array()
-                .is_some_and(|fields| { fields.iter().any(|field| field == "browser_target") })
-        );
+        assert!(schema["required"]
+            .as_array()
+            .is_some_and(|fields| { fields.iter().any(|field| field == "browser_target") }));
     }
 
     #[test]
@@ -4015,12 +4009,10 @@ mod tests {
         assert_eq!(output.css().matches(".p-4{").count(), 1);
         assert!(output.css().contains("url('/image with space.png')"));
         assert!(output.css().contains(".hover\\:bg-red-500:hover{"));
-        assert!(
-            output
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| diagnostic.code().as_str() == "syntax.empty-arbitrary-value")
-        );
+        assert!(output
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code().as_str() == "syntax.empty-arbitrary-value"));
         assert_eq!(compiler.source_count(), 0);
     }
 
@@ -4053,13 +4045,11 @@ mod tests {
             Compiler::new(CompilerConfig::new().with_browser_target(BrowserTarget::Safari15));
         let explanation = compiler.explain_candidate("min-[100dvh]:p-4");
 
-        assert!(
-            explanation
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == "browser.unsupported-feature"
-                    && diagnostic.message.contains("viewport-unit-variants"))
-        );
+        assert!(explanation
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "browser.unsupported-feature"
+                && diagnostic.message.contains("viewport-unit-variants")));
     }
 
     #[test]
@@ -4068,13 +4058,11 @@ mod tests {
             Compiler::new(CompilerConfig::new().with_browser_target(BrowserTarget::Safari15));
         let explanation = compiler.explain_candidate("[@supports(not(height:100dvh))]:p-4");
 
-        assert!(
-            !explanation
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == "browser.unsupported-feature"
-                    && diagnostic.message.contains("viewport-unit-variants"))
-        );
+        assert!(!explanation
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "browser.unsupported-feature"
+                && diagnostic.message.contains("viewport-unit-variants")));
     }
 
     #[test]
@@ -4192,12 +4180,10 @@ mod tests {
         let output = compiler.build();
 
         assert_eq!(output.diagnostics().len(), 2);
-        assert!(
-            output
-                .diagnostics()
-                .iter()
-                .all(|diagnostic| diagnostic.code().as_str() == "utility.missing-value")
-        );
+        assert!(output
+            .diagnostics()
+            .iter()
+            .all(|diagnostic| diagnostic.code().as_str() == "utility.missing-value"));
     }
 
     #[test]

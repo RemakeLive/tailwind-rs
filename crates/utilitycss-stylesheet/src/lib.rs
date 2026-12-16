@@ -11,11 +11,11 @@ use std::{error::Error, fmt};
 
 use cssparser::{Parser, ParserInput};
 use utilitycss_compiler::{
-    ApplyCandidate, Compiler, CompositionInput, composable_custom_property_reset_rule_with_contain,
+    composable_custom_property_reset_rule_with_contain, ApplyCandidate, Compiler, CompositionInput,
 };
 use utilitycss_css_ir::{CssDeclaration, CssDocument, CssRule, CssSerializationMode, OrderKey};
 use utilitycss_diagnostics::{Diagnostic, DiagnosticCode};
-use utilitycss_span::{SourceId, Span, validate_source_len};
+use utilitycss_span::{validate_source_len, SourceId, Span};
 
 /// Source content supplied to the stylesheet transformer.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2485,7 +2485,7 @@ mod tests {
     use utilitycss_compiler::{BrowserTarget, Compiler, CompilerConfig};
     use utilitycss_span::{SourceId, Span};
 
-    use super::{SourceDirective, StylesheetInput, extract_build_directives, transform_stylesheet};
+    use super::{extract_build_directives, transform_stylesheet, SourceDirective, StylesheetInput};
 
     fn transform(css: &str) -> super::StylesheetOutput {
         let mut compiler = Compiler::new(CompilerConfig::new());
@@ -2862,12 +2862,10 @@ mod tests {
         let output = transform(".btn { ; } .x { @apply btn; }");
 
         // a degenerate body registers nothing, so `btn` stays an unknown utility
-        assert!(
-            output
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| diagnostic.code().as_str().contains("unknown"))
-        );
+        assert!(output
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code().as_str().contains("unknown")));
     }
 
     #[test]
@@ -2929,12 +2927,10 @@ mod tests {
         let output =
             transform("@media (min-width: 768px) { .btn { @apply flex; } } .x { @apply btn; }");
 
-        assert!(
-            output
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| diagnostic.code().as_str().contains("unknown"))
-        );
+        assert!(output
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code().as_str().contains("unknown")));
     }
 
     #[test]
@@ -2951,12 +2947,10 @@ mod tests {
             ".parent { @media (min-width: 1px) { .btn { color: red; } } } .x { @apply btn; }",
         );
 
-        assert!(
-            output
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| diagnostic.code().as_str().contains("unknown"))
-        );
+        assert!(output
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code().as_str().contains("unknown")));
     }
 
     #[test]
@@ -3009,12 +3003,10 @@ mod tests {
         chain.push_str(".x { @apply c13; }");
         let output = transform(&chain);
 
-        assert!(
-            output
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| diagnostic.code().as_str() == "apply.expansion-limit")
-        );
+        assert!(output
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code().as_str() == "apply.expansion-limit"));
     }
 
     #[test]
@@ -3138,11 +3130,10 @@ mod tests {
     fn important_apply_with_custom_classes_is_rejected() {
         let output = transform(".btn { @apply flex; } .x { @apply btn !important; }");
 
-        assert!(
-            output.diagnostics().iter().any(
-                |diagnostic| diagnostic.code().as_str() == "apply.unsupported-important-custom"
-            )
-        );
+        assert!(output
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code().as_str() == "apply.unsupported-important-custom"));
     }
 
     #[test]
@@ -3162,11 +3153,9 @@ mod tests {
         );
 
         assert!(output.diagnostics().is_empty());
-        assert!(
-            output
-                .css()
-                .contains("@media (prefers-color-scheme: dark){.item{background-color:#000;}}")
-        );
+        assert!(output
+            .css()
+            .contains("@media (prefers-color-scheme: dark){.item{background-color:#000;}}"));
         assert!(output.css().contains(".group:hover .item{color:#fff;}"));
         assert!(output.css().contains(".item[data-state=open]{padding:1rem;}"));
         assert!(output.css().contains(".item>*{border-radius:0.25rem;}"));
@@ -3251,12 +3240,10 @@ mod tests {
             StylesheetInput::new(SourceId::new("styles.css"), ".button { @apply translate-x-4; }"),
         );
 
-        assert!(
-            output
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| diagnostic.code().as_str() == "browser.unsupported-feature")
-        );
+        assert!(output
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code().as_str() == "browser.unsupported-feature"));
     }
 
     #[test]
@@ -3350,13 +3337,11 @@ mod tests {
         let output = transform(".card { @apply w-[calc(100% - 2rem); }");
 
         assert!(!output.diagnostics().is_empty());
-        assert!(
-            output
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| diagnostic.code().as_str() == "stylesheet.invalid-syntax"
-                    || diagnostic.code().as_str() == "apply.invalid-syntax")
-        );
+        assert!(output
+            .diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.code().as_str() == "stylesheet.invalid-syntax"
+                || diagnostic.code().as_str() == "apply.invalid-syntax"));
     }
 
     #[test]

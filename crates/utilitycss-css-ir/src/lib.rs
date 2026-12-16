@@ -1316,9 +1316,10 @@ mod tests {
             ".box",
             vec![CssDeclaration::new("width", "calc(100vw + 100vh)")],
         );
-        assert!(
-            classic_viewport_length.browser_support(BrowserTarget::Safari15).unsupported.is_empty()
-        );
+        assert!(classic_viewport_length
+            .browser_support(BrowserTarget::Safari15)
+            .unsupported
+            .is_empty());
 
         let viewport_length = CssRule::style(
             OrderKey::default(),
