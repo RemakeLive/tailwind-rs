@@ -216,6 +216,8 @@ jobs:
           merge-multiple: true
       - name: Build JavaScript adapters
         run: npm run build
+      - name: Copy native binaries into platform packages
+        run: npm exec --offline -- napi artifacts --cwd packages/utilitycss-napi --output-dir .
       - name: Assemble platform packages
         run: npm run prepare:release --workspace=@utilitycss/napi
       - name: Validate assembled package contents

@@ -47,11 +47,18 @@ Bindings/adapters that communicate through serialized data should expose a proto
 
 The native package uses N-API's platform-package layout. Each advertised target
 MUST be built in its native CI job. The CI workflow uploads those artifacts and
-assembles them in a separate packaging job. After all target artifacts are present,
-run `npm run prepare:release --workspace=@utilitycss/napi`; this copies binaries into
-the four `packages/utilitycss-napi/npm/*` packages and adds them as optional
-dependencies of the public `@utilitycss/napi` package. Publish those platform
-packages and the root package from the same immutable tag.
+assembles them in a separate packaging job. With all four native artifacts in
+`packages/utilitycss-napi`, run the same assembly locally:
+
+```sh
+npm exec --offline -- napi artifacts --cwd packages/utilitycss-napi --output-dir .
+npm run prepare:release --workspace=@utilitycss/napi
+```
+
+The first command copies the binaries into the platform packages. The second
+updates the optional dependencies in the root package and validates the package
+layout. CI uploads the prepared npm tarballs and their SHA-256 checksums.
+Publish the verified packages from the same immutable GitHub tag.
 
 Before publishing, run `cargo package --allow-dirty --workspace`,
 `npm run validate:packages`, `npm run smoke:packed-node`, and `npm run smoke:packed-bun` in a clean
