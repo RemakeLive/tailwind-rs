@@ -267,22 +267,61 @@ fn contains_ordered_range(
 }
 
 fn vue_ranges(source: &str) -> Vec<Range<usize>> {
-    let regex = vue_class_binding_regex();
-    regex
-        .captures_iter(source)
-        .flat_map(|captures| {
-            let whole = captures.get(0)?;
-            let value_start = whole.end();
+    let bindings = vue_class_binding_regex()
+        .find_iter(source)
+        .filter_map(|binding| {
+            let value_start = binding.end();
             let quote = source.as_bytes().get(value_start).copied()?;
             if !matches!(quote, b'\'' | b'"') {
                 return None;
             }
             let content_start = value_start + 1;
             let content_end = quoted_end(source.as_bytes(), content_start, quote)?;
-            Some(string_ranges(source.as_bytes(), content_start, content_end))
+            Some(content_start..content_end)
         })
-        .flatten()
-        .collect()
+        .collect::<Vec<_>>();
+    let mut ranges = bindings
+        .iter()
+        .flat_map(|binding| string_ranges(source.as_bytes(), binding.start, binding.end))
+        .collect::<Vec<_>>();
+
+    let mut scripts = vue_script_setup_regex().captures_iter(source).peekable();
+    if bindings.is_empty() || scripts.peek().is_none() {
+        return ranges;
+    }
+
+    let mut comments = comment_ranges(source.as_bytes());
+    normalize_ranges(&mut comments);
+    let mut comment_index = 0;
+    let active_bindings = bindings
+        .iter()
+        .filter(|range| !contains_ordered_range(&comments, &mut comment_index, range))
+        .filter_map(|range| source.get(range.clone()))
+        .collect::<Vec<_>>();
+    let mut comment_index = 0;
+    for script in scripts {
+        let body = script.name("body").expect("script block has a body capture");
+        if contains_ordered_range(&comments, &mut comment_index, &(body.start()..body.end())) {
+            continue;
+        }
+        ranges.extend(
+            utilitycss_swc::vue_class_literal_ranges(
+                body.as_str(),
+                active_bindings.iter().copied(),
+            )
+            .into_iter()
+            .map(|range| body.start() + range.start..body.start() + range.end),
+        );
+    }
+    ranges
+}
+
+fn vue_script_setup_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r"(?is)<script\b[^>]*?\s+setup(?:\s[^>]*)?>(?P<body>.*?)</script\s*>")
+            .expect("valid Vue script setup regex")
+    })
 }
 
 fn svelte_ranges(source: &str) -> Vec<Range<usize>> {
@@ -726,6 +765,67 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["text-red-500", "font-bold"]
         );
+    }
+
+    #[test]
+    fn resolves_vue_script_setup_constants_and_simple_helper_returns() {
+        let source = r#"
+<script lang="ts" setup>
+const UNUSED = 'hidden';
+const CONSTANT = 'text-[var(--color-danger)]' as const;
+const tabClass = (active: boolean) => active ? 'bg-[var(--color-accent)]' : 'bg-transparent';
+function padding(active: boolean) {
+  const unrelated = 'opacity-0';
+  if (active) { return 'p-4'; }
+  return `p-2`;
+}
+</script>
+<template>
+  <button :class="[tabClass(true), CONSTANT, padding(true)]" />
+  <!-- <button :class="UNUSED" /> -->
+  <div v-bind:class="{ 'grid': true }" />
+</template>
+"#;
+        let candidates = extract_for_framework(source, Framework::Vue).expect("valid source");
+        let classes = candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>();
+        assert_eq!(
+            classes,
+            [
+                "text-[var(--color-danger)]",
+                "bg-[var(--color-accent)]",
+                "bg-transparent",
+                "p-4",
+                "p-2",
+                "grid"
+            ]
+        );
+        for candidate in candidates {
+            let span = candidate.span();
+            assert_eq!(&source[span.start() as usize..span.end() as usize], candidate.raw());
+        }
+    }
+
+    #[test]
+    fn keeps_vue_template_literals_when_script_setup_is_incomplete() {
+        let source = r#"<script setup>const CLASS = </script>
+<template><div :class="['p-4', CLASS]" /></template>"#;
+        let classes = extract_for_framework(source, Framework::Vue)
+            .expect("template is still valid")
+            .into_iter()
+            .map(|candidate| candidate.raw())
+            .collect::<Vec<_>>();
+        assert_eq!(classes, ["p-4"]);
+    }
+
+    #[test]
+    fn leaves_vue_runtime_values_out_of_static_candidates() {
+        let source = r#"<script setup>
+const dynamic = `p-${size}`;
+let mutable = 'font-bold';
+const value = 'grid';
+</script>
+<template><div :class="[dynamic, mutable, formatter(value)]" /></template>"#;
+        assert!(extract_for_framework(source, Framework::Vue).expect("valid source").is_empty());
     }
 
     #[test]
