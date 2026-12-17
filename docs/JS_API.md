@@ -54,6 +54,14 @@ interface SourceOperations {
   in `sources`. The host decides how to handle those directives and combine the CSS.
 - **`dispose`** releases the instance. Calling it again is safe. Other methods throw after disposal.
 
+In the current checkout, both native and WASM compiler instances accept at most
+4,096 active sources and 128 MiB of source payload. The payload counts UTF-8 bytes
+for source IDs, paths, contents and explicitly supplied candidate text, plus 64
+bytes per explicit candidate for span and indexing overhead. Explicit candidate
+lists are also limited to 100,000 items per update. Replacing a source reuses its
+budget; removing one releases it. Rejected updates leave the previous source
+unchanged. These limits apply to the adapters, not the Rust core compiler.
+
 ### Supply candidate spans
 
 Each `CandidateInput` has `raw`, `start`, `end`, and optionally `extractionMode`

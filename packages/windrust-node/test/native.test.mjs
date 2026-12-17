@@ -92,3 +92,58 @@ test("rejects oversized raw N-API candidate arrays before reading their elements
     /exceeds 100000 candidates/
   );
 });
+
+test("raw native candidate validation rejects unknown keys and invalid offsets", () => {
+  const compiler = new NativeCompiler();
+  compiler.updateSource("source", "flex", undefined, [{ raw: "flex", start: 0, end: 4 }]);
+  const typo = { start: 0, end: 4, extractionmode: "ast" };
+  Object.defineProperty(typo, "raw", {
+    enumerable: true,
+    get() { assert.fail("unknown keys must be rejected before values are read"); }
+  });
+  assert.throws(() => compiler.updateSource("source", "flex", undefined, [typo]), /unknown field/);
+  for (const value of [-1, 0.5, 4_294_967_296, NaN, Infinity]) {
+    assert.throws(() => compiler.updateSource("source", "flex", undefined, [
+      { raw: "flex", start: value, end: 4 }
+    ]), /u32 integer/);
+  }
+  for (const candidate of [null, 4, [], undefined]) {
+    assert.throws(() => compiler.updateSource("source", "flex", undefined, [candidate]));
+  }
+  assert.match(compiler.build().css, /\.flex\{/);
+});
+
+test("default native loader validates candidates before reading oversized arrays", () => {
+  const compiler = createCompiler();
+  try {
+    compiler.updateSource("source", "flex", "source.html", [{ raw: "flex", start: 0, end: 4 }]);
+    assert.match(compiler.build().css, /\.flex\{/);
+    assert.throws(() => compiler.updateSource("source", "p-4", "source.html", [
+      { raw: "p-4", start: 0, end: 3, extractionmode: "static" }
+    ]), /unknown/);
+    const oversized = new Array(100_001);
+    Object.defineProperty(oversized, 0, {
+      get() { assert.fail("an oversized array must not be read"); }
+    });
+    assert.throws(() => compiler.updateSource("source", "p-4", "source.html", oversized), /exceeds 100000 candidates/);
+    assert.match(compiler.build().css, /\.flex\{/);
+  } finally {
+    compiler.dispose();
+  }
+});
+
+test("native source budgets permit replacement and reclaim removed slots", () => {
+  const compiler = createCompiler();
+  try {
+    for (let index = 0; index < 4096; index++) {
+      compiler.updateSource(`source-${index}`, "", undefined, []);
+    }
+    assert.throws(() => compiler.updateSource("extra", "", undefined, []), /4096 sources/);
+    compiler.updateSource("source-0", "", undefined, []);
+    assert.equal(compiler.removeSource("source-0"), true);
+    compiler.updateSource("extra", "", undefined, []);
+    assert.equal(compiler.removeSource("extra"), true);
+  } finally {
+    compiler.dispose();
+  }
+});

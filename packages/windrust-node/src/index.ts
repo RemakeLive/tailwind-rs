@@ -300,6 +300,9 @@ function validateCandidateInputs(candidates: readonly CandidateInput[]): void {
   if (!Array.isArray(candidates)) {
     throw new TypeError("candidate inputs must be an array");
   }
+  if (candidates.length > 100_000) {
+    throw new RangeError("source update exceeds 100000 candidates");
+  }
   for (const candidate of candidates) {
     if (!isRecord(candidate) || typeof candidate.raw !== "string"
       || !Number.isInteger(candidate.start) || !Number.isInteger(candidate.end)

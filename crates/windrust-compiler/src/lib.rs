@@ -33,6 +33,137 @@ pub use windrust_css_ir::{BrowserSupportReport, BrowserTarget, CssFeature};
 /// Maximum explicitly supplied candidates accepted in one adapter source update.
 pub const MAX_ADAPTER_CANDIDATES: usize = 100_000;
 
+const MAX_ADAPTER_SOURCES: usize = 4_096;
+const MAX_ADAPTER_BYTES: usize = 128 * 1024 * 1024;
+const ADAPTER_CANDIDATE_OVERHEAD: usize = 64;
+
+/// Per-instance source and payload accounting for bounded host adapters.
+///
+/// All source updates and removals for the associated compiler must go through this budget.
+/// The core compiler itself remains unrestricted by these adapter limits.
+#[derive(Default, Debug)]
+pub struct AdapterSourceBudget {
+    lengths: BTreeMap<SourceId, usize>,
+    bytes: usize,
+}
+
+/// Failure to update an adapter source.
+#[derive(Debug)]
+pub enum AdapterUpdateError {
+    /// The underlying compiler rejected the source or its candidate spans.
+    Compiler(CompilerError),
+    /// The adapter already contains the maximum number of source units.
+    TooManySources,
+    /// The adapter source payload exceeds its byte budget.
+    TooManyBytes,
+}
+
+impl fmt::Display for AdapterUpdateError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Compiler(error) => error.fmt(formatter),
+            Self::TooManySources => {
+                write!(formatter, "adapter exceeds {MAX_ADAPTER_SOURCES} sources")
+            }
+            Self::TooManyBytes => {
+                write!(formatter, "adapter source payload exceeds {MAX_ADAPTER_BYTES} bytes")
+            }
+        }
+    }
+}
+
+impl Error for AdapterUpdateError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Compiler(error) => Some(error),
+            Self::TooManySources | Self::TooManyBytes => None,
+        }
+    }
+}
+
+impl AdapterSourceBudget {
+    /// Inserts or replaces a source, enforcing adapter limits atomically.
+    pub fn update(
+        &mut self,
+        compiler: &mut Compiler,
+        source: SourceInput,
+        candidates: Option<Vec<CandidateInput>>,
+    ) -> Result<(), AdapterUpdateError> {
+        self.update_with_limits(
+            compiler,
+            source,
+            candidates,
+            MAX_ADAPTER_SOURCES,
+            MAX_ADAPTER_BYTES,
+        )
+    }
+
+    fn update_with_limits(
+        &mut self,
+        compiler: &mut Compiler,
+        source: SourceInput,
+        candidates: Option<Vec<CandidateInput>>,
+        max_sources: usize,
+        max_bytes: usize,
+    ) -> Result<(), AdapterUpdateError> {
+        let id = source.id().clone();
+        let old = self.lengths.get(&id).copied();
+        if old.is_none() && self.lengths.len() >= max_sources {
+            return Err(AdapterUpdateError::TooManySources);
+        }
+        let size = source
+            .id()
+            .as_str()
+            .len()
+            .saturating_add(source.path().map_or(0, str::len))
+            .saturating_add(source.content().len());
+        let size = candidates.as_ref().map_or(size, |candidates| {
+            candidates.iter().fold(size, |total, candidate| {
+                total
+                    .saturating_add(candidate.raw().len())
+                    .saturating_add(ADAPTER_CANDIDATE_OVERHEAD)
+            })
+        });
+        let total = self.bytes.saturating_sub(old.unwrap_or(0)).saturating_add(size);
+        if total > max_bytes {
+            return Err(AdapterUpdateError::TooManyBytes);
+        }
+        match candidates {
+            Some(candidates) => compiler.update_source_with_candidates(source, candidates),
+            None if old.is_some()
+                && compiler
+                    .sources
+                    .get(&id)
+                    .is_some_and(|previous| previous.content() == source.content()) =>
+            {
+                let tokens = scan_checked(source.content())
+                    .map_err(source_size_error)
+                    .map_err(AdapterUpdateError::Compiler)?
+                    .into_iter()
+                    .map(|token| CandidateInput::new(token.raw(), token.span()))
+                    .collect::<Vec<_>>();
+                compiler.update_source_with_candidates(source, tokens)
+            }
+            None => compiler.update_source(source),
+        }
+        .map_err(AdapterUpdateError::Compiler)?;
+        self.lengths.insert(id, size);
+        self.bytes = total;
+        Ok(())
+    }
+
+    /// Removes an adapter source, reclaiming its budget when it existed.
+    pub fn remove(&mut self, compiler: &mut Compiler, id: &SourceId) -> bool {
+        if !compiler.remove_source(id) {
+            return false;
+        }
+        if let Some(size) = self.lengths.remove(id) {
+            self.bytes = self.bytes.saturating_sub(size);
+        }
+        true
+    }
+}
+
 /// Compatibility label attached to candidate reports.
 ///
 /// The label does not change parser, theme, utility, variant, or CSS semantics. Select a
@@ -2993,6 +3124,110 @@ mod tests {
         ApplyCandidate, CandidateInput, Compiler, CompilerConfig, CompilerError, CompositionInput,
         ExplainRequest, SourceInput,
     };
+
+    #[test]
+    fn adapter_budget_is_atomic_and_counts_utf8_candidates_and_paths() {
+        use super::{AdapterSourceBudget, AdapterUpdateError, ADAPTER_CANDIDATE_OVERHEAD};
+        let mut budget = AdapterSourceBudget::default();
+        let mut compiler = Compiler::default();
+        let id = SourceId::new("é");
+        let source = SourceInput::new(id.clone(), "é p-4").with_path("文件");
+        let candidate = CandidateInput::new("p-4", Span::new(3, 6).unwrap());
+        budget.update_with_limits(&mut compiler, source, Some(vec![candidate]), 2, 100).unwrap();
+        let expected = "é".len() + "文件".len() + "é p-4".len() + 3 + ADAPTER_CANDIDATE_OVERHEAD;
+        assert_eq!(budget.bytes, expected);
+        assert!(compiler.build().css().contains(".p-4{"));
+
+        let invalid = CandidateInput::new("p-8", Span::new(0, 3).unwrap());
+        let error = budget
+            .update_with_limits(
+                &mut compiler,
+                SourceInput::new(id.clone(), "p-4"),
+                Some(vec![invalid]),
+                2,
+                100,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            AdapterUpdateError::Compiler(CompilerError::InvalidCandidateSpan { .. })
+        ));
+        assert_eq!(budget.bytes, expected);
+        assert!(compiler.build().css().contains(".p-4{"));
+
+        assert!(matches!(
+            budget.update_with_limits(
+                &mut compiler,
+                SourceInput::new(id.clone(), "x".repeat(101)),
+                None,
+                2,
+                100
+            ),
+            Err(AdapterUpdateError::TooManyBytes)
+        ));
+        assert_eq!(budget.bytes, expected);
+        assert!(compiler.build().css().contains(".p-4{"));
+        budget
+            .update_with_limits(&mut compiler, SourceInput::new(id.clone(), "m-2"), None, 2, 100)
+            .unwrap();
+        assert_eq!(budget.bytes, "é".len() + "m-2".len());
+        assert!(!compiler.build().css().contains(".p-4{"));
+        assert!(budget.remove(&mut compiler, &id));
+        assert_eq!(budget.bytes, 0);
+        assert!(!budget.remove(&mut compiler, &id));
+    }
+
+    #[test]
+    fn adapter_budget_automatic_update_replaces_explicit_selection_for_same_content() {
+        let mut budget = super::AdapterSourceBudget::default();
+        let mut compiler = Compiler::default();
+        let id = SourceId::new("source");
+        let source = SourceInput::new(id.clone(), "p-4 flex");
+        budget
+            .update(
+                &mut compiler,
+                source.clone(),
+                Some(vec![CandidateInput::new("p-4", Span::new(0, 3).unwrap())]),
+            )
+            .unwrap();
+        let explicit_bytes = budget.bytes;
+        let css = compiler.build().css().to_owned();
+        assert!(css.contains(".p-4{"));
+        assert!(!css.contains(".flex{"));
+
+        budget.update(&mut compiler, source, None).unwrap();
+        assert!(budget.bytes < explicit_bytes);
+        assert_eq!(budget.bytes, id.as_str().len() + "p-4 flex".len());
+        let css = compiler.build().css().to_owned();
+        assert!(css.contains(".p-4{"));
+        assert!(css.contains(".flex{"));
+    }
+
+    #[test]
+    fn adapter_budget_enforces_source_count_and_reclaims_slots() {
+        use super::{AdapterSourceBudget, AdapterUpdateError, MAX_ADAPTER_SOURCES};
+        let mut budget = AdapterSourceBudget::default();
+        let mut compiler = Compiler::default();
+        for index in 0..MAX_ADAPTER_SOURCES {
+            budget
+                .update(
+                    &mut compiler,
+                    SourceInput::new(SourceId::new(format!("s-{index}")), ""),
+                    Some(vec![]),
+                )
+                .unwrap();
+        }
+        let extra = SourceId::new("extra");
+        assert!(matches!(
+            budget.update(&mut compiler, SourceInput::new(extra.clone(), ""), Some(vec![])),
+            Err(AdapterUpdateError::TooManySources)
+        ));
+        let existing = SourceId::new("s-0");
+        budget.update(&mut compiler, SourceInput::new(existing.clone(), "p-4"), None).unwrap();
+        assert!(budget.remove(&mut compiler, &existing));
+        budget.update(&mut compiler, SourceInput::new(extra, ""), Some(vec![])).unwrap();
+        assert_eq!(budget.lengths.len(), MAX_ADAPTER_SOURCES);
+    }
 
     #[test]
     fn compatibility_profiles_are_parsed_explicitly_and_follow_preset_defaults() {

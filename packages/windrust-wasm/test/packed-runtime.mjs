@@ -53,21 +53,40 @@ try {
   assert.match(selected.css, /\.grid\{display:grid;\}/);
   assert.doesNotMatch(selected.css, /\.flex\{/);
 
+  compiler.updateSourceWithCandidates("src/bad", "flex", null, [{ raw: "flex", start: 0, end: 4 }]);
+  const previousCss = compiler.build().css;
   assert.throws(
     () => compiler.updateSourceWithCandidates("src/bad", "flex", null, [{ raw: "flex", start: 4, end: 0 }]),
     (error) => error instanceof Error && /candidate start must not exceed candidate end/.test(error.message)
   );
   const oversized = new Array(100_001);
+  Object.defineProperty(oversized, 0, {
+    get() { assert.fail("an oversized array must not be read"); }
+  });
   assert.throws(
-    () => compiler.updateSourceWithCandidates("src/large", "flex", null, oversized),
+    () => compiler.updateSourceWithCandidates("src/bad", "flex", null, oversized),
     /exceeds 100000 candidates/
   );
   assert.throws(
-    () => compiler.updateSourceWithCandidates("src/typo", "flex", null, [
+    () => compiler.updateSourceWithCandidates("src/bad", "flex", null, [
       { raw: "flex", start: 0, end: 4, extractionmode: "ast" }
     ]),
     /unknown field/
   );
+  assert.equal(compiler.build().css, previousCss);
+  const budget = await createBundledWasmCompiler();
+  try {
+    for (let index = 0; index < 4096; index++) {
+      budget.updateSourceWithCandidates(`source-${index}`, "", null, []);
+    }
+    assert.throws(() => budget.updateSourceWithCandidates("extra", "", null, []), /4096 sources/);
+    budget.updateSourceWithCandidates("source-0", "", null, []);
+    assert.equal(budget.removeSource("source-0"), true);
+    budget.updateSourceWithCandidates("extra", "", null, []);
+    assert.equal(budget.removeSource("extra"), true);
+  } finally {
+    budget.free();
+  }
   await assert.rejects(
     createBundledWasmCompiler({ browserTarget: "ie11" }),
     (error) => error instanceof Error && /unknown browser target `ie11`/.test(error.message)

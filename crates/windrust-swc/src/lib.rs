@@ -316,7 +316,7 @@ fn preflight<'a>(
                 operators = 0;
                 expression_end = true;
                 if jsx_parents.last() == Some(&stack.len())
-                    && !jsx_tags.last().is_some_and(|(_, depth)| *depth == stack.len())
+                    && jsx_tags.last().is_none_or(|(_, depth)| *depth != stack.len())
                 {
                     lexer = lexer_from(source, source_kind, base, jsx_text_end(source, end));
                     expression_end = false;
@@ -374,7 +374,7 @@ fn preflight<'a>(
                         }
                         lexer = lexer_from(source, source_kind, base, cursor);
                     } else if jsx_parents.last() == Some(&stack.len())
-                        && !jsx_tags.last().is_some_and(|(_, depth)| *depth == stack.len())
+                        && jsx_tags.last().is_none_or(|(_, depth)| *depth != stack.len())
                     {
                         lexer = lexer_from(source, source_kind, base, jsx_text_end(source, end));
                         expression_end = false;

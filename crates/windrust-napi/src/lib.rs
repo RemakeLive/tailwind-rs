@@ -5,10 +5,14 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
-use napi::{bindgen_prelude::Array, Error, Result, Status};
+use napi::{
+    bindgen_prelude::{Array, JsObjectValue, Object},
+    Error, JsValue, Result, Status, ValueType,
+};
 use napi_derive::napi;
 use windrust_compiler::{
-    CandidateInput, Compiler as CoreCompiler, CompilerConfig, SourceInput, MAX_ADAPTER_CANDIDATES,
+    AdapterSourceBudget, CandidateInput, Compiler as CoreCompiler, CompilerConfig, SourceInput,
+    MAX_ADAPTER_CANDIDATES,
 };
 use windrust_config::{parse_css, parse_json, ConfigFile};
 use windrust_css_ir::{BrowserTarget, CssSerializationMode};
@@ -55,6 +59,17 @@ pub struct JsCandidate {
     pub end: u32,
     /// Extraction mode that produced this candidate.
     pub extraction_mode: Option<String>,
+}
+
+fn candidate_offset(object: &Object<'_>, name: &str) -> Result<u32> {
+    let value: f64 = object.get_named_property(name)?;
+    if !value.is_finite() || value.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&value) {
+        return Err(Error::new(
+            Status::InvalidArg,
+            format!("candidate {name} must be a u32 integer"),
+        ));
+    }
+    Ok(value as u32)
 }
 
 /// Build counters returned across the N-API boundary.
@@ -115,6 +130,7 @@ pub struct JsStylesheetResult {
 #[napi]
 pub struct Compiler {
     inner: CoreCompiler,
+    budget: AdapterSourceBudget,
     theme: Theme,
     utilities: UtilityRegistry,
 }
@@ -167,7 +183,12 @@ impl Compiler {
                 .with_variant_registry(config.variants().clone())
                 .with_preset_name(config.preset().name());
         }
-        Ok(Self { inner: CoreCompiler::new(compiler_config), theme, utilities })
+        Ok(Self {
+            inner: CoreCompiler::new(compiler_config),
+            budget: AdapterSourceBudget::default(),
+            theme,
+            utilities,
+        })
     }
 
     /// Inserts or replaces one source unit.
@@ -191,8 +212,30 @@ impl Compiler {
                 }
                 (0..items.len())
                     .map(|index| {
-                        items.get::<JsCandidate>(index)?.ok_or_else(|| {
+                        let object = items.get::<Object<'_>>(index)?.ok_or_else(|| {
                             Error::new(Status::InvalidArg, "candidate array has a missing element")
+                        })?;
+                        if object.to_unknown().get_type()? != ValueType::Object
+                            || object.is_array()?
+                        {
+                            return Err(Error::new(
+                                Status::InvalidArg,
+                                "each candidate must be an object",
+                            ));
+                        }
+                        for key in Object::keys(&object)? {
+                            if !matches!(key.as_str(), "raw" | "start" | "end" | "extractionMode") {
+                                return Err(Error::new(
+                                    Status::InvalidArg,
+                                    format!("unknown field `{key}` in candidate"),
+                                ));
+                            }
+                        }
+                        Ok(JsCandidate {
+                            raw: object.get_named_property("raw")?,
+                            start: candidate_offset(&object, "start")?,
+                            end: candidate_offset(&object, "end")?,
+                            extraction_mode: object.get_named_property("extractionMode")?,
                         })
                     })
                     .collect::<Result<Vec<_>>>()
@@ -213,7 +256,7 @@ impl Compiler {
             Some(path) => SourceInput::new(source_id, content).with_path(path),
             None => SourceInput::new(source_id, content),
         };
-        if let Some(candidates) = candidates {
+        let candidates = if let Some(candidates) = candidates {
             let candidates = candidates
                 .into_iter()
                 .map(|candidate| {
@@ -234,14 +277,13 @@ impl Compiler {
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
-            self.inner
-                .update_source_with_candidates(source, candidates)
-                .map_err(|error| Error::new(Status::InvalidArg, error.to_string()))
+            Some(candidates)
         } else {
-            self.inner
-                .update_source(source)
-                .map_err(|error| Error::new(Status::InvalidArg, error.to_string()))
-        }
+            None
+        };
+        self.budget
+            .update(&mut self.inner, source, candidates)
+            .map_err(|error| Error::new(Status::InvalidArg, error.to_string()))
     }
 
     /// Extracts static class candidates using SWC or the selected framework adapter.
@@ -279,7 +321,7 @@ impl Compiler {
     /// Removes one source unit and returns whether it existed.
     #[napi]
     pub fn remove_source(&mut self, id: String) -> bool {
-        self.inner.remove_source(&SourceId::new(id))
+        self.budget.remove(&mut self.inner, &SourceId::new(id))
     }
 
     /// Builds the current sources and returns CSS, diagnostics, and counters.
