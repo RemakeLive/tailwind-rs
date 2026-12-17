@@ -6,6 +6,14 @@ import { AvatarDemo } from "../../components/data-display/Avatar.tsx";
 import { BadgeDemo } from "../../components/data-display/Badge.tsx";
 import { CardDemo, HorizontalCardDemo, PricingCardDemo } from "../../components/data-display/Card.tsx";
 import { CarouselDemo } from "../../components/data-display/Carousel.tsx";
+import { ChartsDemo } from "../../components/data-display/Charts.tsx";
+import { GalleryDemo, HoverGalleryDemo } from "../../components/data-display/Gallery.tsx";
+import { Hover3DDemo } from "../../components/data-display/Hover3D.tsx";
+import { QrCodeDemo } from "../../components/data-display/QrCode.tsx";
+import { TextRotateDemo } from "../../components/data-display/TextRotate.tsx";
+import { TypographyDemo } from "../../components/data-display/Typography.tsx";
+import { VideoDemo } from "../../components/data-display/Video.tsx";
+
 import { ChatBubbleDemo } from "../../components/data-display/ChatBubble.tsx";
 import { CollapseDemo } from "../../components/data-display/Collapse.tsx";
 import { CountdownDemo } from "../../components/data-display/Countdown.tsx";
@@ -52,3 +60,12 @@ export function TablePage() {
 }
 
 export function TimelinePage() { return <TimelineDemo />; }
+
+export function ChartsPage() { return <ChartsDemo />; }
+export function GalleryPage() { return <GalleryDemo />; }
+export function Hover3DPage() { return <Hover3DDemo />; }
+export function HoverGalleryPage() { return <HoverGalleryDemo />; }
+export function QrCodePage() { return <QrCodeDemo />; }
+export function TextRotatePage() { return <TextRotateDemo />; }
+export function TypographyPage() { return <TypographyDemo />; }
+export function VideoPage() { return <VideoDemo />; }

@@ -1,6 +1,7 @@
 import { useState } from "preact/hooks";
 
 import { Button, ButtonGroupDemo, ButtonSizesDemo, ButtonWithIconsDemo } from "../../components/actions/Button.tsx";
+import { ClipboardDemo } from "../../components/actions/Clipboard.tsx";
 import { DropdownDemo } from "../../components/actions/Dropdown.tsx";
 import { FabDemo } from "../../components/actions/Fab.tsx";
 import { ModalDemo } from "../../components/actions/Modal.tsx";
@@ -39,3 +40,6 @@ export function FabPage() { return <FabDemo />; }
 export function SwapPage() { return <SwapDemo />; }
 
 export function ThemeControllerPage() { return <ThemeControllerDemo />; }
+
+export function ButtonGroupPage() { return <ButtonGroupDemo />; }
+export function ClipboardPage() { return <ClipboardDemo />; }
