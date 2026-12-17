@@ -1021,92 +1021,75 @@ struct CssValueFeatureScan {
     calc_keywords: bool,
 }
 
-impl CssValueFeatureScan {
-    fn absorb(&mut self, other: Self) {
-        self.container_units |= other.container_units;
-        self.viewport_unit_variants |= other.viewport_unit_variants;
-        self.calc_keywords |= other.calc_keywords;
-    }
-}
-
-fn scan_css_value(value: &str) -> CssValueFeatureScan {
-    let mut input = cssparser::ParserInput::new(value);
-    let mut parser = cssparser::Parser::new(&mut input);
-    scan_css_value_parser(&mut parser, false, 0)
-}
-
-fn scan_css_value_parser(
-    parser: &mut cssparser::Parser<'_, '_>,
-    in_calc: bool,
-    depth: usize,
-) -> CssValueFeatureScan {
+fn scan_css_value(mut value: &str) -> CssValueFeatureScan {
+    use cssparser::Token;
     let mut scan = CssValueFeatureScan::default();
-    while let Ok(token) = parser.next() {
-        let token = token.clone();
-        match token {
-            cssparser::Token::Dimension { ref unit, .. } => {
-                scan.container_units |=
-                    matches!(unit.as_ref(), "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax");
-                scan.viewport_unit_variants |= matches!(
-                    unit.as_ref(),
-                    "svw"
-                        | "svh"
-                        | "svb"
-                        | "svi"
-                        | "svmax"
-                        | "svmin"
-                        | "lvw"
-                        | "lvh"
-                        | "lvb"
-                        | "lvi"
-                        | "lvmax"
-                        | "lvmin"
-                        | "dvw"
-                        | "dvh"
-                        | "dvb"
-                        | "dvi"
-                        | "dvmax"
-                        | "dvmin"
-                        | "vb"
-                        | "vi"
-                );
-            }
-            cssparser::Token::Ident(ref ident) => {
-                scan.calc_keywords |=
-                    in_calc && matches!(ident.as_ref(), "infinity" | "pi" | "e" | "nan");
-            }
-            // When we do not enter a block, cssparser skips it iteratively on
-            // the next token. Continue scanning siblings at the current depth.
-            _ if depth >= 32 => {}
-            cssparser::Token::Function(ref name) => {
-                let nested_in_calc = in_calc || name.as_ref().eq_ignore_ascii_case("calc");
-                if let Ok(nested) =
-                    parser.parse_nested_block(|nested| {
-                        Ok::<CssValueFeatureScan, cssparser::ParseError<'_, ()>>(
-                            scan_css_value_parser(nested, nested_in_calc, depth + 1),
-                        )
-                    })
-                {
-                    scan.absorb(nested);
+    let mut depth = 0_usize;
+    let mut outer_calc = None;
+
+    // A parser skips the body of a block on its next read. Restart immediately
+    // after each opening token instead. Each byte is consumed once, regardless
+    // of nesting depth, and strings, comments and URLs still use CSS tokenization.
+    loop {
+        let mut input = cssparser::ParserInput::new(value);
+        let mut parser = cssparser::Parser::new(&mut input);
+        loop {
+            let Ok(token) = parser.next() else { return scan };
+            match token {
+                Token::Dimension { unit, .. } => {
+                    scan.container_units |=
+                        matches!(unit.as_ref(), "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax");
+                    scan.viewport_unit_variants |= matches!(
+                        unit.as_ref(),
+                        "svw"
+                            | "svh"
+                            | "svb"
+                            | "svi"
+                            | "svmax"
+                            | "svmin"
+                            | "lvw"
+                            | "lvh"
+                            | "lvb"
+                            | "lvi"
+                            | "lvmax"
+                            | "lvmin"
+                            | "dvw"
+                            | "dvh"
+                            | "dvb"
+                            | "dvi"
+                            | "dvmax"
+                            | "dvmin"
+                            | "vb"
+                            | "vi"
+                    );
                 }
-            }
-            cssparser::Token::ParenthesisBlock
-            | cssparser::Token::SquareBracketBlock
-            | cssparser::Token::CurlyBracketBlock => {
-                if let Ok(nested) =
-                    parser.parse_nested_block(|nested| {
-                        Ok::<CssValueFeatureScan, cssparser::ParseError<'_, ()>>(
-                            scan_css_value_parser(nested, in_calc, depth + 1),
-                        )
-                    })
-                {
-                    scan.absorb(nested);
+                Token::Ident(ident) => {
+                    scan.calc_keywords |= outer_calc.is_some()
+                        && matches!(ident.as_ref(), "infinity" | "pi" | "e" | "nan");
                 }
+                Token::Function(_)
+                | Token::ParenthesisBlock
+                | Token::SquareBracketBlock
+                | Token::CurlyBracketBlock => {
+                    depth += 1;
+                    if outer_calc.is_none()
+                        && matches!(token, Token::Function(name) if name.eq_ignore_ascii_case("calc"))
+                    {
+                        outer_calc = Some(depth);
+                    }
+                    value = &value[parser.position().byte_index()..];
+                    break;
+                }
+                Token::CloseParenthesis | Token::CloseSquareBracket | Token::CloseCurlyBracket => {
+                    if outer_calc == Some(depth) {
+                        outer_calc = None;
+                    }
+                    depth = depth.saturating_sub(1);
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
-    scan
 }
 
 fn map_rule_kind<F>(kind: &RuleKind, mapper: &mut F) -> RuleKind
@@ -1346,6 +1329,17 @@ mod tests {
         assert_eq!(report.unsupported, report.required);
         assert!(!report.is_supported());
         assert_eq!(BrowserTarget::parse("safari-15"), Some(BrowserTarget::Safari15));
+    }
+
+    #[test]
+    fn browser_checks_keep_features_inside_deep_values_and_restore_math_context() {
+        let value = format!("{}1cqw{} pi", "calc(".repeat(10_000), ")".repeat(10_000));
+        let rule =
+            CssRule::style(OrderKey::default(), ".deep", vec![CssDeclaration::new("width", value)]);
+        assert_eq!(
+            rule.browser_support(BrowserTarget::Safari15).unsupported,
+            vec![CssFeature::ContainerUnits]
+        );
     }
 
     #[test]
