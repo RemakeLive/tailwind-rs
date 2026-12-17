@@ -1,6 +1,6 @@
 {
   "name": "@windrust/node",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Thin Node.js adapter for the windrust native compiler binding.",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/RemakeLive/windrust",
@@ -27,7 +27,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "optionalDependencies": {
-    "@windrust/napi": "0.1.0"
+    "@windrust/napi": "0.2.0"
   },
   "devDependencies": {
     "@types/node": "24.13.3",

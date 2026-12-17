@@ -10,7 +10,7 @@ homepage.workspace = true
 readme.workspace = true
 
 [dependencies]
-windrust-compiler = { version = "0.1.0", path = "../windrust-compiler" }
+windrust-compiler = { version = "0.2.0", path = "../windrust-compiler" }
 
 [lints]
 workspace = true

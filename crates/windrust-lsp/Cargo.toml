@@ -17,13 +17,13 @@ path = "src/main.rs"
 tokio = { version = "=1.53.3", features = ["io-std", "macros", "rt-multi-thread", "sync"] }
 tower-lsp = "=0.20.0"
 serde_json = "1.0.157"
-windrust-config = { version = "0.1.0", path = "../windrust-config" }
-windrust-compiler = { version = "0.1.0", path = "../windrust-compiler" }
-windrust-diagnostics = { version = "0.1.0", path = "../windrust-diagnostics" }
-windrust-extractor = { version = "0.1.0", path = "../windrust-extractor" }
-windrust-span = { version = "0.1.0", path = "../windrust-span" }
-windrust-scanner = { version = "0.1.0", path = "../windrust-scanner" }
-windrust-swc = { version = "0.1.0", path = "../windrust-swc" }
+windrust-config = { version = "0.2.0", path = "../windrust-config" }
+windrust-compiler = { version = "0.2.0", path = "../windrust-compiler" }
+windrust-diagnostics = { version = "0.2.0", path = "../windrust-diagnostics" }
+windrust-extractor = { version = "0.2.0", path = "../windrust-extractor" }
+windrust-span = { version = "0.2.0", path = "../windrust-span" }
+windrust-scanner = { version = "0.2.0", path = "../windrust-scanner" }
+windrust-swc = { version = "0.2.0", path = "../windrust-swc" }
 
 [lints]
 workspace = true

@@ -11,13 +11,13 @@ readme.workspace = true
 
 [dependencies]
 cssparser = "0.37.0"
-windrust-compiler = { version = "0.1.0", path = "../windrust-compiler" }
-windrust-css-ir = { version = "0.1.0", path = "../windrust-css-ir" }
-windrust-diagnostics = { version = "0.1.0", path = "../windrust-diagnostics" }
-windrust-span = { version = "0.1.0", path = "../windrust-span" }
-windrust-utilities = { version = "0.1.0", path = "../windrust-utilities" }
-windrust-syntax = { version = "0.1.0", path = "../windrust-syntax" }
-windrust-variants = { version = "0.1.0", path = "../windrust-variants" }
+windrust-compiler = { version = "0.2.0", path = "../windrust-compiler" }
+windrust-css-ir = { version = "0.2.0", path = "../windrust-css-ir" }
+windrust-diagnostics = { version = "0.2.0", path = "../windrust-diagnostics" }
+windrust-span = { version = "0.2.0", path = "../windrust-span" }
+windrust-utilities = { version = "0.2.0", path = "../windrust-utilities" }
+windrust-syntax = { version = "0.2.0", path = "../windrust-syntax" }
+windrust-variants = { version = "0.2.0", path = "../windrust-variants" }
 
 [dev-dependencies]
 proptest = "=1.11.0"

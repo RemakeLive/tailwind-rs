@@ -1,6 +1,6 @@
 # JavaScript setup
 
-Use Node.js 22 for workspace development. The JavaScript adapters support Node.js 20+. The Bun
+Use Node.js 24 for workspace development. The JavaScript adapters support Node.js 20+. The Bun
 adapter and component gallery require Bun 1.4 or later. Native builds use the platform's C toolchain
 and Rust. On Windows, install LLVM with `winget install -e --id LLVM.LLVM` and add `lld-link` to
 `PATH` as required by [the workspace linker configuration](../.cargo/config.toml).

@@ -330,6 +330,7 @@ pub struct CompilerConfig {
     preset: Arc<str>,
     browser_target: BrowserTarget,
     scope: Option<Arc<str>>,
+    layerless_reset: bool,
 }
 
 impl CompilerConfig {
@@ -392,7 +393,25 @@ impl CompilerConfig {
     pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
         let scope: String = scope.into();
         self.scope = Some(Arc::from(scope));
+        self.layerless_reset = false;
         self
+    }
+
+    /// Scope rules for embedded hosts that prohibit document-global cascade layers.
+    ///
+    /// Resets precede utility rules in the same scope. Only use this with unlayered
+    /// stylesheets, since unlayered declarations take priority over layered rules.
+    #[must_use]
+    pub fn with_layerless_scope(self, scope: impl Into<String>) -> Self {
+        let mut config = self.with_scope(scope);
+        config.layerless_reset = true;
+        config
+    }
+
+    /// Whether the host requires a scoped reset without a global cascade layer.
+    #[must_use]
+    pub const fn layerless_reset(&self) -> bool {
+        self.layerless_reset
     }
 
     /// Returns the selector scope every rule is emitted under, when configured.
@@ -468,7 +487,12 @@ impl CompilerConfig {
         );
         hash = stable_hash_text(hash, &self.preset);
         hash = stable_hash_text(hash, self.browser_target.as_str());
-        stable_hash_text(hash, self.scope.as_deref().unwrap_or(""))
+        let hash = stable_hash_text(hash, self.scope.as_deref().unwrap_or(""));
+        if self.layerless_reset {
+            stable_hash_text(hash, "layerless-reset")
+        } else {
+            hash
+        }
     }
 }
 
@@ -482,6 +506,7 @@ impl Default for CompilerConfig {
             preset: Arc::from("windrust"),
             browser_target: BrowserTarget::Modern,
             scope: None,
+            layerless_reset: false,
         }
     }
 }
@@ -993,7 +1018,12 @@ impl Compiler {
             || uses_contain_custom_properties
             || uses_reverse_custom_properties
         {
-            let reset = composable_custom_property_reset_rule_with_contain(
+            let reset_rule = if self.config.layerless_reset() {
+                composable_custom_property_reset_style
+            } else {
+                composable_custom_property_reset_rule_with_contain
+            };
+            let reset = reset_rule(
                 uses_filter_custom_properties,
                 uses_transform_custom_properties,
                 uses_ring_custom_properties,
@@ -2060,6 +2090,28 @@ pub fn composable_custom_property_reset_rule_with_contain(
     layout_reverse: bool,
     contain: bool,
 ) -> CssRule {
+    let reset = composable_custom_property_reset_style(
+        filters,
+        transforms,
+        rings,
+        masks,
+        layout_reverse,
+        contain,
+    );
+    CssRule::at_rule(OrderKey::new(0, 0, 0, 0), "layer", COMPOSABLE_RESET_LAYER, vec![reset])
+}
+
+/// Builds the inner reset style for hosts that scope selectors without defining a global layer.
+/// Apply the same selector scope as the utility rules and emit this style before those rules.
+#[must_use]
+pub fn composable_custom_property_reset_style(
+    filters: bool,
+    transforms: bool,
+    rings: bool,
+    masks: bool,
+    layout_reverse: bool,
+    contain: bool,
+) -> CssRule {
     let mut declarations = Vec::new();
     if contain {
         declarations.extend(
@@ -2207,8 +2259,7 @@ pub fn composable_custom_property_reset_rule_with_contain(
             }
         }
     }
-    let reset = CssRule::style(OrderKey::new(0, 0, 0, 0), "*, ::before, ::after", declarations);
-    CssRule::at_rule(OrderKey::new(0, 0, 0, 0), "layer", COMPOSABLE_RESET_LAYER, vec![reset])
+    CssRule::style(OrderKey::new(0, 0, 0, 0), "*, ::before, ::after", declarations)
 }
 
 fn source_size_error(error: SourceSizeError) -> CompilerError {
@@ -3414,6 +3465,20 @@ mod tests {
         );
         assert!(output.css().contains("@keyframes spin"), "{}", output.css());
         assert!(!output.css().contains("[data-plugin-scope=\"widget-a\"] to"), "{}", output.css());
+    }
+
+    #[test]
+    fn scoped_utility_resets_do_not_register_a_global_layer() {
+        let config = CompilerConfig::new().with_layerless_scope(".host");
+        assert_ne!(config.fingerprint(), CompilerConfig::new().with_scope(".host").fingerprint());
+        let compiler = Compiler::new(config);
+        let output = compiler.preview_class_list("space-x-4 divide-y-2").unwrap();
+        let css = output.css();
+        assert!(css.contains(".host *"), "{css}");
+        assert!(css.contains(".host ::before"), "{css}");
+        assert!(css.contains(".host ::after"), "{css}");
+        assert!(!css.contains("@layer"), "{css}");
+        assert!(css.find(".host *").unwrap() < css.find(".host .space-x-4").unwrap());
     }
 
     #[test]
