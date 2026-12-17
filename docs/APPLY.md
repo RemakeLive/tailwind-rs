@@ -123,8 +123,10 @@ When a custom class shares its name with a registered utility, the
 custom class takes precedence within that stylesheet.
 
 CSS Modules use the selector text supplied by the host. To compose a custom class from
-another stylesheet, use [`@reference`](#cross-file-composition-with-reference) and supply
-the referenced stylesheets through the host adapter. Each entry has its own class registry.
+another stylesheet, use [`@reference`](#cross-file-composition-with-reference) with the native CLI
+or supply reference contents through Rust's `StylesheetInput::with_references`.
+The JavaScript bindings and the Bun and Vite adapters do not supply reference contents.
+Each entry has its own class registry.
 Theme tokens, utilities and variants still come from the compiler configuration.
 
 ## APIs
@@ -135,6 +137,8 @@ The native binding exposes:
 compiler.transformStylesheet(id, content, path?): {
   css: string;
   diagnostics: readonly Diagnostic[];
+  plugins: readonly string[];
+  sources: readonly SourceDirective[];
 }
 ```
 
@@ -149,7 +153,7 @@ windrust build src --stylesheet src/app.css -o dist/app.css
 Authored transformed CSS is emitted before independently discovered utility rules. A utility used
 only by `@apply` is not emitted as a standalone utility selector.
 
-The WASM binding exposes `transformStylesheet(id, content)` with the same result shape. Shared
+The WASM binding exposes `transformStylesheet(id, content, path?)` with the same result shape. Shared
 fixtures under `fixtures/apply/` document the cross-adapter semantic contract.
 
 ## Compatibility statement
@@ -176,9 +180,9 @@ several entry stylesheets.
 
 Semantics:
 
-- Paths are resolved **by the host adapter** relative to the referring file (the compiler
-  core never touches the filesystem). The native CLI resolves relative paths and errors on
-  missing files or circular reference chains.
+- The native CLI resolves each path relative to the referring file and reports missing files
+  and circular reference chains. Rust callers resolve paths themselves and pass the contents
+  to `StylesheetInput::with_references`. The compiler core never reads the filesystem.
 - References compose transitively: a referenced file MAY itself use `@reference`, and classes
   defined in earlier references are visible to later ones.
 - Resolution freezes at each class's definition point in its own file, same as same-file
