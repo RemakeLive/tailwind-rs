@@ -219,9 +219,7 @@ jobs:
         run: npm run lint
       - name: Typecheck JavaScript adapters
         run: npm run typecheck
-      - name: Build JavaScript adapters
-        run: npm run build
-      - name: Test JavaScript adapters
+      - name: Build and test JavaScript adapters
         run: npm test
       - name: Validate package contents
         run: npm run validate:packages -- --without-wasm --without-native-platforms
@@ -328,7 +326,33 @@ jobs:
           node-version: 24
           architecture: ${{ matrix.target == 'x86_64-apple-darwin' && 'x64' || '' }}
           cache: npm
+      - name: Identify the Intel addon build environment
+        id: intel-addon-environment
+        if: matrix.target == 'x86_64-apple-darwin' && github.ref_type != 'tag' && github.event_name != 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          fingerprint=$(
+            {
+              printf '%s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+              sw_vers
+              xcodebuild -version
+              node --version
+            } | shasum -a 256 | cut -d' ' -f1
+          )
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+      - name: Cache exact Intel macOS addon build
+        id: intel-addon-cache
+        if: steps.intel-addon-environment.outcome == 'success'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            packages/windrust-napi/index.js
+            packages/windrust-napi/index.d.ts
+            packages/windrust-napi/windrust-napi.darwin-x64.node
+          key: intel-napi-v1-${{ steps.intel-addon-environment.outputs.fingerprint }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', '.cargo/**/*', 'crates/**/*', 'package.json', 'package-lock.json', 'packages/windrust-napi/**/*', 'scripts/js-tasks.mjs', '.github/actions/forge/action.yml', '.github/workflows/ci.yml') }}
       - uses: ./.github/actions/forge
+        if: steps.intel-addon-cache.outputs.cache-hit != 'true'
         with:
           target: ${{ matrix.target == 'x86_64-apple-darwin' && matrix.target || '' }}
       - name: Install LLVM linker (Windows)
@@ -341,6 +365,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Build native target
+        if: steps.intel-addon-cache.outputs.cache-hit != 'true'
         env:
           CARGO: ${{ env.WINDRUST_FORGE }}
         run: npm run build:native --workspace=@windrust/napi -- --target ${{ matrix.target }}
