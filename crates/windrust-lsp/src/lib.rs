@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use tokio::sync::Mutex as AsyncMutex;
 use tower_lsp::{
     jsonrpc::Result,
     lsp_types::{
@@ -39,6 +40,8 @@ use windrust_swc::{extract as extract_swc, SourceKind as SwcSourceKind};
 pub struct Backend {
     client: Client,
     state: Mutex<ServerState>,
+    // Serialize document lifecycle changes with accepting and sending diagnostics.
+    publication: AsyncMutex<()>,
 }
 
 const WORKSPACE_CONFIG: &str = "windrust.json";
@@ -180,14 +183,16 @@ impl Backend {
     /// Creates a backend connected to an LSP client.
     #[must_use]
     pub fn new(client: Client) -> Self {
-        Self { client, state: Mutex::new(ServerState::default()) }
+        Self { client, state: Mutex::new(ServerState::default()), publication: AsyncMutex::new(()) }
     }
 
     async fn update_document(&self, uri: Url, content: String, version: i32, opened: bool) {
-        let updated =
+        let updated = {
+            let _publication = self.publication.lock().await;
             self.state.lock().ok().is_some_and(|mut state| {
                 state.update_document(uri.clone(), content, version, opened)
-            });
+            })
+        };
         if updated {
             self.compile_and_publish(&uri).await;
         }
@@ -213,22 +218,31 @@ impl Backend {
                 }
                 return;
             };
-            let version = job.version;
-            let accepted = self
-                .state
-                .lock()
-                .ok()
-                .map_or(JobResult::Closed, |mut state| state.accept_diagnostics(job, compiler));
-            match accepted {
-                JobResult::Applied => {
-                    self.client.publish_diagnostics(uri.clone(), diagnostics, Some(version)).await;
-                    return;
-                }
-                // Edits that arrived during compilation share the next job, for the newest text.
-                JobResult::Retry => {}
-                JobResult::Closed => return,
+            // Edits that arrived during compilation share the next job, for the newest text.
+            if self.publish_job(uri, job, compiler, diagnostics).await != JobResult::Retry {
+                return;
             }
         }
+    }
+
+    async fn publish_job(
+        &self,
+        uri: &Url,
+        job: CompileJob,
+        compiler: Compiler,
+        diagnostics: Vec<LspDiagnostic>,
+    ) -> JobResult {
+        let _publication = self.publication.lock().await;
+        let version = job.version;
+        let accepted = self
+            .state
+            .lock()
+            .ok()
+            .map_or(JobResult::Closed, |mut state| state.accept_diagnostics(job, compiler));
+        if accepted == JobResult::Applied {
+            self.client.publish_diagnostics(uri.clone(), diagnostics, Some(version)).await;
+        }
+        accepted
     }
 
     async fn refresh_documents(&self) {
@@ -395,6 +409,7 @@ impl LanguageServer for Backend {
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
+        let _publication = self.publication.lock().await;
         let uri = params.text_document.uri;
         let closed = self.state.lock().ok().and_then(|mut state| state.documents.remove(&uri));
         if closed.is_some() {
@@ -1006,11 +1021,21 @@ mod tests {
     use super::{
         class_list_at_position, class_list_for_document, compile_document, compiler_for_uri,
         completion_items, file_kind, load_reloaded_config, load_workspace_config, lsp_range,
-        offset_at, position_at, word_at_position, FileKind, JobResult, ServerState, WorkspaceState,
-        LEGACY_WORKSPACE_CONFIG,
+        offset_at, position_at, word_at_position, Backend, FileKind, JobResult, ServerState,
+        WorkspaceState, LEGACY_WORKSPACE_CONFIG,
     };
-    use std::sync::Arc;
-    use tower_lsp::lsp_types::{NumberOrString, Position, Url};
+    use std::{
+        future::{poll_fn, Future},
+        pin::pin,
+        sync::Arc,
+        task::Poll,
+    };
+    use tower_lsp::{
+        lsp_types::{
+            DidCloseTextDocumentParams, NumberOrString, Position, TextDocumentIdentifier, Url,
+        },
+        LanguageServer, LspService,
+    };
     use windrust_compiler::BrowserTarget;
     use windrust_compiler::{Compiler, CompilerConfig};
     use windrust_span::Span;
@@ -1184,6 +1209,36 @@ p-4`} />;"#,
         assert!(state.update_document(uri.clone(), "same".into(), 1, true));
         assert_eq!(state.accept_diagnostics(before_close, Compiler::default()), JobResult::Closed);
         assert!(state.diagnostic_job(&uri).is_some());
+    }
+
+    #[tokio::test]
+    async fn completed_diagnostics_wait_for_a_queued_document_close() {
+        let (service, _socket) = LspService::new(Backend::new);
+        let backend = service.inner();
+        let uri = Url::parse("file:///src/index.html").expect("uri parses");
+        let job = {
+            let mut state = backend.state.lock().expect("state is available");
+            assert!(state.update_document(uri.clone(), "one".into(), 1, true));
+            state.diagnostic_job(&uri).expect("compile starts")
+        };
+
+        // Hold the publication slot so the close queues ahead of the finished compile.
+        let publication = backend.publication.lock().await;
+        let mut close = pin!(backend.did_close(DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+        }));
+        let mut publish = pin!(backend.publish_job(&uri, job, Compiler::default(), Vec::new()));
+        poll_fn(|cx| {
+            assert!(close.as_mut().poll(cx).is_pending());
+            assert!(publish.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(publication);
+
+        let ((), result) = tokio::join!(close, publish);
+        assert_eq!(result, JobResult::Closed);
+        assert!(backend.state.lock().expect("state is available").documents.is_empty());
     }
 
     #[test]
