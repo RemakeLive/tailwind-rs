@@ -9,9 +9,10 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
+use tokio::sync::Mutex as AsyncMutex;
 use tower_lsp::{
     jsonrpc::Result,
     lsp_types::{
@@ -39,6 +40,8 @@ use windrust_swc::{extract as extract_swc, SourceKind as SwcSourceKind};
 pub struct Backend {
     client: Client,
     state: Mutex<ServerState>,
+    // Serialize document lifecycle changes with accepting and sending diagnostics.
+    publication: AsyncMutex<()>,
 }
 
 const WORKSPACE_CONFIG: &str = "windrust.json";
@@ -46,41 +49,200 @@ const LEGACY_WORKSPACE_CONFIG: &str = "utilitycss.json";
 
 #[derive(Debug)]
 struct WorkspaceState {
-    compiler: Compiler,
+    compiler: Arc<Compiler>,
     config_path: PathBuf,
+    reload_revision: u64,
 }
 
 impl Default for WorkspaceState {
     fn default() -> Self {
-        Self { compiler: Compiler::default(), config_path: PathBuf::new() }
+        Self {
+            compiler: Arc::new(Compiler::default()),
+            config_path: PathBuf::new(),
+            reload_revision: 0,
+        }
     }
+}
+
+#[derive(Debug)]
+struct DocumentState {
+    session: Arc<()>,
+    text: Arc<str>,
+    version: i32,
+    compiling: bool,
+    cached: Option<CachedCompiler>,
+}
+
+#[derive(Debug)]
+struct CachedCompiler {
+    semantics: Arc<Compiler>,
+    compiler: Compiler,
 }
 
 #[derive(Debug, Default)]
 struct ServerState {
-    compiler: Compiler,
-    documents: BTreeMap<Url, String>,
+    compiler: Arc<Compiler>,
+    documents: BTreeMap<Url, DocumentState>,
     workspaces: BTreeMap<PathBuf, WorkspaceState>,
+}
+
+struct CompileJob {
+    uri: Url,
+    session: Arc<()>,
+    text: Arc<str>,
+    version: i32,
+    semantics: Arc<Compiler>,
+    compiler: Option<Compiler>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum JobResult {
+    Applied,
+    Retry,
+    Closed,
+}
+
+impl ServerState {
+    fn update_document(&mut self, uri: Url, text: String, version: i32, opened: bool) -> bool {
+        if opened {
+            self.documents.insert(
+                uri,
+                DocumentState {
+                    session: Arc::new(()),
+                    text: text.into(),
+                    version,
+                    compiling: false,
+                    cached: None,
+                },
+            );
+            return true;
+        }
+        let Some(document) = self.documents.get_mut(&uri) else { return false };
+        if version <= document.version {
+            return false;
+        }
+        document.text = text.into();
+        document.version = version;
+        true
+    }
+
+    fn diagnostic_job(&mut self, uri: &Url) -> Option<CompileJob> {
+        let semantics = Arc::clone(compiler_for_uri(self, uri));
+        let document = self.documents.get_mut(uri)?;
+        if document.compiling {
+            return None;
+        }
+        document.compiling = true;
+        let compiler = document
+            .cached
+            .take()
+            .filter(|cached| Arc::ptr_eq(&semantics, &cached.semantics))
+            .map(|cached| cached.compiler);
+        Some(CompileJob {
+            uri: uri.clone(),
+            session: Arc::clone(&document.session),
+            text: Arc::clone(&document.text),
+            version: document.version,
+            semantics,
+            compiler,
+        })
+    }
+
+    fn accept_diagnostics(&mut self, job: CompileJob, compiler: Compiler) -> JobResult {
+        let current_semantics = Arc::ptr_eq(&job.semantics, compiler_for_uri(self, &job.uri));
+        let Some(document) = self.documents.get_mut(&job.uri) else { return JobResult::Closed };
+        if !Arc::ptr_eq(&document.session, &job.session) {
+            return JobResult::Closed;
+        }
+        document.compiling = false;
+        if current_semantics {
+            document.cached = Some(CachedCompiler { semantics: job.semantics, compiler });
+        }
+        if current_semantics && document.version == job.version {
+            JobResult::Applied
+        } else {
+            JobResult::Retry
+        }
+    }
+
+    fn release_failed_job(&mut self, uri: &Url, session: &Arc<()>) {
+        if let Some(document) = self.documents.get_mut(uri) {
+            if Arc::ptr_eq(&document.session, session) {
+                document.compiling = false;
+            }
+        }
+    }
+
+    fn query_snapshot(&self, uri: &Url) -> Option<(Arc<str>, Arc<Compiler>)> {
+        let document = self.documents.get(uri)?;
+        Some((Arc::clone(&document.text), Arc::clone(compiler_for_uri(self, uri))))
+    }
 }
 
 impl Backend {
     /// Creates a backend connected to an LSP client.
     #[must_use]
     pub fn new(client: Client) -> Self {
-        Self { client, state: Mutex::new(ServerState::default()) }
+        Self { client, state: Mutex::new(ServerState::default()), publication: AsyncMutex::new(()) }
     }
 
-    async fn update_document(&self, uri: Url, content: String) {
-        let diagnostics = {
-            let Ok(mut state) = self.state.lock() else {
-                self.client.log_message(MessageType::ERROR, "windrust LSP state is poisoned").await;
+    async fn update_document(&self, uri: Url, content: String, version: i32, opened: bool) {
+        let updated = {
+            let _publication = self.publication.lock().await;
+            self.state.lock().ok().is_some_and(|mut state| {
+                state.update_document(uri.clone(), content, version, opened)
+            })
+        };
+        if updated {
+            self.compile_and_publish(&uri).await;
+        }
+    }
+
+    async fn compile_and_publish(&self, uri: &Url) {
+        loop {
+            let job = self.state.lock().ok().and_then(|mut state| state.diagnostic_job(uri));
+            let Some(mut job) = job else { return };
+            let session = Arc::clone(&job.session);
+            // Retain each document's incremental cache when possible. Parsing and compilation
+            // run without the state mutex and off the async request workers.
+            let result = tokio::task::spawn_blocking(move || {
+                let mut compiler =
+                    job.compiler.take().unwrap_or_else(|| job.semantics.as_ref().clone());
+                let diagnostics = compile_document(&mut compiler, &job.uri, &job.text);
+                (job, compiler, diagnostics)
+            })
+            .await;
+            let Ok((job, compiler, diagnostics)) = result else {
+                if let Ok(mut state) = self.state.lock() {
+                    state.release_failed_job(uri, &session);
+                }
                 return;
             };
-            let diagnostics = compile_document(&mut state, &uri, &content);
-            state.documents.insert(uri.clone(), content);
-            diagnostics
-        };
-        self.client.publish_diagnostics(uri, diagnostics, None).await;
+            // Edits that arrived during compilation share the next job, for the newest text.
+            if self.publish_job(uri, job, compiler, diagnostics).await != JobResult::Retry {
+                return;
+            }
+        }
+    }
+
+    async fn publish_job(
+        &self,
+        uri: &Url,
+        job: CompileJob,
+        compiler: Compiler,
+        diagnostics: Vec<LspDiagnostic>,
+    ) -> JobResult {
+        let _publication = self.publication.lock().await;
+        let version = job.version;
+        let accepted = self
+            .state
+            .lock()
+            .ok()
+            .map_or(JobResult::Closed, |mut state| state.accept_diagnostics(job, compiler));
+        if accepted == JobResult::Applied {
+            self.client.publish_diagnostics(uri.clone(), diagnostics, Some(version)).await;
+        }
+        accepted
     }
 
     async fn refresh_documents(&self) {
@@ -88,28 +250,10 @@ impl Backend {
             .state
             .lock()
             .ok()
-            .map(|state| {
-                state
-                    .documents
-                    .iter()
-                    .map(|(uri, text)| (uri.clone(), text.clone()))
-                    .collect::<Vec<_>>()
-            })
+            .map(|state| state.documents.keys().cloned().collect::<Vec<_>>())
             .unwrap_or_default();
-        let updates = {
-            let Ok(mut state) = self.state.lock() else {
-                return;
-            };
-            documents
-                .into_iter()
-                .map(|(uri, text)| {
-                    let diagnostics = compile_document(&mut state, &uri, &text);
-                    (uri, diagnostics)
-                })
-                .collect::<Vec<_>>()
-        };
-        for (uri, diagnostics) in updates {
-            self.client.publish_diagnostics(uri, diagnostics, None).await;
+        for uri in documents {
+            self.compile_and_publish(&uri).await;
         }
     }
 }
@@ -119,13 +263,13 @@ impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
         for root in workspace_roots(&params) {
             let mut workspace = WorkspaceState {
-                compiler: Compiler::default(),
                 config_path: root.join(WORKSPACE_CONFIG),
+                ..WorkspaceState::default()
             };
             let config_path = active_workspace_config(&workspace.config_path);
             let message = match load_workspace_config(&config_path) {
                 Ok(Some(config)) => {
-                    workspace.compiler.replace_config(config);
+                    workspace.compiler = Arc::new(Compiler::new(config));
                     format!("loaded workspace configuration {}", config_path.display())
                 }
                 Ok(None) => {
@@ -190,46 +334,59 @@ impl LanguageServer for Backend {
     }
 
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
-        let results = {
-            let Ok(mut state) = self.state.lock() else { return };
-            let roots = state
-                .workspaces
-                .iter()
-                .filter(|(_, workspace)| {
-                    params.changes.iter().any(|event| {
-                        event.uri.clone().to_file_path().ok().is_some_and(|path| {
-                            same_path(&path, &workspace.config_path)
-                                || same_path(
-                                    &path,
-                                    &workspace.config_path.with_file_name(LEGACY_WORKSPACE_CONFIG),
-                                )
-                        })
-                    })
-                })
-                .map(|(root, _)| root.clone())
-                .collect::<Vec<_>>();
-            roots
-                .into_iter()
-                .filter_map(|root| state.workspaces.get_mut(&root).map(reload_workspace_config))
-                .collect::<Vec<_>>()
-        };
-        if results.is_empty() {
-            return;
-        }
+        let workspaces = self
+            .state
+            .lock()
+            .ok()
+            .map(|state| {
+                state
+                    .workspaces
+                    .iter()
+                    .map(|(root, workspace)| (root.clone(), workspace.config_path.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let mut reloaded = false;
-        for result in results {
+        for (root, config_path) in workspaces {
+            if !params.changes.iter().any(|event| {
+                event.uri.clone().to_file_path().ok().is_some_and(|path| {
+                    same_path(&path, &config_path)
+                        || same_path(&path, &config_path.with_file_name(LEGACY_WORKSPACE_CONFIG))
+                })
+            }) {
+                continue;
+            }
+            let revision = self.state.lock().ok().and_then(|mut state| {
+                let workspace = state.workspaces.get_mut(&root)?;
+                workspace.reload_revision = workspace.reload_revision.wrapping_add(1);
+                Some(workspace.reload_revision)
+            });
+            let Some(revision) = revision else { continue };
+            let Ok(result) =
+                tokio::task::spawn_blocking(move || load_reloaded_config(&config_path)).await
+            else {
+                continue;
+            };
             match result {
-                Ok(message) => {
-                    reloaded = true;
-                    self.client.log_message(MessageType::INFO, message).await;
+                Ok((compiler, message)) => {
+                    let applied = self.state.lock().ok().is_some_and(|mut state| {
+                        let Some(workspace) = state.workspaces.get_mut(&root) else { return false };
+                        if workspace.reload_revision != revision {
+                            return false;
+                        }
+                        workspace.compiler = Arc::new(compiler);
+                        true
+                    });
+                    if applied {
+                        reloaded = true;
+                        self.client.log_message(MessageType::INFO, message).await;
+                    }
                 }
                 Err(error) => {
-                    self.client
-                        .log_message(
-                            MessageType::ERROR,
-                            format!("workspace configuration reload failed: {error}; keeping previous semantics"),
-                        )
-                        .await;
+                    self.client.log_message(
+                        MessageType::ERROR,
+                        format!("workspace configuration reload failed: {error}; keeping previous semantics"),
+                    ).await;
                 }
             }
         }
@@ -239,70 +396,49 @@ impl LanguageServer for Backend {
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
-        self.update_document(params.text_document.uri, params.text_document.text).await;
+        let document = params.text_document;
+        self.update_document(document.uri, document.text, document.version, true).await;
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
         let Some(change) = params.content_changes.into_iter().last() else {
             return;
         };
-        self.update_document(params.text_document.uri, change.text).await;
+        let document = params.text_document;
+        self.update_document(document.uri, change.text, document.version, false).await;
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
+        let _publication = self.publication.lock().await;
         let uri = params.text_document.uri;
-        if let Ok(mut state) = self.state.lock() {
-            state.documents.remove(&uri);
-            compiler_for_uri_mut(&mut state, &uri).remove_source(&SourceId::new(uri.to_string()));
+        let closed = self.state.lock().ok().and_then(|mut state| state.documents.remove(&uri));
+        if closed.is_some() {
+            self.client.publish_diagnostics(uri, Vec::new(), None).await;
         }
-        self.client.publish_diagnostics(uri, Vec::new(), None).await;
     }
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
-        let uri = params.text_document_position.text_document.uri;
-        let items = self
-            .state
-            .lock()
-            .ok()
-            .map(|mut state| {
-                compiler_for_uri_mut(&mut state, &uri)
-                    .completions("")
-                    .into_iter()
-                    .map(|item| CompletionItem {
-                        label: item.label,
-                        kind: Some(CompletionItemKind::CLASS),
-                        detail: Some(item.detail),
-                        documentation: Some(Documentation::String(item.documentation)),
-                        ..Default::default()
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        Ok(Some(CompletionResponse::Array(items)))
+        let position = params.text_document_position;
+        let uri = position.text_document.uri;
+        let snapshot = self.state.lock().ok().and_then(|state| state.query_snapshot(&uri));
+        Ok(snapshot.and_then(|(source, compiler)| {
+            completion_items(&compiler, &uri, &source, position.position)
+                .map(CompletionResponse::Array)
+        }))
     }
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
-        let source = self.state.lock().ok().and_then(|state| state.documents.get(&uri).cloned());
-        let Some(source) = source else {
-            return Ok(None);
-        };
-        let Some(word) = word_at_position(&source, position) else {
-            return Ok(None);
-        };
-        let Some((info, class_list_css)) = self.state.lock().ok().and_then(|mut state| {
-            let compiler = compiler_for_uri_mut(&mut state, &uri);
-            let info = compiler.hover(&word)?;
-            let class_list_css = class_list_for_document(&uri, &source, position)
-                .filter(|class_list| class_list.split_whitespace().nth(1).is_some())
-                .and_then(|class_list| compiler.preview_class_list(&class_list).ok())
-                .map(|output| output.css().to_owned())
-                .filter(|css| !css.is_empty());
-            Some((info, class_list_css))
-        }) else {
-            return Ok(None);
-        };
+        let snapshot = self.state.lock().ok().and_then(|state| state.query_snapshot(&uri));
+        let Some((source, compiler)) = snapshot else { return Ok(None) };
+        let Some(word) = word_at_position(&source, position) else { return Ok(None) };
+        let Some(info) = compiler.hover(&word) else { return Ok(None) };
+        let class_list_css = class_list_for_document(&uri, &source, position)
+            .filter(|class_list| class_list.split_whitespace().nth(1).is_some())
+            .and_then(|class_list| compiler.preview_class_list(&class_list).ok())
+            .map(|output| output.css().to_owned())
+            .filter(|css| !css.is_empty());
         let mut content = format!("{}\n\n`{}`", info.description, info.candidate);
         if let Some(css) = info.css {
             content.push_str(&format!("\n\n```css\n{css}\n```"));
@@ -344,13 +480,40 @@ fn workspace_for_uri(state: &ServerState, uri: &Url) -> Option<PathBuf> {
         .cloned()
 }
 
-fn compiler_for_uri_mut<'a>(state: &'a mut ServerState, uri: &Url) -> &'a mut Compiler {
-    if let Some(root) = workspace_for_uri(state, uri) {
-        if let Some(workspace) = state.workspaces.get_mut(&root) {
-            return &mut workspace.compiler;
-        }
-    }
-    &mut state.compiler
+fn compiler_for_uri<'a>(state: &'a ServerState, uri: &Url) -> &'a Arc<Compiler> {
+    workspace_for_uri(state, uri)
+        .and_then(|root| state.workspaces.get(&root))
+        .map_or(&state.compiler, |workspace| &workspace.compiler)
+}
+
+fn completion_items(
+    compiler: &Compiler,
+    uri: &Url,
+    source: &str,
+    position: Position,
+) -> Option<Vec<CompletionItem>> {
+    class_list_for_document(uri, source, position)?;
+    let offset = offset_at(source, position)?;
+    let prefix = source
+        .get(..offset)?
+        .rsplit(|character: char| {
+            character.is_whitespace() || matches!(character, '\'' | '"' | '`')
+        })
+        .next()
+        .unwrap_or_default();
+    Some(
+        compiler
+            .completions(prefix)
+            .into_iter()
+            .map(|item| CompletionItem {
+                label: item.label,
+                kind: Some(CompletionItemKind::CLASS),
+                detail: Some(item.detail),
+                documentation: Some(Documentation::String(item.documentation)),
+                ..Default::default()
+            })
+            .collect(),
+    )
 }
 
 fn compiler_config(file: &ConfigFile) -> CompilerConfig {
@@ -380,18 +543,17 @@ fn load_workspace_config(path: &Path) -> std::result::Result<Option<CompilerConf
     Ok(Some(compiler_config(&file)))
 }
 
-fn reload_workspace_config(workspace: &mut WorkspaceState) -> std::result::Result<String, String> {
-    let path = active_workspace_config(&workspace.config_path);
-    match load_workspace_config(&path) {
-        Ok(Some(config)) => {
-            workspace.compiler.replace_config(config);
-            Ok(format!("reloaded workspace configuration {}", path.display()))
-        }
-        Ok(None) => {
-            workspace.compiler.replace_config(CompilerConfig::new());
-            Ok("workspace configuration removed; using built-in defaults".to_owned())
-        }
-        Err(error) => Err(error),
+fn load_reloaded_config(config_path: &Path) -> std::result::Result<(Compiler, String), String> {
+    let path = active_workspace_config(config_path);
+    match load_workspace_config(&path)? {
+        Some(config) => Ok((
+            Compiler::new(config),
+            format!("reloaded workspace configuration {}", path.display()),
+        )),
+        None => Ok((
+            Compiler::default(),
+            "workspace configuration removed; using built-in defaults".to_owned(),
+        )),
     }
 }
 
@@ -401,11 +563,10 @@ fn same_path(left: &Path, right: &Path) -> bool {
     canonical_left == canonical_right
 }
 
-fn compile_document(state: &mut ServerState, uri: &Url, content: &str) -> Vec<LspDiagnostic> {
+fn compile_document(compiler: &mut Compiler, uri: &Url, content: &str) -> Vec<LspDiagnostic> {
     let source_id = SourceId::new(uri.to_string());
     let source = SourceInput::new(source_id.clone(), content.to_owned()).with_path(uri.path());
     let candidates = extract_candidates(uri, content);
-    let compiler = compiler_for_uri_mut(state, uri);
     match candidates {
         Ok(candidates) => {
             if let Err(error) = compiler.update_source_with_candidates(source, candidates) {
@@ -858,13 +1019,25 @@ fn offset_at(source: &str, position: Position) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        class_list_at_position, class_list_for_document, compile_document, file_kind,
-        load_workspace_config, lsp_range, offset_at, position_at, reload_workspace_config,
-        word_at_position, FileKind, ServerState, WorkspaceState, LEGACY_WORKSPACE_CONFIG,
+        class_list_at_position, class_list_for_document, compile_document, compiler_for_uri,
+        completion_items, file_kind, load_reloaded_config, load_workspace_config, lsp_range,
+        offset_at, position_at, word_at_position, Backend, FileKind, JobResult, ServerState,
+        WorkspaceState, LEGACY_WORKSPACE_CONFIG,
     };
-    use tower_lsp::lsp_types::{NumberOrString, Position, Url};
+    use std::{
+        future::{poll_fn, Future},
+        pin::pin,
+        sync::Arc,
+        task::Poll,
+    };
+    use tower_lsp::{
+        lsp_types::{
+            DidCloseTextDocumentParams, NumberOrString, Position, TextDocumentIdentifier, Url,
+        },
+        LanguageServer, LspService,
+    };
     use windrust_compiler::BrowserTarget;
-    use windrust_compiler::CompilerConfig;
+    use windrust_compiler::{Compiler, CompilerConfig};
     use windrust_span::Span;
 
     #[test]
@@ -973,17 +1146,113 @@ p-4`} />;"#,
     }
 
     #[test]
+    fn completion_is_available_only_at_class_values_and_filters_the_prefix() {
+        let compiler = Compiler::default();
+        let html = Url::parse("file:///src/index.html").expect("uri parses");
+        let jsx = Url::parse("file:///src/App.tsx").expect("uri parses");
+        let javascript = Url::parse("file:///src/app.js").expect("uri parses");
+        for (uri, source, marker) in [
+            (&html, r#"<div class="é grid fl"></div>"#, "fl"),
+            (&jsx, r#"const view = <div className={"grid fl"} />;"#, "fl"),
+            (&javascript, r#"const styles = clsx("grid fl");"#, "fl"),
+        ] {
+            let offset = source.find(marker).expect("prefix exists") + marker.len();
+            let position = position_at(source, u32::try_from(offset).expect("offset fits"));
+            let items = completion_items(&compiler, uri, source, position).expect("class context");
+            assert!(items.iter().any(|item| item.label == "flex"));
+            assert!(items.iter().all(|item| item.label.starts_with("fl")));
+        }
+
+        let empty = r#"<div class=""></div>"#;
+        let position = position_at(empty, 12);
+        assert!(completion_items(&compiler, &html, empty, position)
+            .is_some_and(|items| !items.is_empty()));
+        assert!(completion_items(&compiler, &html, empty, Position::default()).is_none());
+
+        let unrelated = r#"const value = "bg-";"#;
+        let position = position_at(unrelated, 17);
+        assert!(completion_items(&compiler, &javascript, unrelated, position).is_none());
+        assert!(completion_items(&compiler, &javascript, "", Position::default()).is_none());
+    }
+
+    #[test]
+    fn diagnostics_coalesce_edits_without_committing_stale_text() {
+        let uri = Url::parse("file:///src/index.html").expect("uri parses");
+        let mut state = ServerState::default();
+        assert!(state.update_document(uri.clone(), "one".into(), 1, true));
+        let first = state.diagnostic_job(&uri).expect("first compile starts");
+
+        assert!(state.update_document(uri.clone(), "two".into(), 2, false));
+        assert!(!state.update_document(uri.clone(), "old".into(), 1, false));
+        assert!(state.diagnostic_job(&uri).is_none());
+        assert_eq!(state.accept_diagnostics(first, Compiler::default()), JobResult::Retry);
+
+        let latest = state.diagnostic_job(&uri).expect("latest compile starts");
+        assert_eq!(latest.version, 2);
+        assert_eq!(&*latest.text, "two");
+        assert!(latest.compiler.is_some(), "reuses incremental cache");
+        assert_eq!(state.accept_diagnostics(latest, Compiler::default()), JobResult::Applied);
+    }
+
+    #[test]
+    fn diagnostics_discard_old_semantics_and_closed_sessions() {
+        let uri = Url::parse("file:///src/index.html").expect("uri parses");
+        let mut state = ServerState::default();
+        assert!(state.update_document(uri.clone(), "same".into(), 1, true));
+        let before_reload = state.diagnostic_job(&uri).expect("compile starts");
+        state.compiler = Arc::new(Compiler::default());
+        assert_eq!(state.accept_diagnostics(before_reload, Compiler::default()), JobResult::Retry);
+
+        let before_close = state.diagnostic_job(&uri).expect("retries with current semantics");
+        assert!(before_close.compiler.is_none());
+        state.documents.remove(&uri);
+        assert!(state.update_document(uri.clone(), "same".into(), 1, true));
+        assert_eq!(state.accept_diagnostics(before_close, Compiler::default()), JobResult::Closed);
+        assert!(state.diagnostic_job(&uri).is_some());
+    }
+
+    #[tokio::test]
+    async fn completed_diagnostics_wait_for_a_queued_document_close() {
+        let (service, _socket) = LspService::new(Backend::new);
+        let backend = service.inner();
+        let uri = Url::parse("file:///src/index.html").expect("uri parses");
+        let job = {
+            let mut state = backend.state.lock().expect("state is available");
+            assert!(state.update_document(uri.clone(), "one".into(), 1, true));
+            state.diagnostic_job(&uri).expect("compile starts")
+        };
+
+        // Hold the publication slot so the close queues ahead of the finished compile.
+        let publication = backend.publication.lock().await;
+        let mut close = pin!(backend.did_close(DidCloseTextDocumentParams {
+            text_document: TextDocumentIdentifier { uri: uri.clone() },
+        }));
+        let mut publish = pin!(backend.publish_job(&uri, job, Compiler::default(), Vec::new()));
+        poll_fn(|cx| {
+            assert!(close.as_mut().poll(cx).is_pending());
+            assert!(publish.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(publication);
+
+        let ((), result) = tokio::join!(close, publish);
+        assert_eq!(result, JobResult::Closed);
+        assert!(backend.state.lock().expect("state is available").documents.is_empty());
+    }
+
+    #[test]
     fn compiles_editor_documents_with_host_specific_extraction() {
         let uri = Url::parse("file:///src/Button.tsx").expect("URI is valid");
-        let mut state = ServerState::default();
+        let mut compiler = Compiler::default();
         let diagnostics = compile_document(
-            &mut state,
+            &mut compiler,
             &uri,
             r#"export const Button = () => <button className="flex p-4" />;"#,
         );
 
         assert!(diagnostics.is_empty());
-        let css = state.compiler.build().css().to_owned();
+        let css = compiler.build().css().to_owned();
         assert!(css.contains(".flex{"));
         assert!(css.contains(".p-4{"));
     }
@@ -1001,25 +1270,26 @@ p-4`} />;"#,
             .expect("configuration exists");
         assert!(config.theme().color("brand").is_some());
 
-        let mut workspace =
-            WorkspaceState { config_path: config_path.clone(), ..Default::default() };
-        reload_workspace_config(&mut workspace).expect("configuration reloads");
-        assert!(workspace.compiler.hover("bg-brand").and_then(|info| info.css).is_some());
+        let (compiler, _) = load_reloaded_config(&config_path).expect("configuration reloads");
+        assert!(compiler.hover("bg-brand").and_then(|info| info.css).is_some());
 
         let legacy = root.join(LEGACY_WORKSPACE_CONFIG);
         std::fs::write(&legacy, r##"{"theme":{"colors":{"legacy-brand":"#654321"}}}"##)
             .expect("legacy configuration writes");
-        reload_workspace_config(&mut workspace).expect("canonical configuration takes precedence");
-        assert!(workspace.compiler.hover("bg-brand").and_then(|info| info.css).is_some());
-        assert!(workspace.compiler.hover("bg-legacy-brand").and_then(|info| info.css).is_none());
+        let (compiler, _) =
+            load_reloaded_config(&config_path).expect("canonical configuration takes precedence");
+        assert!(compiler.hover("bg-brand").and_then(|info| info.css).is_some());
+        assert!(compiler.hover("bg-legacy-brand").and_then(|info| info.css).is_none());
 
         std::fs::remove_file(&config_path).expect("configuration removes");
-        reload_workspace_config(&mut workspace).expect("legacy configuration reloads");
-        assert!(workspace.compiler.hover("bg-legacy-brand").and_then(|info| info.css).is_some());
+        let (compiler, _) =
+            load_reloaded_config(&config_path).expect("legacy configuration reloads");
+        assert!(compiler.hover("bg-legacy-brand").and_then(|info| info.css).is_some());
 
         std::fs::remove_file(&legacy).expect("legacy configuration removes");
-        reload_workspace_config(&mut workspace).expect("missing configuration falls back");
-        assert!(workspace.compiler.hover("bg-brand").and_then(|info| info.css).is_none());
+        let (compiler, _) =
+            load_reloaded_config(&config_path).expect("missing configuration falls back");
+        assert!(compiler.hover("bg-brand").and_then(|info| info.css).is_none());
         std::fs::remove_dir(&root).expect("temporary workspace removes");
     }
 
@@ -1045,31 +1315,19 @@ p-4`} />;"#,
                 .expect("configuration parses")
                 .expect("configuration exists");
             let mut workspace = WorkspaceState { config_path: path, ..Default::default() };
-            workspace.compiler.replace_config(config);
+            workspace.compiler = Arc::new(Compiler::new(config));
             state.workspaces.insert(root, workspace);
         }
 
         let first_uri = Url::from_file_path(first.join("index.html")).expect("URI is valid");
-        compile_document(&mut state, &first_uri, r#"<div class="bg-brand"></div>"#);
         let second_uri = Url::from_file_path(second.join("index.html")).expect("URI is valid");
-        compile_document(&mut state, &second_uri, r#"<div class="bg-brand"></div>"#);
+        let mut first_compiler = compiler_for_uri(&state, &first_uri).as_ref().clone();
+        let mut second_compiler = compiler_for_uri(&state, &second_uri).as_ref().clone();
+        compile_document(&mut first_compiler, &first_uri, r#"<div class="bg-brand"></div>"#);
+        compile_document(&mut second_compiler, &second_uri, r#"<div class="bg-brand"></div>"#);
 
-        let first_css = state
-            .workspaces
-            .get_mut(&first)
-            .expect("first workspace exists")
-            .compiler
-            .build()
-            .css()
-            .to_owned();
-        let second_css = state
-            .workspaces
-            .get_mut(&second)
-            .expect("second workspace exists")
-            .compiler
-            .build()
-            .css()
-            .to_owned();
+        let first_css = first_compiler.build().css().to_owned();
+        let second_css = second_compiler.build().css().to_owned();
         assert!(first_css.contains("#111111"));
         assert!(!first_css.contains("#222222"));
         assert!(second_css.contains("#222222"));
@@ -1084,12 +1342,10 @@ p-4`} />;"#,
     #[test]
     fn reports_global_browser_compatibility_warnings_for_open_documents() {
         let uri = Url::parse("file:///src/App.html").expect("URI is valid");
-        let mut state = ServerState::default();
-        state
-            .compiler
-            .replace_config(CompilerConfig::new().with_browser_target(BrowserTarget::Safari15));
-        let diagnostics = compile_document(&mut state, &uri, r#"<div class="blur-sm"></div>"#);
-        assert!(state.compiler.build().diagnostics().iter().any(|diagnostic| {
+        let mut compiler =
+            Compiler::new(CompilerConfig::new().with_browser_target(BrowserTarget::Safari15));
+        let diagnostics = compile_document(&mut compiler, &uri, r#"<div class="blur-sm"></div>"#);
+        assert!(compiler.build().diagnostics().iter().any(|diagnostic| {
             diagnostic.code().as_str() == "browser.unsupported-feature"
                 && diagnostic.source().is_none()
         }));
@@ -1103,8 +1359,8 @@ p-4`} />;"#,
     #[test]
     fn reports_source_spans_for_invalid_editor_candidates() {
         let uri = Url::parse("file:///src/App.html").expect("URI is valid");
-        let mut state = ServerState::default();
-        let diagnostics = compile_document(&mut state, &uri, r#"<div class="p-[]"></div>"#);
+        let mut compiler = Compiler::default();
+        let diagnostics = compile_document(&mut compiler, &uri, r#"<div class="p-[]"></div>"#);
 
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(
