@@ -253,7 +253,7 @@ code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
 .number-validation { color: #b91c1c; font-size: 0.82rem; font-weight: 700; }
 
 @media (prefers-reduced-motion: reduce) {
-  .catalog-card, .tilt-card { transform: none; transition: none; }
+  .catalog-card, .catalog-card:hover, .tilt-card { transform: none; transition: none; }
   .wordspin-track { animation: none; transform: translateY(0); }
   .aura-frame { animation: none; }
 }
