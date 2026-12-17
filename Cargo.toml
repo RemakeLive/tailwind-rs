@@ -24,23 +24,6 @@ members = [
     "crates/windrust-cli",
     "crates/windrust-bench",
 ]
-default-members = [
-    "crates/windrust-span",
-    "crates/windrust-diagnostics",
-    "crates/windrust-scanner",
-    "crates/windrust-extractor",
-    "crates/windrust-swc",
-    "crates/windrust-syntax",
-    "crates/windrust-theme",
-    "crates/windrust-utilities",
-    "crates/windrust-merge",
-    "crates/windrust-variants",
-    "crates/windrust-css-ir",
-    "crates/windrust-stylesheet",
-    "crates/windrust-compiler",
-    "crates/windrust-introspect",
-    "crates/windrust-compat",
-]
 
 [workspace.package]
 edition = "2021"

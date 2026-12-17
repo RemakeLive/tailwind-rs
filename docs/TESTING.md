@@ -1,5 +1,31 @@
 # Testing Strategy
 
+## Rust verification
+
+A bare `cargo test` selects the whole virtual workspace. Use `cargo test --locked -p windrust-syntax`
+or another explicit package for a focused loop. The workspace test command includes the compiler
+conformance cases and property tests, including those in the stylesheet crate.
+
+CI checks the same workspace on two independent compiler paths. The minimum supported
+Rust job pins 1.88.0 and runs Cargo directly. The Forge job pins its host toolchain and
+verifies the downloaded backend archive against the per-platform SHA-256 values in
+[the setup action](../.github/actions/forge/action.yml) before extracting it.
+The action selects the binary from the [Forge v0.2.2 release](https://github.com/0xtlt/forge/releases/tag/v0.2.2).
+Review the upstream source and archive checksums together on upgrades. The checksum
+establishes the artifact identity. It cannot establish what code the upstream built.
+
+The workflow passes `--locked` to preserve Cargo.lock and `--no-store` to disable Forge's
+artifact store. It disables fallback to LLVM for Forge builds. Formatting uses the
+toolchain's rustfmt directly because it does not run code generation. To reproduce the
+independent checks with the same Rust version as Forge, run these commands from a clean checkout.
+
+```sh
+cargo +1.100.1 fmt --all -- --check
+cargo +1.100.1 clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo +1.100.1 test --locked --workspace --all-features
+cargo +1.100.1 package --locked --workspace
+```
+
 ## Test pyramid
 
 ### Unit tests
