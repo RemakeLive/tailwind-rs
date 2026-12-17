@@ -77,3 +77,18 @@ test("native adapter carries CSS-first config, extraction metadata, and browser 
   assert.ok(capabilities.utilities.length >= 400);
   assert.equal(capabilities.browser_target, "safari-15");
 });
+
+test("rejects oversized raw N-API candidate arrays before reading their elements", () => {
+  const compiler = new NativeCompiler();
+  const candidates = new Array(100_001);
+  Object.defineProperty(candidates, 0, {
+    get() {
+      assert.fail("an oversized array must not be read");
+    }
+  });
+
+  assert.throws(
+    () => compiler.updateSource("large", "flex", undefined, candidates),
+    /exceeds 100000 candidates/
+  );
+});

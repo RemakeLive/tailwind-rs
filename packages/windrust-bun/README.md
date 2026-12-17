@@ -37,9 +37,9 @@ Then reference the virtual stylesheet from HTML:
 <link rel="stylesheet" href="windrust" />
 ```
 
-The adapter rebuilds a compiler from a persistent normalized-module snapshot for each Bun build
-cycle. This retains unchanged modules when Bun omits them from an incremental callback while its
-dependency graph tracking removes deleted modules. Imported `.css` files are transformed through
+The adapter keeps one compiler across Bun build cycles and updates only changed sources. It
+retains unchanged modules when Bun omits them from an incremental callback, and tracks the
+dependency graph to remove deleted modules. Imported `.css` files are transformed through
 the same native `transformStylesheet` API used by Node and Vite.
 
 Pass `debug: true` to log build numbers, retained source counts, successful rebuilds, and HMR

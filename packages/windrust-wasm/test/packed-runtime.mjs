@@ -1,16 +1,11 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
 
 import { createBundledWasmCompiler, createBundledWasmCompilerAdapter } from "@windrust/wasm";
 
-// Node's fetch does not support file URLs. Browser consumers use the default URL
-// relative to the same packed glue module.
-const moduleUrl = new URL(import.meta.resolve("@windrust/wasm/module.wasm"));
-const moduleSource = await readFile(moduleUrl);
 const [compiler, parity, normalized] = await Promise.all([
-  createBundledWasmCompiler({ moduleSource }),
-  createBundledWasmCompiler({ moduleSource, config: "{}", browserTarget: "safari-15" }),
-  createBundledWasmCompilerAdapter({ moduleSource, config: "{}", browserTarget: "safari-15" })
+  createBundledWasmCompiler(),
+  createBundledWasmCompiler({ config: "{}", browserTarget: "safari-15" }),
+  createBundledWasmCompilerAdapter({ config: "{}", browserTarget: "safari-15" })
 ]);
 
 try {
@@ -62,9 +57,24 @@ try {
     () => compiler.updateSourceWithCandidates("src/bad", "flex", null, [{ raw: "flex", start: 4, end: 0 }]),
     (error) => error instanceof Error && /candidate start must not exceed candidate end/.test(error.message)
   );
+  const oversized = new Array(100_001);
+  assert.throws(
+    () => compiler.updateSourceWithCandidates("src/large", "flex", null, oversized),
+    /exceeds 100000 candidates/
+  );
+  assert.throws(
+    () => compiler.updateSourceWithCandidates("src/typo", "flex", null, [
+      { raw: "flex", start: 0, end: 4, extractionmode: "ast" }
+    ]),
+    /unknown field/
+  );
   await assert.rejects(
     createBundledWasmCompiler({ browserTarget: "ie11" }),
     (error) => error instanceof Error && /unknown browser target `ie11`/.test(error.message)
+  );
+  await assert.rejects(
+    createBundledWasmCompiler({ moduleSource: new URL(import.meta.resolve("@windrust/wasm/module.wasm")) }),
+    /already use a different moduleSource/
   );
 } finally {
   compiler.free();
