@@ -40,6 +40,9 @@ Conceptual example:
 The parser should lower this into a typed compiled theme. Numeric spacing values outside the
 explicit scale use `var(--spacing, fallback)`, so a project-defined `--spacing` still wins while the
 compiled fallback (`0.25rem` or the configured base token) keeps the declaration effective.
+`--text-<key>` configures font sizes, and `--font-weight-<key>` can override built-in font
+weight utilities such as `font-bold`. The configuration parser accepts plain `@theme` blocks
+and reports unsupported modifiers.
 
 The implemented CSS-first subset also accepts `@utility` blocks with one or more deterministic
 declarations, plus selector or at-rule `@variant` statements:
@@ -69,8 +72,9 @@ Authored stylesheets also support deterministic build-time discovery directives:
 
 `@plugin` references another declarative JSON or CSS configuration file. Plugin utilities and
 variants are merged in stylesheet then directive order, with later entries replacing same-named
-entries. Only theme tokens explicitly authored by the plugin are overlaid; a plugin MUST NOT change
-the project's preset, browser target, output mode, or execute host code. `@source` paths are resolved
+entries. Theme tokens explicitly authored by the plugin and its extensions are overlaid.
+A plugin MUST NOT change the project's preset, browser target, or output mode. Plugins MUST NOT
+execute host code. `@source` paths are resolved
 relative to the stylesheet by the CLI and scanned recursively for candidates. `inline(...)` content
 is scanned as an additional in-memory source. Negated `@source` forms are intentionally rejected by
 the deterministic extractor. Build directives are compile-time input and are removed from emitted
