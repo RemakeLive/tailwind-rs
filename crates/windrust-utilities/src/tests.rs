@@ -8,6 +8,32 @@ fn fingerprint_distinguishes_equal_order_definition_types() {
 }
 
 #[test]
+fn negative_padding_is_rejected_while_negative_margin_remains_supported() {
+    let theme = windrust_theme::Theme::default();
+    let registry = super::UtilityRegistry::new();
+
+    for raw in ["-p-4", "-px-4", "-py-4", "-ps-4", "-pe-4", "-pt-4", "-pr-4", "-pb-4", "-pl-4"] {
+        let ast = windrust_syntax::parse(raw).expect("valid candidate syntax");
+        let err = super::resolve(&ast, &theme, &registry).expect_err("padding cannot be negative");
+        assert_eq!(err.kind(), super::UtilityErrorKind::UnsupportedNegative, "{raw}");
+    }
+
+    for raw in ["-m-4", "-mx-4", "-my-4", "-ms-4", "-me-4", "-mt-4", "-mr-4", "-mb-4", "-ml-4"] {
+        let ast = windrust_syntax::parse(raw).expect("valid candidate syntax");
+        super::resolve(&ast, &theme, &registry).expect("margin supports negative values");
+    }
+
+    assert_eq!(
+        registry.descriptor("p").expect("padding descriptor").negative_policy,
+        super::NegativePolicy::Unsupported
+    );
+    assert_eq!(
+        registry.descriptor("m").expect("margin descriptor").negative_policy,
+        super::NegativePolicy::Allowed
+    );
+}
+
+#[test]
 fn negative_spacing_rejects_keyword_values() {
     let theme = windrust_theme::Theme::default();
     let registry = super::UtilityRegistry::new();

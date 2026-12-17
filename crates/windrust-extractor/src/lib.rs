@@ -390,7 +390,7 @@ fn template_regions(
         let name = &bytes[start..end];
         let is_script = name.eq_ignore_ascii_case(b"script");
         let (tag_end, self_closing, script) =
-            read_attributes(source, end, closing, framework, standalone_script, &mut regions);
+            read_attributes(source, end, closing, framework, &mut regions);
         #[cfg(not(feature = "script-extraction"))]
         let _ = script;
         #[cfg(feature = "script-extraction")]
@@ -448,7 +448,6 @@ fn read_attributes(
     start: usize,
     closing: bool,
     framework: Framework,
-    standalone_script: bool,
     regions: &mut TemplateRegions,
 ) -> (usize, bool, ScriptAttributes) {
     let bytes = source.as_bytes();
@@ -495,15 +494,7 @@ fn read_attributes(
             script.executable = is_javascript_type(value);
         }
         if !closing {
-            record_attribute(
-                source,
-                cursor..end,
-                name,
-                value,
-                framework,
-                standalone_script,
-                regions,
-            );
+            record_attribute(source, cursor..end, name, value, framework, regions);
         }
         cursor = next;
     }
@@ -563,7 +554,6 @@ fn record_attribute(
     name: &[u8],
     value: AttributeValue,
     framework: Framework,
-    standalone_script: bool,
     regions: &mut TemplateRegions,
 ) {
     if framework == Framework::Svelte && name.starts_with(b"class:") && name.len() > 6 {
@@ -576,7 +566,7 @@ fn record_attribute(
                     || name.eq_ignore_ascii_case(b"v-bind:class"))
             {
                 regions.vue_bindings.push(contents);
-            } else if is_static_class_attribute(name, standalone_script)
+            } else if is_static_class_attribute(name)
                 && source.get(contents.clone()).is_some_and(|value| !value.contains("${"))
             {
                 regions.classes.push(contents);
@@ -591,14 +581,10 @@ fn record_attribute(
     }
 }
 
-fn is_static_class_attribute(name: &[u8], standalone_script: bool) -> bool {
-    if standalone_script {
-        matches!(name, b"class" | b"className" | b"class:list" | b"classList")
-    } else {
-        [b"class".as_slice(), b"className", b"class:list", b"classList"]
-            .iter()
-            .any(|expected| name.eq_ignore_ascii_case(expected))
-    }
+fn is_static_class_attribute(name: &[u8]) -> bool {
+    [b"class".as_slice(), b"className", b"class:list", b"classList"]
+        .iter()
+        .any(|expected| name.eq_ignore_ascii_case(expected))
 }
 
 fn skip_while(bytes: &[u8], mut cursor: usize, predicate: impl Fn(u8) -> bool) -> usize {
@@ -1037,7 +1023,14 @@ const value = 'grid';
             r#"See https://example.net /* notes */ <div title="trail\" CLASS="p-4"></div>"#;
         let classes = extract_for_framework(source, Framework::Html).expect("valid HTML");
         assert_eq!(classes.iter().map(|class| class.raw()).collect::<Vec<_>>(), ["p-4"]);
-        assert!(raws(r#"<div CLASS="p-4" />"#).is_empty());
+
+        let mixed_case = r#"<div CLASS="p-4" />"#;
+        assert_eq!(raws(mixed_case), ["p-4"]);
+        for framework in [Framework::Html, Framework::Vue, Framework::Svelte, Framework::Astro] {
+            let candidates =
+                extract_for_framework(mixed_case, framework).expect("valid mixed-case markup");
+            assert_eq!(candidates.iter().map(|class| class.raw()).collect::<Vec<_>>(), ["p-4"]);
+        }
     }
 
     #[test]

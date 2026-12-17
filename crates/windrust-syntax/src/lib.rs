@@ -672,8 +672,12 @@ impl ParseError {
     #[must_use]
     pub fn to_diagnostic(&self, source: SourceId, span: Span) -> Diagnostic {
         let relative = u32::try_from(self.offset).unwrap_or(u32::MAX);
-        let absolute = span.start() + relative.min(span.len());
-        let byte = if span.is_empty() { self.offset } else { absolute as usize };
+        let absolute = if span.is_empty() {
+            span.start().saturating_add(relative)
+        } else {
+            span.start() + relative.min(span.len())
+        };
+        let byte = absolute;
         Diagnostic::error(self.kind.code(), format!("{} at byte {byte}", self.description()))
             .with_source(source)
             .with_span(Span::empty(absolute))
@@ -730,6 +734,12 @@ pub fn parse(candidate: &str) -> Result<CandidateAst<'_>, ParseError> {
         candidate.strip_prefix('!').map_or((false, candidate), |body| (true, body));
     let (trailing_important, body) =
         body.strip_suffix('!').map_or((false, body), |body| (true, body));
+    if leading_important && trailing_important {
+        return Err(ParseError::new(
+            ParseErrorKind::UnexpectedTrailingCharacters,
+            candidate.len() - 1,
+        ));
+    }
     let important = leading_important || trailing_important;
     if body.is_empty() {
         return Err(ParseError::new(ParseErrorKind::EmptyUtility, candidate.len()));
@@ -750,6 +760,9 @@ pub fn parse(candidate: &str) -> Result<CandidateAst<'_>, ParseError> {
     }
     if utility_segment.is_empty() {
         return Err(ParseError::new(ParseErrorKind::EmptyUtility, offset));
+    }
+    if utility_segment.starts_with('!') {
+        return Err(ParseError::new(ParseErrorKind::UnexpectedTrailingCharacters, offset));
     }
     let utility = parse_utility(utility_segment).map_err(|error| error.shifted(offset))?;
 
@@ -1767,12 +1780,42 @@ mod tests {
             ("!md::p-4", 4),
             ("é:hover:[]:p-4", 10),
             ("hover:w-[]", 9),
-            ("!hover:-w-[]!", 11),
+            ("!hover:-w-[]", 11),
             ("!md:bg-red/[]", 12),
             ("md:bg-red/", 10),
             ("md:w-[", 5),
         ] {
             assert_eq!(parse(candidate).unwrap_err().offset(), expected, "{candidate}");
+        }
+    }
+
+    #[test]
+    fn important_markers_are_not_duplicated_or_nested_in_the_utility() {
+        for candidate in ["!p-4", "p-4!", "content-['!']", "w-[calc(100%_-_1rem!)]"] {
+            assert!(parse(candidate).is_ok(), "{candidate}");
+        }
+
+        for (candidate, offset) in [("hover:!!p-4", 6), ("!p-4!", 4)] {
+            let error = parse(candidate).unwrap_err();
+            assert_eq!(error.kind(), ParseErrorKind::UnexpectedTrailingCharacters, "{candidate}");
+            assert_eq!(error.offset(), offset, "{candidate}");
+        }
+    }
+
+    #[test]
+    fn parse_diagnostics_report_absolute_bounded_bytes() {
+        let error = parse("hover:w-[]").unwrap_err();
+        assert_eq!(error.offset(), 9);
+
+        for (span, expected) in [
+            (Span::new(0, 10).expect("valid span"), 9),
+            (Span::new(10, 20).expect("valid span"), 19),
+            (Span::new(10, 15).expect("valid span"), 15),
+            (Span::empty(10), 19),
+        ] {
+            let diagnostic = error.to_diagnostic(SourceId::new("src/app.html"), span);
+            assert_eq!(diagnostic.span(), Some(Span::empty(expected)));
+            assert!(diagnostic.message().ends_with(&format!("at byte {expected}")));
         }
     }
 

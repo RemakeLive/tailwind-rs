@@ -238,12 +238,25 @@ test("hosted benchmark comparison tolerates noise and gates significant regressi
   };
   assert.equal(check("compile\t7\t9\t125\t1").status, 0);
   assert.equal(check("compile\t7\t9\t130\t1600").status, 0);
+  assert.equal(check("compile\t7\t9\t130\t625").status, 0);
   const regression = check("compile\t7\t9\t130\t1");
   assert.equal(regression.status, 1);
   assert.match(regression.stdout, /compile increased 30\.0%/);
   assert.equal(check("compile\t7\t9\t130\t1", "--acknowledged").status, 0);
   assert.match(check("compile\t8\t9\t130\t1").stderr, /no comparable workloads/);
   assert.match(check("compile\t7\t9\t130\tinvalid").stderr, /Invalid benchmark summary row/);
+  assert.match(
+    check("compile\t7\t9\t130\t1\ncompile\t7\t9\t131\t1").stderr,
+    /Invalid benchmark summary row/
+  );
+  assert.match(check("compile\t7\t1\t130\t1").stderr, /Invalid benchmark summary row/);
+  assert.match(check("compile\t7\t9\t130\t1\textra").stderr, /Invalid benchmark summary row/);
+
+  writeFileSync(current, `case\titerations\tsamples\tmedian_ns\tvariance\ncompile\t7\t9\t130\t1\n`);
+  const invalidHeader = spawnSync(process.execPath,
+    [join(root, "scripts/check-benchmark-regression.mjs"), baseline, current],
+    { encoding: "utf8" });
+  assert.match(invalidHeader.stderr, /Invalid benchmark summary header/);
 });
 
 test("Bun docs and demo components have no dead hash links", () => {

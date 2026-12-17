@@ -168,9 +168,9 @@ On the current development branch, scripts can distinguish these outcomes.
 | 2 | Usage error, such as missing build inputs or incompatible options. |
 
 A failed candidate check still writes its report to stdout. Capture it even when
-the process exits with code 1. `validate` requires a valid result with no diagnostics,
-so a browser warning can fail validation even when CSS is available.
+the process exits with code 1. `validate` requires emitted CSS without error
+diagnostics, so a browser-only warning does not fail validation in this checkout.
 
-**Version difference.** In v0.2.0, usage errors also return 1 and `explain` returns 1
-for warning-only results. On the development branch, `explain` succeeds when it
-produces CSS without error diagnostics.
+**Version difference.** Released v0.2.0 binaries return 1 for usage errors and for
+warning-only `explain` results. Builds from this source checkout return 2 for usage
+errors, and `explain` succeeds when it produces CSS without error diagnostics.

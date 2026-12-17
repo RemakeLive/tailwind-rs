@@ -1393,8 +1393,8 @@ impl Compiler {
         let explanation = self.explain(request);
         ValidationResult {
             candidate,
-            valid: explanation.status == ResolutionStatus::Valid
-                && explanation.diagnostics.is_empty(),
+            valid: explanation.css.is_some()
+                && !explanation.diagnostics.iter().any(|diagnostic| diagnostic.severity == "error"),
             status: explanation.status,
             diagnostics: explanation.diagnostics,
             alternatives: explanation.alternatives,

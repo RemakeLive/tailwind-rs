@@ -37,7 +37,7 @@ for (const [name, measurement] of current) {
   compared++;
   const change = (measurement.median / previous.median - 1) * 100;
   // The coarse percentage floor alone can fire on noisy hosted runners.
-  const noise = 3 * Math.sqrt(measurement.variance / measurement.samples + previous.variance / previous.samples);
+  const noise = 3 * Math.sqrt(Math.PI / 2) * Math.sqrt(measurement.variance / measurement.samples + previous.variance / previous.samples);
   if (change > regressionLimit && measurement.median - previous.median > noise) {
     console.log(`Benchmark regression: ${name} increased ${change.toFixed(1)}% (limit ${regressionLimit}%).`);
     regressions++;

@@ -1387,7 +1387,7 @@ fn descriptor_for(name: &str, definition: &UtilityDefinition) -> UtilityDescript
             ),
             UtilityDefinition::Spacing { margin, edge, .. } => (
                 ValueSchema::new(ValueNamespace::Spacing, true, ArbitraryPolicy::Allowed),
-                NegativePolicy::Allowed,
+                if *margin { NegativePolicy::Allowed } else { NegativePolicy::Unsupported },
                 ArbitraryPolicy::Allowed,
                 spacing_properties(*margin, *edge),
                 UtilityCategory::SpacingSizing,

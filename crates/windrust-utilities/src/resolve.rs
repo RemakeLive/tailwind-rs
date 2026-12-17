@@ -643,6 +643,13 @@ pub fn resolve(
         }
         UtilityDefinition::Spacing { margin, edge, .. } => {
             ensure_no_modifier(utility.modifier(), family)?;
+            if !*margin && utility.is_negative() {
+                return Err(UtilityError::new(
+                    UtilityErrorKind::UnsupportedNegative,
+                    family,
+                    value_text,
+                ));
+            }
             let value = required_value(effective_value, family)?;
             let value = if *margin
                 && matches!(value, ValueAst::Named("auto"))
