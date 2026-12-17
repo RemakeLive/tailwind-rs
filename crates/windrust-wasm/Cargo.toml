@@ -28,7 +28,7 @@ windrust-utilities = { version = "0.2.0", path = "../windrust-utilities" }
 windrust-merge = { version = "0.2.0", path = "../windrust-merge" }
 windrust-span = { version = "0.2.0", path = "../windrust-span" }
 windrust-swc = { version = "0.2.0", path = "../windrust-swc" }
-wasm-bindgen = "0.2"
+wasm-bindgen = "=0.2.127"
 
 [lints]
 workspace = true

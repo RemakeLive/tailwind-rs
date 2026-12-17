@@ -1,0 +1,32 @@
+name: Documentation and example consistency
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**/*.md'
+      - 'examples/bun/src/docs/**'
+      - 'examples/bun/src/components/**'
+  pull_request:
+    paths:
+      - '**/*.md'
+      - 'examples/bun/src/docs/**'
+      - 'examples/bun/src/components/**'
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  consistency:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: test -s LICENSE-MIT && test -s LICENSE-APACHE && test -s .github/SECURITY.md
+      - run: node --test scripts/repo-consistency.test.mjs

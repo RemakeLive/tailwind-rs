@@ -79,9 +79,12 @@ WINDRUST_BENCH_REPORT_DIR=/tmp/windrust-bench \
 CI uploads the summary, sample timings, run log, CPU/OS/toolchain metadata and comparison as
 the `windrust-benchmark` artifact. The job summary compares medians to a recent successful
 `main` run when the fixture, CPU, operating system family, and toolchain metadata match.
-Otherwise it shows the measurements without a delta. These comparisons are advisory
-because hosted runner timings vary even with matching metadata. Repeat measurements before
-attributing a regression to a code change.
+Otherwise it shows the measurements without a delta. For a matching baseline, a workload
+fails CI if its median rises by more than 25% and the increase exceeds three times the
+combined standard error estimated from the two sets of timing samples. Hosted runner
+timings still vary. Review the measurements and repeat the benchmark before attributing a
+change to the code. A maintainer can apply the `benchmark-regression-accepted` PR label
+to acknowledge an intentional regression.
 
 ## Allocation strategy
 

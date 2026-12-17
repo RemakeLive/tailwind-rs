@@ -4,6 +4,9 @@
   "description": "Bun bundler and fullstack adapter for windrust.",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/RemakeLive/windrust",
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "engines": {
     "bun": ">=1.4.0"

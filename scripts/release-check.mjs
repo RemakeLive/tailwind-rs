@@ -135,38 +135,47 @@ function runWasmGate() {
 }
 
 console.log(`windrust local release check${strict ? " (strict: required skips fail)" : ""}`);
+if (strict) {
+  const status = spawnSync("git", ["status", "--porcelain"], {
+    cwd: repositoryRoot,
+    encoding: "utf8"
+  });
+  if (status.status !== 0 || status.stdout.trim()) {
+    console.error("FAIL strict release verification requires a clean Git checkout.");
+    process.exit(1);
+  }
+}
 
 const npmReady = runNpm("Clean npm install", ["ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
 run("Rust format", "cargo", ["fmt", "--all", "--", "--check"]);
-run("Rust Clippy", "cargo", ["clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"]);
-run("Rust workspace tests", "cargo", ["test", "--workspace", "--all-features"]);
-run("Malformed input property tests", "cargo", ["test", "malformed", "--workspace", "--all-features"]);
-run("Compiler conformance", "cargo", ["test", "-p", "windrust-compiler", "--test", "conformance"]);
-run("Stylesheet Rust tests", "cargo", ["test", "-p", "windrust-stylesheet"]);
-run("@apply conformance", "cargo", ["test", "-p", "windrust-stylesheet", "--test", "apply_fixtures"]);
-run("Rust benchmark", "cargo", ["bench", "-p", "windrust-bench"]);
-// Workspace crates intentionally share the pre-1.0 version while they are
-// unpublished. Cargo's normal package verification resolves path dependencies
-// from crates.io, which can select an older copy of a sibling crate and make a
-// valid local workspace fail. Packaging still validates manifests, included
-// files, and tarball creation here; the workspace build/test gates above cover
-// local compilation until the crates are published together.
-run("Rust package artifacts", "cargo", ["package", "--allow-dirty", "--workspace", "--no-verify"]);
+run("Rust Clippy", "cargo", ["clippy", "--locked", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"]);
+run("Rust workspace tests", "cargo", ["test", "--locked", "--workspace", "--all-features"]);
+run("Malformed input property tests", "cargo", ["test", "--locked", "malformed", "--workspace", "--all-features"]);
+run("Compiler conformance", "cargo", ["test", "--locked", "-p", "windrust-compiler", "--test", "conformance"]);
+run("Stylesheet Rust tests", "cargo", ["test", "--locked", "-p", "windrust-stylesheet"]);
+run("@apply conformance", "cargo", ["test", "--locked", "-p", "windrust-stylesheet", "--test", "apply_fixtures"]);
+run("Rust benchmark", "cargo", ["bench", "--locked", "-p", "windrust-bench"]);
+// The lenient local mode can inspect packages from a working tree. Strict releases
+// verify the packaged sources under the same locked packaging command as CI.
+run("Rust package artifacts", "cargo", [
+  "package", "--locked", "--workspace",
+  ...(strict ? [] : ["--allow-dirty", "--no-verify"])
+]);
 run("Rust dependency audit", "cargo", ["audit"], {
   when: () => commandAvailable("cargo-audit", ["--version"]) || commandAvailable("cargo", ["audit", "--version"]),
   skipReason: "cargo-audit is not installed"
 });
-run("Rust dependency and license policy", "cargo", ["deny", "check"], {
+run("Rust dependency and license policy", "cargo", ["deny", "--locked", "check"], {
   when: () => commandAvailable("cargo-deny", ["--version"]) || commandAvailable("cargo", ["deny", "--version"]),
   skipReason: "cargo-deny is not installed"
 });
 
 const msrvAvailable = commandAvailable("cargo", ["+1.88", "--version"]);
-run("Rust 1.88 check", "cargo", ["+1.88", "check", "--workspace", "--all-targets", "--all-features"], {
+run("Rust 1.88 check", "cargo", ["+1.88", "check", "--locked", "--workspace", "--all-targets", "--all-features"], {
   when: () => msrvAvailable,
   skipReason: "Rust 1.88 toolchain is not installed"
 });
-run("Rust 1.88 tests", "cargo", ["+1.88", "test", "--workspace", "--all-features"], {
+run("Rust 1.88 tests", "cargo", ["+1.88", "test", "--locked", "--workspace", "--all-features"], {
   when: () => msrvAvailable,
   skipReason: "Rust 1.88 toolchain is not installed"
 });
@@ -191,8 +200,8 @@ if (currentPlatform) {
     const nodeSmoke = runWorkspaceScript("Current-platform native Node smoke", "test:native", "@windrust/node");
     currentPlatformEvidence = nodeBuild && nodeSmoke;
     runReleaseNpm("Vite production smoke", ["run", "smoke:vite"]);
-    runReleaseNpm("Packed Node clean-project smoke", ["run", "smoke:packed-node"]);
-    runReleaseNpm("Packed Bun clean-project smoke", ["run", "smoke:packed-bun"], {
+    runReleaseNpm("Packed Node clean-project smoke", ["run", "smoke:packed-node", "--", "--built-native"]);
+    runReleaseNpm("Packed Bun clean-project smoke", ["run", "smoke:packed-bun", "--", "--built-native"], {
       when: () => commandAvailable("bun", ["--version"]),
       skipReason: "Bun is not installed"
     });
