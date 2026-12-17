@@ -434,6 +434,7 @@ enum RuleKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CssRule {
     order: OrderKey,
+    stacked_variant_order: Vec<u16>,
     kind: RuleKind,
 }
 
@@ -445,7 +446,11 @@ impl CssRule {
         selector: impl Into<String>,
         declarations: Vec<CssDeclaration>,
     ) -> Self {
-        Self { order, kind: RuleKind::Style { selector: selector.into(), declarations } }
+        Self {
+            order,
+            stacked_variant_order: Vec::new(),
+            kind: RuleKind::Style { selector: selector.into(), declarations },
+        }
     }
 
     /// Creates an at-rule containing nested rules.
@@ -458,14 +463,38 @@ impl CssRule {
     ) -> Self {
         Self {
             order,
+            stacked_variant_order: Vec::new(),
             kind: RuleKind::AtRule { name: name.into(), prelude: prelude.into(), children },
         }
     }
 
-    /// Returns this rule's explicit ordering key.
+    /// Returns this rule's compact ordering key. Use [Self::compare_order] for cascade sorting.
     #[must_use]
     pub const fn order(&self) -> OrderKey {
         self.order
+    }
+
+    /// Sets the remaining variant ranks, highest first, after the compact key's primary rank.
+    #[must_use]
+    pub fn with_stacked_variant_order(mut self, ranks: Vec<u16>) -> Self {
+        self.stacked_variant_order = ranks;
+        self
+    }
+
+    /// Compares cascade ordering, including the extra ranks of stacked variants.
+    #[must_use]
+    pub fn compare_order(&self, other: &Self) -> Ordering {
+        let a = &self.order;
+        let b = &other.order;
+        (a.layer, a.variant, a.width_order, &a.container_width_order)
+            .cmp(&(b.layer, b.variant, b.width_order, &b.container_width_order))
+            .then_with(|| self.stacked_variant_order.len().cmp(&other.stacked_variant_order.len()))
+            // For equally deep stacks, higher secondary ranks precede lower
+            // ones, so md:focus comes before md:hover regardless of the hash.
+            .then_with(|| other.stacked_variant_order.cmp(&self.stacked_variant_order))
+            .then_with(|| {
+                (a.utility, a.modifier, a.tie_breaker).cmp(&(b.utility, b.modifier, b.tie_breaker))
+            })
     }
 
     /// Returns the style selector when this is a style rule.
@@ -553,9 +582,10 @@ impl CssRule {
     #[must_use]
     pub fn with_selector(&self, selector: impl Into<String>) -> Option<Self> {
         match &self.kind {
-            RuleKind::Style { declarations, .. } => {
-                Some(Self::style(self.order, selector, declarations.clone()))
-            }
+            RuleKind::Style { declarations, .. } => Some(
+                Self::style(self.order, selector, declarations.clone())
+                    .with_stacked_variant_order(self.stacked_variant_order.clone()),
+            ),
             RuleKind::AtRule { .. } => None,
         }
     }
@@ -563,13 +593,30 @@ impl CssRule {
     /// Creates a copy with a different explicit ordering key.
     #[must_use]
     pub fn with_order(&self, order: OrderKey) -> Self {
-        Self { order, kind: self.kind.clone() }
+        Self {
+            order,
+            stacked_variant_order: self.stacked_variant_order.clone(),
+            kind: self.kind.clone(),
+        }
     }
 
     /// Returns a copy with every declaration marked important or unimportant.
     #[must_use]
     pub fn with_important(&self, important: bool) -> Self {
-        Self { order: self.order, kind: map_important(&self.kind, important) }
+        Self {
+            order: self.order,
+            stacked_variant_order: self.stacked_variant_order.clone(),
+            kind: map_important(&self.kind, important),
+        }
+    }
+
+    /// Transforms or removes the immediate children of an at-rule, preserving its ordering.
+    #[must_use]
+    pub fn filter_map_children(mut self, mapper: impl FnMut(Self) -> Option<Self>) -> Self {
+        if let RuleKind::AtRule { children, .. } = &mut self.kind {
+            *children = std::mem::take(children).into_iter().filter_map(mapper).collect();
+        }
+        self
     }
 
     /// Maps every nested style selector while preserving the rule structure.
@@ -578,7 +625,11 @@ impl CssRule {
     where
         F: FnMut(&str) -> String,
     {
-        Self { order: self.order, kind: map_rule_kind(&self.kind, &mut mapper) }
+        Self {
+            order: self.order,
+            stacked_variant_order: self.stacked_variant_order.clone(),
+            kind: map_rule_kind(&self.kind, &mut mapper),
+        }
     }
 }
 
@@ -637,6 +688,24 @@ impl CssDocument {
         render_rules(&self.rules, mode, 0)
     }
 
+    /// Serializes borrowed rules in deterministic order, optionally scoping style selectors.
+    ///
+    /// An unscoped serialization reads the rule tree directly. If a scope is provided,
+    /// selectors are transformed before sorting in the same way as [`Self::scoped`].
+    #[must_use]
+    pub fn serialize_rules<'a>(
+        rules: impl IntoIterator<Item = &'a CssRule>,
+        mode: CssSerializationMode,
+        scope: Option<&str>,
+    ) -> String {
+        if let Some(scope) = scope {
+            let scoped = rules.into_iter().map(|rule| scope_rule(rule, scope)).collect::<Vec<_>>();
+            render_rules(&scoped, mode, 0)
+        } else {
+            render_rules(rules, mode, 0)
+        }
+    }
+
     /// Returns a copy with every style selector scoped under `scope`.
     ///
     /// Scoping prefixes each complex selector in a selector list with the scope as a
@@ -649,18 +718,16 @@ impl CssDocument {
     /// rewritten.
     #[must_use]
     pub fn scoped(&self, scope: &str) -> Self {
-        Self { rules: self.rules.iter().map(|rule| scope_rule(rule, scope, true)).collect() }
+        Self { rules: self.rules.iter().map(|rule| scope_rule(rule, scope)).collect() }
     }
 }
 
-fn scope_rule(rule: &CssRule, scope: &str, top_level: bool) -> CssRule {
+fn scope_rule(rule: &CssRule, scope: &str) -> CssRule {
     match (rule.at_rule_name(), rule.children()) {
-        (Some(name), Some(_children))
-            if name.trim_start_matches("@").eq_ignore_ascii_case("keyframes")
-                || name
-                    .trim_start_matches("@")
-                    .strip_prefix("-webkit-")
-                    .is_some_and(|rest| rest.eq_ignore_ascii_case("keyframes")) =>
+        (Some(name), Some(_))
+            if ["keyframes", "-webkit-keyframes", "-moz-keyframes"]
+                .iter()
+                .any(|keyword| name.trim_start_matches('@').eq_ignore_ascii_case(keyword)) =>
         {
             rule.clone()
         }
@@ -668,17 +735,15 @@ fn scope_rule(rule: &CssRule, scope: &str, top_level: bool) -> CssRule {
             rule.order(),
             rule.at_rule_name().unwrap_or_default(),
             rule.prelude().unwrap_or_default(),
-            children.iter().map(|child| scope_rule(child, scope, false)).collect(),
-        ),
-        _ => {
-            let _ = top_level;
-            match rule.selector() {
-                Some(selector) => rule
-                    .with_selector(scope_selector_list(scope, selector))
-                    .unwrap_or_else(|| rule.clone()),
-                None => rule.clone(),
-            }
-        }
+            children.iter().map(|child| scope_rule(child, scope)).collect(),
+        )
+        .with_stacked_variant_order(rule.stacked_variant_order.clone()),
+        _ => match rule.selector() {
+            Some(selector) => rule
+                .with_selector(scope_selector_list(scope, selector))
+                .unwrap_or_else(|| rule.clone()),
+            None => rule.clone(),
+        },
     }
 }
 
@@ -956,85 +1021,75 @@ struct CssValueFeatureScan {
     calc_keywords: bool,
 }
 
-impl CssValueFeatureScan {
-    fn absorb(&mut self, other: Self) {
-        self.container_units |= other.container_units;
-        self.viewport_unit_variants |= other.viewport_unit_variants;
-        self.calc_keywords |= other.calc_keywords;
-    }
-}
-
-fn scan_css_value(value: &str) -> CssValueFeatureScan {
-    let mut input = cssparser::ParserInput::new(value);
-    let mut parser = cssparser::Parser::new(&mut input);
-    scan_css_value_parser(&mut parser, false)
-}
-
-fn scan_css_value_parser(
-    parser: &mut cssparser::Parser<'_, '_>,
-    in_calc: bool,
-) -> CssValueFeatureScan {
+fn scan_css_value(mut value: &str) -> CssValueFeatureScan {
+    use cssparser::Token;
     let mut scan = CssValueFeatureScan::default();
-    while let Ok(token) = parser.next() {
-        let token = token.clone();
-        match token {
-            cssparser::Token::Dimension { ref unit, .. } => {
-                scan.container_units |=
-                    matches!(unit.as_ref(), "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax");
-                scan.viewport_unit_variants |= matches!(
-                    unit.as_ref(),
-                    "svw"
-                        | "svh"
-                        | "svb"
-                        | "svi"
-                        | "svmax"
-                        | "svmin"
-                        | "lvw"
-                        | "lvh"
-                        | "lvb"
-                        | "lvi"
-                        | "lvmax"
-                        | "lvmin"
-                        | "dvw"
-                        | "dvh"
-                        | "dvb"
-                        | "dvi"
-                        | "dvmax"
-                        | "dvmin"
-                        | "vb"
-                        | "vi"
-                );
-            }
-            cssparser::Token::Ident(ref ident) => {
-                scan.calc_keywords |=
-                    in_calc && matches!(ident.as_ref(), "infinity" | "pi" | "e" | "nan");
-            }
-            cssparser::Token::Function(ref name) => {
-                let nested_in_calc = in_calc || name.as_ref().eq_ignore_ascii_case("calc");
-                if let Ok(nested) = parser.parse_nested_block(|nested| {
-                    Ok::<CssValueFeatureScan, cssparser::ParseError<'_, ()>>(scan_css_value_parser(
-                        nested,
-                        nested_in_calc,
-                    ))
-                }) {
-                    scan.absorb(nested);
+    let mut depth = 0_usize;
+    let mut outer_calc = None;
+
+    // A parser skips the body of a block on its next read. Restart immediately
+    // after each opening token instead. Each byte is consumed once, regardless
+    // of nesting depth, and strings, comments and URLs still use CSS tokenization.
+    loop {
+        let mut input = cssparser::ParserInput::new(value);
+        let mut parser = cssparser::Parser::new(&mut input);
+        loop {
+            let Ok(token) = parser.next() else { return scan };
+            match token {
+                Token::Dimension { unit, .. } => {
+                    scan.container_units |=
+                        matches!(unit.as_ref(), "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax");
+                    scan.viewport_unit_variants |= matches!(
+                        unit.as_ref(),
+                        "svw"
+                            | "svh"
+                            | "svb"
+                            | "svi"
+                            | "svmax"
+                            | "svmin"
+                            | "lvw"
+                            | "lvh"
+                            | "lvb"
+                            | "lvi"
+                            | "lvmax"
+                            | "lvmin"
+                            | "dvw"
+                            | "dvh"
+                            | "dvb"
+                            | "dvi"
+                            | "dvmax"
+                            | "dvmin"
+                            | "vb"
+                            | "vi"
+                    );
                 }
-            }
-            cssparser::Token::ParenthesisBlock
-            | cssparser::Token::SquareBracketBlock
-            | cssparser::Token::CurlyBracketBlock => {
-                if let Ok(nested) = parser.parse_nested_block(|nested| {
-                    Ok::<CssValueFeatureScan, cssparser::ParseError<'_, ()>>(scan_css_value_parser(
-                        nested, in_calc,
-                    ))
-                }) {
-                    scan.absorb(nested);
+                Token::Ident(ident) => {
+                    scan.calc_keywords |= outer_calc.is_some()
+                        && matches!(ident.as_ref(), "infinity" | "pi" | "e" | "nan");
                 }
+                Token::Function(_)
+                | Token::ParenthesisBlock
+                | Token::SquareBracketBlock
+                | Token::CurlyBracketBlock => {
+                    depth += 1;
+                    if outer_calc.is_none()
+                        && matches!(token, Token::Function(name) if name.eq_ignore_ascii_case("calc"))
+                    {
+                        outer_calc = Some(depth);
+                    }
+                    value = &value[parser.position().byte_index()..];
+                    break;
+                }
+                Token::CloseParenthesis | Token::CloseSquareBracket | Token::CloseCurlyBracket => {
+                    if outer_calc == Some(depth) {
+                        outer_calc = None;
+                    }
+                    depth = depth.saturating_sub(1);
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
-    scan
 }
 
 fn map_rule_kind<F>(kind: &RuleKind, mapper: &mut F) -> RuleKind
@@ -1052,6 +1107,7 @@ where
                 .iter()
                 .map(|child| CssRule {
                     order: child.order,
+                    stacked_variant_order: child.stacked_variant_order.clone(),
                     kind: map_rule_kind(&child.kind, mapper),
                 })
                 .collect(),
@@ -1077,8 +1133,12 @@ fn map_important(kind: &RuleKind, important: bool) -> RuleKind {
     }
 }
 
-fn render_rules(rules: &[CssRule], mode: CssSerializationMode, indent: usize) -> String {
-    let mut ordered = rules.iter().collect::<Vec<_>>();
+fn render_rules<'a>(
+    rules: impl IntoIterator<Item = &'a CssRule>,
+    mode: CssSerializationMode,
+    indent: usize,
+) -> String {
+    let mut ordered = rules.into_iter().collect::<Vec<_>>();
     ordered.sort_by(|left, right| compare_rules(left, right, mode));
 
     let separator = match mode {
@@ -1090,8 +1150,7 @@ fn render_rules(rules: &[CssRule], mode: CssSerializationMode, indent: usize) ->
 }
 
 fn compare_rules(left: &CssRule, right: &CssRule, mode: CssSerializationMode) -> Ordering {
-    left.order
-        .cmp(&right.order)
+    left.compare_order(right)
         .then_with(|| render_rule(left, mode, 0).cmp(&render_rule(right, mode, 0)))
 }
 
@@ -1270,6 +1329,25 @@ mod tests {
         assert_eq!(report.unsupported, report.required);
         assert!(!report.is_supported());
         assert_eq!(BrowserTarget::parse("safari-15"), Some(BrowserTarget::Safari15));
+    }
+
+    #[test]
+    fn browser_checks_keep_features_inside_deep_values_and_restore_math_context() {
+        let value = format!("{}1cqw{} pi", "calc(".repeat(10_000), ")".repeat(10_000));
+        let rule =
+            CssRule::style(OrderKey::default(), ".deep", vec![CssDeclaration::new("width", value)]);
+        assert_eq!(
+            rule.browser_support(BrowserTarget::Safari15).unsupported,
+            vec![CssFeature::ContainerUnits]
+        );
+    }
+
+    #[test]
+    fn deep_value_blocks_do_not_hide_features_in_sibling_tokens() {
+        for (prefix, suffix) in [("f(", ")"), ("[", "]")] {
+            let value = format!("{}1px{} 2cqw", prefix.repeat(10_000), suffix.repeat(10_000));
+            assert!(super::scan_css_value(&value).container_units);
+        }
     }
 
     #[test]
@@ -1557,6 +1635,20 @@ mod scope_tests {
         let scoped = document.scoped(".widget").to_css(CssSerializationMode::Minified);
         assert!(scoped.contains(".widget.dark{"), "{scoped}");
         assert!(!scoped.contains(" body"), "{scoped}");
+    }
+
+    #[test]
+    fn scoped_vendor_keyframes_keep_their_offset_selectors() {
+        for name in ["keyframes", "-webkit-keyframes", "-moz-keyframes", "@-MOZ-keyframes"] {
+            let mut document = CssDocument::new();
+            document.push(CssRule::at_rule(
+                OrderKey::new(0, 0, 0, 0),
+                name,
+                "spin",
+                vec![style("from"), style("50%")],
+            ));
+            assert_eq!(document.scoped(".scope"), document);
+        }
     }
 
     #[test]

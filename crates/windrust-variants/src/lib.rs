@@ -417,40 +417,56 @@ impl VariantRegistry {
         candidate
             .variants()
             .iter()
-            .map(|variant| match variant.kind() {
-                VariantKind::Named { name, value, modifier } => self
-                    .get(labeled_relational_variant(name, modifier).map_or(name, |(base, _)| base))
-                    .map_or_else(
-                        || {
-                            if let Some(order) =
-                                container_variant_order(name, value, modifier, theme)
-                            {
-                                order
-                            } else if theme.breakpoint(name).is_some() {
-                                breakpoint_order(name, theme)
-                            } else if let Some(order) = width_variant_order(name, value, theme) {
-                                order
-                            } else if (value.is_some()
-                                && matches!(name, "has" | "not" | "in" | "min" | "max"))
-                                || name.starts_with("has-")
-                                || name.starts_with("not-")
-                                || name.starts_with("in-")
-                                || name.starts_with("min-")
-                                || name.starts_with("max-")
-                                || name.starts_with("cq-")
-                                || matches!(name, "cq" | "cq-max")
-                            {
-                                500
-                            } else {
-                                breakpoint_order(name, theme)
-                            }
-                        },
-                        VariantDefinition::order,
-                    ),
-                VariantKind::Arbitrary { .. } | VariantKind::ArbitraryAtRule { .. } => 500,
-            })
+            .map(|variant| self.variant_rank(variant, theme))
             .max()
             .unwrap_or(0)
+    }
+
+    fn stacked_order(&self, candidate: &CandidateAst<'_>, theme: &Theme) -> Vec<u16> {
+        if candidate.variants().len() < 2 {
+            return Vec::new();
+        }
+        let mut ranks: Vec<_> =
+            candidate.variants().iter().map(|variant| self.variant_rank(variant, theme)).collect();
+        // The compact key already compares the highest rank. Compare remaining ranks
+        // from highest to lowest, independently of how the candidate spells its chain.
+        ranks.sort_unstable();
+        ranks.pop();
+        ranks.reverse();
+        ranks
+    }
+
+    fn variant_rank(&self, variant: &VariantAst<'_>, theme: &Theme) -> u16 {
+        match variant.kind() {
+            VariantKind::Named { name, value, modifier } => self
+                .get(labeled_relational_variant(name, modifier).map_or(name, |(base, _)| base))
+                .map_or_else(
+                    || {
+                        if let Some(order) = container_variant_order(name, value, modifier, theme) {
+                            order
+                        } else if theme.breakpoint(name).is_some() {
+                            breakpoint_order(name, theme)
+                        } else if let Some(order) = width_variant_order(name, value, theme) {
+                            order
+                        } else if (value.is_some()
+                            && matches!(name, "has" | "not" | "in" | "min" | "max"))
+                            || name.starts_with("has-")
+                            || name.starts_with("not-")
+                            || name.starts_with("in-")
+                            || name.starts_with("min-")
+                            || name.starts_with("max-")
+                            || name.starts_with("cq-")
+                            || matches!(name, "cq" | "cq-max")
+                        {
+                            500
+                        } else {
+                            breakpoint_order(name, theme)
+                        }
+                    },
+                    VariantDefinition::order,
+                ),
+            VariantKind::Arbitrary { .. } | VariantKind::ArbitraryAtRule { .. } => 500,
+        }
     }
 }
 
@@ -606,7 +622,7 @@ pub fn apply(
     for variant in candidate.variants().iter().rev() {
         rule = apply_one(variant, rule, theme, registry)?;
     }
-    Ok(rule)
+    Ok(rule.with_stacked_variant_order(registry.stacked_order(candidate, theme)))
 }
 
 fn apply_one(
@@ -679,21 +695,13 @@ fn apply_one(
                 return apply_named_container_width_variant(
                     width_name,
                     key,
-                    Some(container_name),
+                    container_name,
                     rule,
                     theme,
                 );
             }
             if modifier.is_some() {
                 return Err(VariantError::new(VariantErrorKind::UnknownVariant, name, modifier));
-            }
-            if let Some(breakpoint) = name.strip_prefix("cq-max-") {
-                return apply_named_container_width_variant(
-                    "cq-max", breakpoint, None, rule, theme,
-                );
-            }
-            if let Some(breakpoint) = name.strip_prefix("cq-") {
-                return apply_named_container_width_variant("cq", breakpoint, None, rule, theme);
             }
             if let Some(breakpoint) = theme.breakpoint(name) {
                 let breakpoint = safe_selector(breakpoint, name)?;
@@ -741,54 +749,71 @@ fn apply_one(
 }
 
 fn selector_list_items(selector: &str) -> Vec<&str> {
-    let bytes = selector.as_bytes();
-    let (mut items, mut start, mut index, mut parentheses, mut brackets) =
-        (Vec::new(), 0, 0, 0_u32, 0_u32);
-    let mut quote = None;
-    while index < bytes.len() {
-        if let Some(active_quote) = quote {
-            if bytes[index] == b'\\' {
-                index += 2;
-            } else {
-                if bytes[index] == active_quote {
-                    quote = None;
-                }
-                index += 1;
-            }
-            continue;
+    let mut items = Vec::new();
+    let mut start = 0;
+    selector_punctuation(selector, |index, byte, depth| {
+        if byte == b',' && depth == 0 {
+            items.push(selector[start..index].trim());
+            start = index + 1;
         }
-        match bytes[index] {
-            b'\'' | b'"' if parentheses > 0 || brackets > 0 => {
-                quote = Some(bytes[index]);
-                index += 1;
-            }
-            b'\\' => index += 2,
-            b'(' if brackets == 0 => {
-                parentheses += 1;
-                index += 1;
-            }
-            b')' if parentheses > 0 => {
-                parentheses -= 1;
-                index += 1;
-            }
-            b'[' => {
-                brackets += 1;
-                index += 1;
-            }
-            b']' if brackets > 0 => {
-                brackets -= 1;
-                index += 1;
-            }
-            b',' if parentheses == 0 && brackets == 0 => {
-                items.push(selector[start..index].trim());
-                index += 1;
-                start = index;
-            }
-            _ => index += 1,
-        }
-    }
+    });
     items.push(selector[start..].trim());
     items
+}
+
+// Only expose punctuation that can affect selector composition, excluding
+// escapes, strings and attribute selectors.
+fn selector_punctuation(selector: &str, mut visit: impl FnMut(usize, u8, u32)) {
+    let bytes = selector.as_bytes();
+    let (mut index, mut parentheses, mut brackets) = (0, 0_u32, 0_u32);
+    let mut quote = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\\' {
+            index += 2;
+            continue;
+        }
+        if let Some(active_quote) = quote {
+            if byte == active_quote {
+                quote = None;
+            }
+        } else {
+            match byte {
+                b'\'' | b'"' => quote = Some(byte),
+                b'(' if brackets == 0 => parentheses += 1,
+                b')' if brackets == 0 => parentheses = parentheses.saturating_sub(1),
+                b'[' => brackets += 1,
+                b']' => brackets = brackets.saturating_sub(1),
+                b',' | b'&' if brackets == 0 => visit(index, byte, parentheses),
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+}
+
+fn nesting_selectors(selector: &str) -> (Vec<usize>, bool) {
+    let mut offsets = Vec::new();
+    let mut inside_function = false;
+    selector_punctuation(selector, |index, byte, depth| {
+        if byte == b'&' {
+            offsets.push(index);
+            inside_function |= depth > 0;
+        }
+    });
+    (offsets, inside_function)
+}
+
+fn replace_nesting_selectors(selector: &str, offsets: &[usize], replacement: &str) -> String {
+    let mut result = String::with_capacity(selector.len());
+    let mut start = 0;
+    for &offset in offsets {
+        result.push_str(&selector[start..offset]);
+        result.push_str(replacement);
+        start = offset + 1;
+    }
+    result.push_str(&selector[start..]);
+    result
 }
 
 fn prefix_selector_list(selector: &str, prefix: &str) -> String {
@@ -1054,8 +1079,9 @@ fn apply_relational_fragment(
 }
 
 fn descendant_subject(fragment: &str) -> String {
-    if fragment.contains('&') {
-        fragment.replace('&', "*")
+    let (offsets, _) = nesting_selectors(fragment);
+    if !offsets.is_empty() {
+        replace_nesting_selectors(fragment, &offsets, "*")
     } else if fragment.starts_with(':') {
         format!("*{fragment}")
     } else {
@@ -1171,8 +1197,11 @@ fn apply_container_width_fragment(
 fn named_container_variant<'a>(
     name: &'a str,
     modifier: Option<&'a str>,
-) -> Option<(&'a str, &'static str, &'a str)> {
-    let container_name = modifier.filter(|name| valid_container_name(name))?;
+) -> Option<(Option<&'a str>, &'static str, &'a str)> {
+    let container_name = match modifier {
+        Some(name) if !valid_container_name(name) => return None,
+        name => name,
+    };
     if let Some(key) = name.strip_prefix("cq-max-") {
         return (!key.is_empty()).then_some((container_name, "cq-max", key));
     }
@@ -1261,29 +1290,24 @@ pub fn validate_selector(selector: &str) -> Result<(), VariantError> {
 
 fn apply_selector(selector: &str, base: &str) -> String {
     // `&` inside a functional pseudo-class (`:not(&)`, `:has(&)`, ...) refers to the whole
-    // selector list atomically: distributing it would change the meaning, so multi-item
-    // bases substitute in `:is(...)` form instead.
-    if ampersand_inside_parentheses(selector) {
-        let items = selector_list_items(base);
+    // selector list atomically. Distribution would change the meaning.
+    let (offsets, inside_function) = nesting_selectors(selector);
+    let items = selector_list_items(base);
+    if inside_function {
         let replacement = if items.len() > 1 {
             format!(":is({})", items.join(","))
         } else {
             items.first().map_or_else(|| base.trim().to_owned(), |item| item.trim().to_owned())
         };
-        return if selector.contains('&') {
-            selector.replace('&', &replacement)
-        } else {
-            format!("{selector} {replacement}")
-        };
+        return replace_nesting_selectors(selector, &offsets, &replacement);
     }
-    let items = selector_list_items(base);
     let transformed = items
         .iter()
         .map(|item| {
-            if selector.contains('&') {
-                selector.replace('&', item)
-            } else {
+            if offsets.is_empty() {
                 format!("{selector} {item}")
+            } else {
+                replace_nesting_selectors(selector, &offsets, item)
             }
         })
         .collect::<Vec<_>>();
@@ -1293,22 +1317,6 @@ fn apply_selector(selector: &str, base: &str) -> String {
         return base.to_owned();
     }
     transformed.join(",")
-}
-
-fn ampersand_inside_parentheses(selector: &str) -> bool {
-    let bytes = selector.as_bytes();
-    let mut depth = 0_u32;
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'(' => depth = depth.saturating_add(1),
-            b')' => depth = depth.saturating_sub(1),
-            b'&' if depth > 0 => return true,
-            _ => {}
-        }
-        index += 1;
-    }
-    false
 }
 
 /// Base ordering rank assigned to the narrowest configured breakpoint.
@@ -1333,13 +1341,14 @@ impl CalcValue {
 }
 
 struct CalcParser<'a> {
+    depth: usize,
     input: &'a [u8],
     position: usize,
 }
 
 impl<'a> CalcParser<'a> {
     fn new(input: &'a str) -> Self {
-        Self { input: input.as_bytes(), position: 0 }
+        Self { input: input.as_bytes(), position: 0, depth: 0 }
     }
 
     fn parse(mut self) -> Option<CalcValue> {
@@ -1410,10 +1419,22 @@ impl<'a> CalcParser<'a> {
         }
     }
 
+    // Treat over-deep expressions like other unevaluable breakpoints. They retain
+    // the original CSS and use the deterministic fallback sort key.
+    fn nested_expression(&mut self) -> Option<CalcValue> {
+        if self.depth == 32 {
+            return None;
+        }
+        self.depth += 1;
+        let value = self.expression();
+        self.depth -= 1;
+        value
+    }
+
     fn factor(&mut self) -> Option<CalcValue> {
         self.whitespace();
         if self.consume(b'(') {
-            let value = self.expression()?;
+            let value = self.nested_expression()?;
             return self.consume(b')').then_some(value);
         }
         if self
@@ -1422,7 +1443,7 @@ impl<'a> CalcParser<'a> {
             .is_some_and(|rest| rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"calc("))
         {
             self.position += 5;
-            let value = self.expression()?;
+            let value = self.nested_expression()?;
             return self.consume(b')').then_some(value);
         }
         let negative = if self.consume(b'-') {
@@ -1980,6 +2001,34 @@ mod tests {
     }
 
     #[test]
+    fn deep_calc_expressions_fall_back_without_exhausting_the_stack() {
+        for prefix in ["calc(", "("] {
+            let value = format!("calc({}1px{})", prefix.repeat(10_000), ")".repeat(10_000));
+            assert_eq!(super::parse_calc_length(&value), None);
+        }
+        assert_eq!(super::parse_calc_length("calc((1px) + calc(2px))"), Some(3.0));
+    }
+
+    #[test]
+    fn selector_substitution_preserves_literal_ampersands() {
+        use super::{apply_selector, descendant_subject};
+
+        assert_eq!(
+            apply_selector(r#"[data-value="&"]"#, ".one,.two"),
+            r#"[data-value="&"] .one,[data-value="&"] .two"#,
+        );
+        assert_eq!(
+            apply_selector(r#"&:not([data-value="(&)"]):has(.\&)"#, ".one,.two"),
+            r#".one:not([data-value="(&)"]):has(.\&),.two:not([data-value="(&)"]):has(.\&)"#,
+        );
+        assert_eq!(
+            apply_selector(r#":not(&,[data-value="&"])"#, ".one,.two"),
+            r#":not(:is(.one,.two),[data-value="&"])"#,
+        );
+        assert_eq!(descendant_subject(r#"[data-value="&"] > &"#), r#"[data-value="&"] > *"#);
+    }
+
+    #[test]
     fn applies_container_width_variants() {
         for (candidate, expected) in [
             ("cq-md:p-4", "@container (min-width: 768px){.hover\\:bg-red-500{color:red;}}"),
@@ -1997,6 +2046,8 @@ mod tests {
                 "cq-[30rem]/main:p-4",
                 "@container main (min-width: 30rem){.hover\\:bg-red-500{color:red;}}",
             ),
+            ("@md:p-4", "@container (min-width: 768px){.hover\\:bg-red-500{color:red;}}"),
+            ("@max-md:p-4", "@container (width < 768px){.hover\\:bg-red-500{color:red;}}"),
             ("@md/main:p-4", "@container main (min-width: 768px){.hover\\:bg-red-500{color:red;}}"),
             (
                 "@max-[30rem]/main:p-4",
@@ -2014,7 +2065,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_container_names_and_unsupported_variant_modifiers() {
-        for candidate in ["cq-md/none:p-4", "cq-md/1bad:p-4", "hover/item:p-4"] {
+        for candidate in ["cq-md/none:p-4", "cq-md/1bad:p-4", "@md/none:p-4", "hover/item:p-4"] {
             let parsed = parse(candidate).expect("candidate syntax is valid");
             assert!(
                 apply(&parsed, base_rule(), &Theme::default(), &VariantRegistry::new()).is_err()

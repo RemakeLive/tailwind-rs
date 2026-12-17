@@ -8,12 +8,17 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::LazyLock,
+};
 
 use windrust_css_ir::CssDeclaration;
 use windrust_syntax::{parse, CandidateAst, ValueAst};
 use windrust_theme::Theme;
 use windrust_utilities::{resolve, ResolvedUtility, UtilityRegistry};
+
+static BUILTIN_REGISTRY: LazyLock<UtilityRegistry> = LazyLock::new(UtilityRegistry::new);
 
 /// Merges conflicting classes in `input` using the semantic utility registry.
 ///
@@ -69,6 +74,9 @@ impl ClassDimensions {
     fn new(token: &str, theme: &Theme, registry: &UtilityRegistry) -> Option<Self> {
         let candidate = parse(token).ok()?;
         let resolved = resolve(&candidate, theme, registry).ok()?;
+        if resolved.declarations().is_empty() {
+            return None;
+        }
         let mut scope =
             candidate.variants().iter().map(|variant| variant.raw()).collect::<Vec<_>>().join(":");
         scope.push_str(if candidate.is_important() { "|important" } else { "|normal" });
@@ -121,7 +129,7 @@ fn is_builtin_gradient(
     if !(gradient_image || matches!(family, "from" | "via" | "to")) {
         return false;
     }
-    resolve(candidate, theme, &UtilityRegistry::new()).is_ok_and(|builtin| &builtin == resolved)
+    resolve(candidate, theme, &BUILTIN_REGISTRY).is_ok_and(|builtin| &builtin == resolved)
 }
 
 fn is_gradient_image(candidate: &CandidateAst<'_>) -> bool {
@@ -150,7 +158,7 @@ fn is_builtin_outline_style(
     if outline_style_group(candidate).is_none() {
         return false;
     }
-    resolve(candidate, theme, &UtilityRegistry::new()).is_ok_and(|builtin| &builtin == resolved)
+    resolve(candidate, theme, &BUILTIN_REGISTRY).is_ok_and(|builtin| &builtin == resolved)
 }
 
 fn outline_style_group(candidate: &CandidateAst<'_>) -> Option<&'static str> {
@@ -316,6 +324,26 @@ mod tests {
 
     fn merge(input: &str) -> String {
         merge_classes(input, &Theme::default(), &UtilityRegistry::new())
+    }
+
+    #[test]
+    fn keeps_custom_classes_that_emit_no_declarations() {
+        let mut registry = UtilityRegistry::new();
+        registry
+            .register("ghost", windrust_utilities::UtilityDefinition::composite(Vec::new(), 500));
+        assert_eq!(merge_classes("p-2 ghost p-4", &Theme::default(), &registry), "ghost p-4");
+    }
+
+    #[test]
+    fn gradient_and_outline_classification_reuse_the_builtin_registry() {
+        use super::BUILTIN_REGISTRY;
+
+        let first = std::sync::LazyLock::force(&BUILTIN_REGISTRY);
+        assert_eq!(
+            merge("from-red-500 from-blue-500 outline-solid outline-dashed"),
+            "from-blue-500 outline-dashed"
+        );
+        assert!(std::ptr::eq(first, std::sync::LazyLock::force(&BUILTIN_REGISTRY)));
     }
 
     #[test]

@@ -551,18 +551,6 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
         || !build_directives.sources.is_empty()
         || !build_directives.references.is_empty();
 
-    // Keep the common no-apply path allocation-free and preserve authored formatting exactly.
-    if !content.as_bytes().windows("@apply".len()).any(|window| window == b"@apply")
-        && !has_build_directives
-        && scope.is_none()
-    {
-        if had_bom {
-            return StylesheetOutput::new(format!("\u{feff}{}", &content[3..]), diagnostics)
-                .with_build_directives(build_directives);
-        }
-        return StylesheetOutput::new(content, diagnostics).with_build_directives(build_directives);
-    }
-
     if let Err(error) = validate_css_tokens(&content) {
         diagnostics.push(stylesheet_diagnostic(
             "stylesheet.invalid-syntax",
@@ -606,6 +594,7 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
             uses_ring_custom_properties: false,
             uses_mask_custom_properties: false,
             uses_contain_custom_properties: false,
+            uses_reverse_custom_properties: false,
             variant_authored_loss: false,
         };
         if validate_css_tokens(reference_text).is_ok() {
@@ -623,6 +612,7 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
                         &mut CssSerializationContext {
                             mode,
                             scope: scope.clone(),
+                            authored_keyframes: authored_keyframes(&nodes),
                             keyframes_depth: 0,
                             style_depth: 0,
                         },
@@ -653,6 +643,18 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
         inherited_classes = reference_transformer.custom_classes;
     }
 
+    // Keep the common no-apply path free of AST construction and preserve authored formatting exactly.
+    if !content.as_bytes().windows("@apply".len()).any(|window| window == b"@apply")
+        && !has_build_directives
+        && scope.is_none()
+    {
+        if had_bom {
+            return StylesheetOutput::new(format!("\u{feff}{}", &content[3..]), diagnostics)
+                .with_build_directives(build_directives);
+        }
+        return StylesheetOutput::new(content, diagnostics).with_build_directives(build_directives);
+    }
+
     let mut transformer = Transformer {
         compiler,
         source,
@@ -667,6 +669,7 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
         uses_ring_custom_properties: false,
         uses_mask_custom_properties: false,
         uses_contain_custom_properties: false,
+        uses_reverse_custom_properties: false,
         variant_authored_loss: false,
     };
     let document = match parse_nodes(&mut transformer, 0, content.len(), ScopeKind::Root) {
@@ -694,6 +697,7 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
         &mut CssSerializationContext {
             mode,
             scope: scope.clone(),
+            authored_keyframes: authored_keyframes(&document),
             keyframes_depth: 0,
             style_depth: 0,
         },
@@ -703,13 +707,14 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
         || transformer.uses_ring_custom_properties
         || transformer.uses_mask_custom_properties
         || transformer.uses_contain_custom_properties
+        || transformer.uses_reverse_custom_properties
     {
         let reset_rule = composable_custom_property_reset_rule_with_contain(
             transformer.uses_filter_custom_properties,
             transformer.uses_transform_custom_properties,
             transformer.uses_ring_custom_properties,
             transformer.uses_mask_custom_properties,
-            false,
+            transformer.uses_reverse_custom_properties,
             transformer.uses_contain_custom_properties,
         );
         transformer
@@ -745,7 +750,8 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
                 || transformer.uses_transform_custom_properties
                 || transformer.uses_ring_custom_properties
                 || transformer.uses_mask_custom_properties
-                || transformer.uses_contain_custom_properties,
+                || transformer.uses_contain_custom_properties
+                || transformer.uses_reverse_custom_properties,
         )
         .with_build_directives(build_directives)
 }
@@ -795,6 +801,7 @@ struct Transformer<'a> {
     uses_ring_custom_properties: bool,
     uses_mask_custom_properties: bool,
     uses_contain_custom_properties: bool,
+    uses_reverse_custom_properties: bool,
     /// Set when variant-prefixed custom expansion routes authored statements into generated
     /// rules: those declarations cannot re-compose further, making the resulting class lossy.
     variant_authored_loss: bool,
@@ -822,12 +829,7 @@ enum Body {
 enum BodyItem {
     Statement(String),
     Nested(Node),
-    Apply {
-        declarations: Vec<CssDeclaration>,
-        generated: Vec<CssRule>,
-        candidates: Vec<ApplyCandidate>,
-        important: bool,
-    },
+    Apply { declarations: Vec<CssDeclaration>, candidates: Vec<ApplyCandidate>, important: bool },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1374,6 +1376,10 @@ fn next_boundary(input: &str, start: usize, end: usize) -> Result<Boundary, Pars
     Ok(Boundary::End)
 }
 
+// Check the whole block during the first iterative scan, before descending into
+// any body. This bounds the parse, transform, serialization and drop stacks alike.
+const MAX_BLOCK_DEPTH: u32 = 32;
+
 fn matching_brace(input: &str, open: usize, end: usize) -> Result<usize, ParseFailure> {
     let mut cursor = open + 1;
     let mut depth = 1_u32;
@@ -1418,7 +1424,12 @@ fn matching_brace(input: &str, open: usize, end: usize) -> Result<usize, ParseFa
             ')' if parentheses > 0 => parentheses -= 1,
             '[' => square = square.saturating_add(1),
             ']' if square > 0 => square -= 1,
-            '{' if parentheses == 0 && square == 0 => depth = depth.saturating_add(1),
+            '{' if parentheses == 0 && square == 0 => {
+                if depth >= MAX_BLOCK_DEPTH {
+                    return Err(ParseFailure::new(cursor, "CSS block nesting limit exceeded"));
+                }
+                depth += 1;
+            }
             '}' if parentheses == 0 && square == 0 => {
                 depth -= 1;
                 if depth == 0 {
@@ -1455,9 +1466,48 @@ fn is_keyframes_at_rule(prelude: &str) -> bool {
 fn validate_css_tokens(content: &str) -> Result<(), ParseFailure> {
     let mut input = ParserInput::new(content);
     let mut parser = Parser::new(&mut input);
-    parser.expect_no_error_token().map_err(|error| {
-        ParseFailure::new(0, format!("CSS tokenizer rejected the stylesheet: {error:?}"))
-    })
+    validate_block(&mut parser, 0)
+}
+
+// cssparser's expect_no_error_token recurses without a depth budget and
+// accepts EOF as an implicit close. Require explicit closing delimiters.
+fn validate_block(parser: &mut Parser<'_, '_>, depth: u32) -> Result<(), ParseFailure> {
+    use cssparser::Token;
+    loop {
+        let start = parser.position().byte_index();
+        match parser.next_including_whitespace_and_comments() {
+            Ok(
+                Token::Function(_)
+                | Token::ParenthesisBlock
+                | Token::SquareBracketBlock
+                | Token::CurlyBracketBlock,
+            ) => {
+                if depth >= MAX_BLOCK_DEPTH {
+                    return Err(ParseFailure::new(start, "CSS block nesting limit exceeded"));
+                }
+                let end = parser
+                    .parse_nested_block(|nested| {
+                        validate_block(nested, depth + 1)
+                            .map_err(|error| nested.new_custom_error(error))?;
+                        Ok(nested.position())
+                    })
+                    .map_err(|error| match error.kind {
+                        cssparser::ParseErrorKind::Custom(failure) => failure,
+                        cssparser::ParseErrorKind::Basic(_) => {
+                            ParseFailure::new(start, "invalid CSS block")
+                        }
+                    })?;
+                if parser.position() == end {
+                    return Err(ParseFailure::new(start, "unterminated CSS block"));
+                }
+            }
+            Ok(token) if token.is_parse_error() => {
+                return Err(ParseFailure::new(start, "invalid CSS token"))
+            }
+            Ok(_) => {}
+            Err(_) => return Ok(()),
+        }
+    }
 }
 
 fn transform_style_body(
@@ -1533,7 +1583,6 @@ fn transform_style_body(
                             generated.extend(rules);
                             items.push(BodyItem::Apply {
                                 declarations,
-                                generated: Vec::new(),
                                 candidates: parsed.candidates.clone(),
                                 important: parsed.important,
                             });
@@ -1617,6 +1666,7 @@ fn compose_apply_batch(
     transformer.uses_ring_custom_properties |= output.uses_ring_custom_properties;
     transformer.uses_mask_custom_properties |= output.uses_mask_custom_properties;
     transformer.uses_contain_custom_properties |= output.uses_contain_custom_properties;
+    transformer.uses_reverse_custom_properties |= output.uses_reverse_custom_properties;
     transformer.diagnostics.extend(output.diagnostics);
     let mut declarations = Vec::new();
     let mut generated = Vec::new();
@@ -1675,7 +1725,7 @@ fn statement_as_declaration(raw: &str) -> Option<CssDeclaration> {
     let trimmed = cleaned.trim().trim_end_matches(';').trim();
     let (property, value) = trimmed.split_once(':')?;
     let property = property.trim();
-    if property.is_empty() {
+    if !valid_declaration_property(property) {
         return None;
     }
     let mut value = value.trim().to_owned();
@@ -1692,6 +1742,45 @@ fn statement_as_declaration(raw: &str) -> Option<CssDeclaration> {
         return None;
     }
     Some(CssDeclaration::new(property, value).with_important(important))
+}
+
+fn valid_declaration_property(property: &str) -> bool {
+    fn identifier_character(character: char) -> bool {
+        character.is_ascii_alphabetic()
+            || character == '_'
+            || (!character.is_ascii() && !character.is_control())
+    }
+
+    let custom = property.starts_with("--");
+    let property =
+        property.strip_prefix("--").or_else(|| property.strip_prefix('-')).unwrap_or(property);
+    let mut chars = property.chars().peekable();
+    let mut first = true;
+    while let Some(character) = chars.next() {
+        if character == '\\' {
+            let Some(next) = chars.next() else { return false };
+            if next.is_control() {
+                return false;
+            }
+            if next.is_ascii_hexdigit() {
+                for _ in 0..5 {
+                    if !chars.peek().is_some_and(char::is_ascii_hexdigit) {
+                        break;
+                    }
+                    chars.next();
+                }
+                if chars.peek().is_some_and(char::is_ascii_whitespace) {
+                    chars.next();
+                }
+            }
+        } else if !(identifier_character(character)
+            || ((!first || custom) && (character.is_ascii_digit() || character == '-')))
+        {
+            return false;
+        }
+        first = false;
+    }
+    !first
 }
 
 /// Expands a variant-prefixed custom class through the compiler's variant machinery so
@@ -1770,12 +1859,7 @@ fn expand_candidates_with_customs(
                 let (declarations, rules) =
                     compose_apply_batch(transformer, selector, &batch, important);
                 push_rules_dropping_keyframes(generated, rules, recomposing);
-                items.push(BodyItem::Apply {
-                    declarations,
-                    generated: Vec::new(),
-                    candidates: batch.clone(),
-                    important,
-                });
+                items.push(BodyItem::Apply { declarations, candidates: batch.clone(), important });
                 batch.clear();
             }
             let candidate_count = definition
@@ -1869,12 +1953,7 @@ fn expand_candidates_with_customs(
     if !batch.is_empty() {
         let (declarations, rules) = compose_apply_batch(transformer, selector, &batch, important);
         push_rules_dropping_keyframes(generated, rules, recomposing);
-        items.push(BodyItem::Apply {
-            declarations,
-            generated: Vec::new(),
-            candidates: batch,
-            important,
-        });
+        items.push(BodyItem::Apply { declarations, candidates: batch, important });
     }
 }
 
@@ -1906,14 +1985,7 @@ fn drop_keyframes_rule(rule: CssRule) -> Option<CssRule> {
     if rule.at_rule_name().is_some_and(|name| name.to_ascii_lowercase().ends_with("keyframes")) {
         return None;
     }
-    let (name, prelude, children) = match (rule.at_rule_name(), rule.prelude(), rule.children()) {
-        (Some(name), Some(prelude), Some(children)) => {
-            (name.to_owned(), prelude.to_owned(), children.to_vec())
-        }
-        _ => return Some(rule),
-    };
-    let children = children.into_iter().filter_map(drop_keyframes_rule).collect::<Vec<_>>();
-    Some(CssRule::at_rule(rule.order(), name, prelude, children))
+    Some(rule.filter_map_children(drop_keyframes_rule))
 }
 
 fn expand_variant_custom(
@@ -2097,10 +2169,7 @@ fn eligible_custom_items(body: &Body) -> Option<(&[BodyItem], bool)> {
     for item in items {
         match item {
             BodyItem::Nested(_) => return None,
-            BodyItem::Apply { declarations, generated, .. } => {
-                if !generated.is_empty() {
-                    return None;
-                }
+            BodyItem::Apply { declarations, .. } => {
                 has_declarations |= !declarations.is_empty();
             }
             BodyItem::Statement(raw) => {
@@ -2136,7 +2205,7 @@ fn serialize_nodes(
     nodes: &[Node],
     mode: CssSerializationMode,
     indent: usize,
-    context: &mut CssSerializationContext,
+    context: &mut CssSerializationContext<'_>,
 ) -> String {
     let separator = if mode == CssSerializationMode::Pretty { "\n" } else { "" };
     nodes
@@ -2147,7 +2216,23 @@ fn serialize_nodes(
         .join(separator)
 }
 
-struct CssSerializationContext {
+// Generated animations are fallbacks. Inspect all top-level definitions before
+// serialization so their position relative to @apply does not affect precedence.
+fn authored_keyframes(nodes: &[Node]) -> std::collections::BTreeSet<&str> {
+    nodes
+        .iter()
+        .filter_map(|node| {
+            let Node::Block { prelude, .. } = node else { return None };
+            let (at_rule, name) = prelude.trim().split_once(char::is_whitespace)?;
+            at_rule
+                .eq_ignore_ascii_case("@keyframes")
+                .then(|| name.trim().trim_matches(['\'', '"']))
+        })
+        .collect()
+}
+
+struct CssSerializationContext<'a> {
+    authored_keyframes: std::collections::BTreeSet<&'a str>,
     mode: CssSerializationMode,
     scope: Option<String>,
     keyframes_depth: u32,
@@ -2158,19 +2243,13 @@ fn serialize_node(
     node: &Node,
     mode: CssSerializationMode,
     indent: usize,
-    context: &mut CssSerializationContext,
+    context: &mut CssSerializationContext<'_>,
 ) -> String {
     match node {
         Node::Statement(raw) => canonical_statement(raw, mode, indent),
         Node::Block { prelude, body, generated } => {
-            let keyframes = prelude.trim_start().starts_with('@')
-                && prelude
-                    .trim_start()
-                    .trim_start_matches('@')
-                    .to_ascii_lowercase()
-                    .replace("-webkit-", "")
-                    .starts_with("keyframes");
             let at_rule = prelude.trim_start().starts_with('@');
+            let keyframes = at_rule && is_keyframes_at_rule(prelude.trim_start());
             if keyframes {
                 context.keyframes_depth += 1;
             }
@@ -2219,6 +2298,13 @@ fn serialize_node(
                     for rule in
                         generated.iter().filter(|rule| (rule.order().variant() != 0) == varianted)
                     {
+                        if rule.at_rule_name() == Some("keyframes")
+                            && rule
+                                .prelude()
+                                .is_some_and(|name| context.authored_keyframes.contains(name))
+                        {
+                            continue;
+                        }
                         document.push(rule.clone());
                     }
                     match &context.scope {
@@ -2253,7 +2339,7 @@ fn serialize_items(
     items: &[BodyItem],
     mode: CssSerializationMode,
     indent: usize,
-    context: &mut CssSerializationContext,
+    context: &mut CssSerializationContext<'_>,
 ) -> String {
     let separator = if mode == CssSerializationMode::Pretty { "\n" } else { "" };
     items
@@ -2261,32 +2347,11 @@ fn serialize_items(
         .map(|item| match item {
             BodyItem::Statement(raw) => canonical_statement(raw, mode, indent),
             BodyItem::Nested(node) => serialize_node(node, mode, indent, context),
-            BodyItem::Apply { declarations, generated, .. } => {
-                let mut output = declarations
-                    .iter()
-                    .map(|declaration| serialize_declaration(declaration, mode, indent))
-                    .collect::<Vec<_>>()
-                    .join(separator);
-                if !generated.is_empty() {
-                    let mut document = CssDocument::new();
-                    for rule in generated {
-                        document.push(rule.clone());
-                    }
-                    let generated_css = document.to_css(context.mode);
-                    if !generated_css.is_empty() {
-                        if !output.is_empty() && mode == CssSerializationMode::Pretty {
-                            output.push('\n');
-                        }
-                        if mode == CssSerializationMode::Pretty {
-                            output
-                                .push_str(&indent_block(&generated_css, indent.saturating_sub(2)));
-                        } else {
-                            output.push_str(&generated_css);
-                        }
-                    }
-                }
-                output
-            }
+            BodyItem::Apply { declarations, .. } => declarations
+                .iter()
+                .map(|declaration| serialize_declaration(declaration, mode, indent))
+                .collect::<Vec<_>>()
+                .join(separator),
         })
         .filter(|item| !item.is_empty())
         .collect::<Vec<_>>()
@@ -2452,6 +2517,23 @@ mod tests {
             StylesheetInput::new(SourceId::new("styles.css"), ".button { color: red; }"),
         );
         assert!(output.css().contains("[data-plugin-scope=\"a\"] .button"), "{}", output.css());
+    }
+
+    #[test]
+    fn scoping_preserves_authored_keyframe_offsets_for_all_supported_prefixes() {
+        for name in ["keyframes", "-webkit-keyframes", "-moz-keyframes", "-MOZ-Keyframes"] {
+            let mut compiler = Compiler::new(CompilerConfig::new().with_scope(".host"));
+            let css = format!(
+                "@{name} fade {{ 0% {{ opacity: 0; }} to {{ opacity: 1; }} }} .item {{ color: red; }}"
+            );
+            let output = transform_stylesheet(
+                &mut compiler,
+                StylesheetInput::new(SourceId::new("styles.css"), css),
+            );
+            assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+            assert!(output.css().contains(".host .item"), "{}", output.css());
+            assert_eq!(output.css().matches(".host").count(), 1, "{}", output.css());
+        }
     }
 
     #[test]
@@ -2690,6 +2772,36 @@ mod tests {
     }
 
     #[test]
+    fn validates_plain_css_and_references_while_preserving_authored_formatting() {
+        for text in [".x{color:red", "/* @apply */ .x{color:red", ".x{color:var(--x}"] {
+            let output = transform(text);
+            assert_eq!(output.css(), text);
+            assert_eq!(output.diagnostics()[0].code().as_str(), "stylesheet.invalid-syntax");
+        }
+        let original = "/* comment */ .x  { color: red }  ";
+        let output = transform_with_references(original, &[".broken {"]);
+        assert_eq!(output.css(), original);
+        assert_eq!(output.diagnostics()[0].code().as_str(), "stylesheet.invalid-syntax");
+    }
+
+    #[test]
+    fn checks_block_depth_before_parsing_conditional_and_style_bodies() {
+        for prefix in ["@media a{", ".a{"] {
+            let text = format!("{}color:red;{}", prefix.repeat(10_000), "}".repeat(10_000));
+            let result = transform(&text);
+            assert_eq!(result.css(), text);
+            assert!(result
+                .diagnostics()
+                .iter()
+                .any(|error| error.message().contains("nesting limit")));
+        }
+        let depth = super::MAX_BLOCK_DEPTH as usize;
+        let text =
+            format!("{}/* @apply */content:'{{';/*{{*/{}", ".a{".repeat(depth), "}".repeat(depth));
+        assert!(transform(&text).diagnostics().is_empty());
+    }
+
+    #[test]
     fn composes_basic_utilities_and_preserves_declarations() {
         let output = transform(".button { color: red; @apply flex p-4; display: block; }");
 
@@ -2823,6 +2935,20 @@ mod tests {
         let css = output.css();
         assert!(css.contains(".group:hover .item"), "{css}");
         assert!(!css.contains(".item:hover .item"), "{css}");
+    }
+
+    #[test]
+    fn authored_keyframes_take_precedence_over_arbitrary_animation_fallbacks() {
+        for source in [
+            "@keyframes spin { to { opacity: 0; } } .loader { @apply animate-[spin_2s_linear]; }",
+            ".loader { @apply animate-[spin_2s_linear]; } @keyframes spin { to { opacity: 0; } }",
+        ] {
+            let output = transform(source);
+            assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+            assert_eq!(output.css().matches("@keyframes spin").count(), 1, "{}", output.css());
+            assert!(output.css().contains("opacity"), "{}", output.css());
+            assert!(output.css().contains("animation:"), "{}", output.css());
+        }
     }
 
     #[test]
@@ -3229,6 +3355,27 @@ mod tests {
         assert!(output.css().contains("--tw-shadow:0 4px 6px -1px"));
         assert!(output.css().contains("--tw-ring-width:0px"));
         assert!(output.uses_composable_reset());
+    }
+
+    #[test]
+    fn space_and_divide_apply_emit_the_reverse_custom_property_reset() {
+        let output = transform(".block { @apply space-x-4 divide-y-2; }");
+        assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+        assert!(output.uses_composable_reset());
+        assert!(output.css().contains("--tw-space-x-reverse:0;"));
+        assert!(output.css().contains("--tw-divide-y-reverse:0;"));
+    }
+
+    #[test]
+    fn variant_apply_rejects_invalid_authored_property_names() {
+        let output =
+            transform(".recipe { foo bar: baz; --tone: red; } .demo { @apply hover:recipe; }");
+        assert!(output.diagnostics().iter().any(|diagnostic| {
+            diagnostic.code().as_str() == "apply.unsupported-custom-declaration"
+        }));
+        let applied = output.css().split(".demo:hover").nth(1).expect("valid declarations compose");
+        assert!(applied.contains("--tone:red;"));
+        assert!(!applied.contains("foo bar"));
     }
 
     #[test]

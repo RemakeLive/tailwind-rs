@@ -107,6 +107,16 @@ Reason:
 - `cssparser` is runtime-independent and builds for native and WASM targets;
 - its MPL-2.0 dependency license is explicitly allowed by the repository dependency policy.
 
+## ADR-0009 — Ordering tied variant stacks
+
+Keep the public compact order key and its existing layer, primary variant, viewport and
+container width precedence. Store remaining ranks on the rule so a semantic difference
+between two variant stacks takes precedence over utility order and the candidate hash.
+Shorter stacks sort first. For stacks of equal length, compare remaining ranks from
+highest to lowest. For example, `md:focus:p-4` precedes `md:hover:p-2`. Selector
+construction still follows the authored chain. Use `CssRule::compare_order` for the
+full cascade order.
+
 ## Open decisions
 
 Topics requiring future ADR/RFC:
