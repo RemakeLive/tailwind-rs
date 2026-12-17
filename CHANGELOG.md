@@ -38,7 +38,7 @@ versions MAY contain breaking API or grammar changes until 1.0.
 ### Changed
 
 - Limit nested CSS blocks and variant chains to 32 levels. Limit individual CLI inputs to
-  64 MiB and protocol messages to 16 MiB.
+  64 MiB and protocol requests to 16 MiB.
 - Validate theme namespaces, compatibility labels and protocol fields.
 
 - Build and verify Rust artifacts with pinned Forge tooling in CI. Assemble native package

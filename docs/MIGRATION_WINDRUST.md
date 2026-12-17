@@ -57,4 +57,5 @@ native binding and TypeScript packages together. The [Vite guide](./VITE.md) and
 - The default protocol response is v2. Request `protocolVersion: 3` for typed camelCase
   responses. Remove unknown request fields and use `custom:<name>` for custom profiles.
 - Keep variant chains and CSS block nesting within 32 levels. The CLI limits individual
-  source files and stylesheets to 64 MiB. Protocol messages are limited to 16 MiB.
+  source files and stylesheets to 64 MiB. Protocol requests are limited to 16 MiB.
+  A single source update accepts up to 100,000 explicitly supplied candidates.
