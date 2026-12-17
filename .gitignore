@@ -1,7 +1,7 @@
 /target/
 /node_modules/
 /packages/*/dist/
-/packages/utilitycss-napi/*.node
-/crates/utilitycss-napi/*.node
+/packages/windrust-napi/*.node
+/crates/windrust-napi/*.node
 **.tmp
-/packages/utilitycss-napi/.napi-rs-filesystem-transaction.swp/
+/packages/windrust-napi/.napi-rs-filesystem-transaction.swp/

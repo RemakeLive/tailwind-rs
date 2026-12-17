@@ -1,0 +1,22 @@
+[package]
+name = "windrust-protocol"
+description = "Versioned JSON transport protocol for WindRust compiler hosts."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+windrust-compiler = { version = "0.1.0", path = "../windrust-compiler" }
+windrust-css-ir = { version = "0.1.0", path = "../windrust-css-ir" }
+windrust-diagnostics = { version = "0.1.0", path = "../windrust-diagnostics" }
+windrust-scanner = { version = "0.1.0", path = "../windrust-scanner" }
+windrust-span = { version = "0.1.0", path = "../windrust-span" }
+
+[lints]
+workspace = true

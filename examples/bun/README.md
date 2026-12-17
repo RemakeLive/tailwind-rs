@@ -1,6 +1,6 @@
 # Bun + Preact component gallery
 
-A documentation-style component explorer built with Bun, Preact, and the native `utilitycss` Rust compiler. Components are statically imported into one catalog, selected through hash URLs, and shown one focused page at a time — no router dependency or Tailwind runtime.
+A documentation-style component explorer built with Bun, Preact, and the native WindRust compiler. Components are statically imported into one catalog, selected through hash URLs, and shown one focused page at a time — no router dependency or Tailwind runtime.
 
 **69 catalog entries across eight categories:**
 
@@ -55,10 +55,10 @@ src/
   server.ts               # Bun fullstack server (gallery route + Lab API route)
   verify.ts               # Bun.build() + CSS fragment assertions
   production-build.ts     # production Bun.build() helper
-utilitycss.config.css     # CSS-first theme (brand/blue/green/yellow/red + spacing, xs/2xl breakpoints)
+windrust.config.css     # CSS-first theme (brand/blue/green/yellow/red + spacing, xs/2xl breakpoints)
 ```
 
-Open `src/catalog.ts` to see the available component pages, `src/app.css` for `@apply` recipes, and `src/style.css` for the authored explorer layout. The CSS-first theme in [`utilitycss.config.css`](./utilitycss.config.css) supplies the brand/blue/green/yellow/red palette shared by dev and prod.
+Open `src/catalog.ts` to see the available component pages, `src/app.css` for `@apply` recipes, and `src/style.css` for the authored explorer layout. The CSS-first theme in [`windrust.config.css`](./windrust.config.css) supplies the brand/blue/green/yellow/red palette shared by dev and prod.
 
 ## Run it
 
@@ -100,19 +100,19 @@ plugins = ["./src/bun-plugin.ts"]
 
 ## How it is wired
 
-- `src/index.html` links `style.css`, `app.css`, and virtual `utilitycss` stylesheet.
+- `src/index.html` links `style.css`, `app.css`, and virtual `windrust` stylesheet.
 - `src/app.tsx` composes the shell, sidebar, and selected catalog page with Preact state for search and hash routing.
-- `src/catalog.ts` statically imports every focused page so utilitycss can scan the complete Bun module graph.
+- `src/catalog.ts` statically imports every focused page so windrust can scan the complete Bun module graph.
 - `src/docs/DemoFrame.tsx` gives each page the same Preview / TSX / CSS presentation, while `src/docs/ExampleTabs.tsx` organizes variants and related examples.
 - `src/components/ui/Tabs.tsx` provides controlled tabs with tablist/tab/tabpanel semantics, disabled items, sizes, variants, and arrow-key navigation.
 - `src/app.css` contains recipes like `.button { @apply inline-flex ... }`, `.alert-success { @apply border-green-200 ... }`, `.tab-link-active { @apply border-brand-600 }` — all Rust-backed.
 - `src/style.css` holds only presentation/layout that cannot be expressed as utilities (hero gradient, sticky header, modal backdrop, etc.) and defines `--spacing: 0.25rem`.
-- `utilitycss.config.css` is shared by `bun --hot` and `Bun.build()` so theme resolution is identical.
+- `windrust.config.css` is shared by `bun --hot` and `Bun.build()` so theme resolution is identical.
 - `src/server.ts` adds `POST /api/compile` for the Compiler Lab; the Lab backend (`src/lab/compile.ts`) reuses the demo config and is also exercised by `verify.ts`.
-- `src/lab/load-config.ts` is imported as a Bun macro so the bundled server embeds the config text instead of reading a source-relative path at runtime. `@utilitycss/napi` stays an external so the emitted server loads the native binding from `node_modules`.
+- `src/lab/load-config.ts` is imported as a Bun macro so the bundled server embeds the config text instead of reading a source-relative path at runtime. `@windrust/napi` stays an external so the emitted server loads the native binding from `node_modules`.
 - `src/verify.ts` asserts catalog invariants, hash-route round trips, representative recipes, and generated CSS fragments.
 
-This example imports built repo packages directly, so run from a checkout. `@utilitycss/bun` collects the HTML+TSX module graph and returns CSS via virtual `utilitycss` stylesheet — no second watcher or Node runtime needed.
+This example imports built repo packages directly, so run from a checkout. `@windrust/bun` collects the HTML+TSX module graph and returns CSS via virtual `windrust` stylesheet — no second watcher or Node runtime needed.
 
 Dev builds enable Bun adapter debugging (build number + failed HMR recovery message — expected, not silent).
 
@@ -120,7 +120,7 @@ Dev builds enable Bun adapter debugging (build number + failed HMR recovery mess
 
 ## Styling note
 
-Component class names (`button`, `component-card`, `badge`, etc.) are ordinary authored classes whose declarations come from `@apply` and the CSS-first theme. The visual patterns are inspired by common component libraries, but the gallery demonstrates utilitycss's deterministic compiler rather than runtime compatibility with Tailwind, Flowbite, or daisyUI.
+Component class names (`button`, `component-card`, `badge`, etc.) are ordinary authored classes whose declarations come from `@apply` and the CSS-first theme. The visual patterns are inspired by common component libraries, but the gallery demonstrates WindRust's deterministic compiler rather than runtime compatibility with Tailwind, Flowbite, or daisyUI.
 
 ## Accessibility
 

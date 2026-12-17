@@ -1,5 +1,5 @@
 {
-  "name": "utilitycss-workspace",
+  "name": "windrust-workspace",
   "private": true,
   "workspaces": [
     "packages/*"

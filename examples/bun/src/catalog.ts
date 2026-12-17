@@ -125,7 +125,7 @@ export const catalog: readonly CatalogItem[] = [
   { slug: "link", name: "Link", category: "navigation", description: "Style inline links for prose, navigation, and hover emphasis.", demo: LinkPage, code: `<a className="link link-primary">Guide</a>` },
   { slug: "megamenu", name: "Megamenu", category: "navigation", description: "Open a full-width panel of grouped destination links.", demo: MegaMenuPage, code: `<MegaMenu columns={columns} />` },
   { slug: "menu", name: "Menu", category: "navigation", description: "List sectioned destinations with active and disabled states.", demo: MenuPage, code: `<Menu sections={sections} active="dashboard" />`, css: `.menu-item { @apply flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-100; }` },
-  { slug: "navbar", name: "Navbar", category: "navigation", description: "Provide a consistent top-level route between major areas.", demo: NavbarPage, code: `<Navbar brand="utilitycss" links={links} />` },
+  { slug: "navbar", name: "Navbar", category: "navigation", description: "Provide a consistent top-level route between major areas.", demo: NavbarPage, code: `<Navbar brand="WindRust" links={links} />` },
   { slug: "pagination", name: "Pagination", category: "navigation", description: "Move through a long collection of records one page at a time.", demo: PaginationPage, code: `<Pagination page={1} totalPages={5} />` },
   { slug: "sidebar", name: "Sidebar", category: "navigation", description: "Keep secondary navigation visible beside the current content.", demo: SidebarPage, code: `<Sidebar items={items} />` },
   { slug: "steps", name: "Steps", category: "navigation", description: "Make progress through a multi-step flow visible at a glance.", demo: StepsPage, code: `<Steps current={2} items={items} />` },
@@ -165,7 +165,7 @@ export const catalog: readonly CatalogItem[] = [
   { slug: "mask", name: "Mask", category: "layout", description: "Crop visuals into circles, blobs, and polygons with pure CSS.", demo: MaskPage, code: `<Mask shape="hexagon"><img /></Mask>` },
   { slug: "stack", name: "Stack", category: "layout", description: "Layer cards and previews with a fanned offset.", demo: StackPage, code: `<Stack><Card /><Card /></Stack>` },
 
-  { slug: "browser", name: "Browser", category: "mockup", description: "Present a page inside realistic browser chrome.", demo: BrowserMockupPage, code: `<BrowserMockup url="utilitycss.dev" />`, css: `.mockup-browser { @apply overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm; }` },
+  { slug: "browser", name: "Browser", category: "mockup", description: "Present a page inside realistic browser chrome.", demo: BrowserMockupPage, code: `<BrowserMockup url="github.com/RemakeLive/windrust" />`, css: `.mockup-browser { @apply overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm; }` },
   { slug: "code", name: "Code", category: "mockup", description: "Showcase snippets in a code window with line numbers.", demo: CodeMockupPage, code: `<CodeMockup file="app.css" />` },
   { slug: "phone", name: "Phone", category: "mockup", description: "Frame mobile content inside a phone silhouette.", demo: PhoneMockupPage, code: `<PhoneMockup>...</PhoneMockup>` },
   { slug: "window", name: "Window", category: "mockup", description: "Frame desktop content inside an OS window.", demo: WindowMockupPage, code: `<WindowMockup title="main" />` },

@@ -35,11 +35,11 @@ jobs:
       - name: Run workspace tests
         run: forge test --locked --no-store --workspace --all-features
       - name: Run conformance tests
-        run: forge test --locked --no-store -p utilitycss-compiler --test conformance
+        run: forge test --locked --no-store -p windrust-compiler --test conformance
       - name: Run property-focused tests
-        run: forge test --locked --no-store -p utilitycss-scanner -p utilitycss-syntax -p utilitycss-extractor -p utilitycss-swc
+        run: forge test --locked --no-store -p windrust-scanner -p windrust-syntax -p windrust-extractor -p windrust-swc
       - name: Record foundation benchmark
-        run: forge test --locked --no-store --profile bench -p utilitycss-bench --bench foundation
+        run: forge test --locked --no-store --profile bench -p windrust-bench --bench foundation
       - name: Package every Rust crate
         # Sibling crates are versioned together but are not published yet. Workspace tests and
         # Clippy provide compilation coverage; package here validates manifests and tarballs.
@@ -105,7 +105,7 @@ jobs:
         run: npm ci
       - name: Build current-platform native binding
         env:
-          CARGO: ${{ env.UTILITYCSS_FORGE }}
+          CARGO: ${{ env.WINDRUST_FORGE }}
         run: bun run build:native
       - name: Build JavaScript adapters
         run: bun run build
@@ -142,14 +142,14 @@ jobs:
       - name: Build Rust WASM crate
         env:
           CARGO_PROFILE_RELEASE_PANIC: abort
-        run: forge build --locked --no-store -p utilitycss-wasm --release --target wasm32-unknown-unknown
-      - run: npm run build --workspace=@utilitycss/wasm
+        run: forge build --locked --no-store -p windrust-wasm --release --target wasm32-unknown-unknown
+      - run: npm run build --workspace=@windrust/wasm
       - uses: ./.github/actions/linux-rust-tool
         with:
           tool: wasm-bindgen
       - name: Generate JavaScript WASM bindings
         run: |
-          wasm-bindgen target/wasm32-unknown-unknown/release/utilitycss_wasm.wasm \
+          wasm-bindgen target/wasm32-unknown-unknown/release/windrust_wasm.wasm \
             --target nodejs --out-dir target/wasm-bindgen
       - name: Run WASM runtime smoke test
         run: node scripts/wasm-runtime-smoke.mjs
@@ -197,14 +197,14 @@ jobs:
         run: npm ci
       - name: Build native target
         env:
-          CARGO: ${{ env.UTILITYCSS_FORGE }}
-        run: npm run build:native --workspace=@utilitycss/napi -- --target ${{ matrix.target }}
+          CARGO: ${{ env.WINDRUST_FORGE }}
+        run: npm run build:native --workspace=@windrust/napi -- --target ${{ matrix.target }}
       - name: Build Node adapter
-        run: npm run build --workspace=@utilitycss/node
+        run: npm run build --workspace=@windrust/node
       - name: Build Vite adapter
-        run: npm run build --workspace=@utilitycss/vite
+        run: npm run build --workspace=@windrust/vite
       - name: Run native adapter smoke tests
-        run: npm test --workspace=@utilitycss/node
+        run: npm test --workspace=@windrust/node
       - name: Verify packed native artifacts
         run: npm run smoke:packed-node
       - name: Verify Vite production build
@@ -212,8 +212,8 @@ jobs:
       - name: Upload native release artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: utilitycss-native-${{ matrix.target }}
-          path: packages/utilitycss-napi/*.node
+          name: windrust-native-${{ matrix.target }}
+          path: packages/windrust-napi/*.node
           if-no-files-found: error
 
   native-package:
@@ -233,15 +233,15 @@ jobs:
       - name: Download all native release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: utilitycss-native-*
-          path: packages/utilitycss-napi
+          pattern: windrust-native-*
+          path: packages/windrust-napi
           merge-multiple: true
       - name: Build JavaScript adapters
         run: npm run build
       - name: Copy native binaries into platform packages
-        run: npm exec --offline -- napi artifacts --cwd packages/utilitycss-napi --output-dir .
+        run: npm exec --offline -- napi artifacts --cwd packages/windrust-napi --output-dir .
       - name: Assemble platform packages
-        run: npm run prepare:release --workspace=@utilitycss/napi
+        run: npm run prepare:release --workspace=@windrust/napi
       - name: Validate assembled package contents
         run: npm run validate:packages
       - name: Smoke test assembled packed packages
@@ -252,14 +252,14 @@ jobs:
         run: |
           mkdir release-tarballs
           npm pack --workspaces --pack-destination release-tarballs
-          for platform in packages/utilitycss-napi/npm/*; do
+          for platform in packages/windrust-napi/npm/*; do
             npm pack "./$platform" --pack-destination release-tarballs
           done
           (cd release-tarballs && sha256sum ./*.tgz > SHA256SUMS.txt)
       - name: Upload verified release tarballs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: utilitycss-release-tarballs
+          name: windrust-release-tarballs
           path: release-tarballs
           if-no-files-found: error
 

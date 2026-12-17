@@ -30,8 +30,8 @@ spellings and the compact `@*` alias spellings exercised by the fixtures. User t
 overrides individual tokens.
 
 These presets are scoped compatibility profiles, not drop-in Tailwind compatibility. Their
-executable fixtures live in `crates/utilitycss-compat/tests/fixtures/tailwind-v4.json` and
-`crates/utilitycss-compat/tests/fixtures/tailwind-v3.json`; only behavior covered by fixtures or
+executable fixtures live in `crates/windrust-compat/tests/fixtures/tailwind-v4.json` and
+`crates/windrust-compat/tests/fixtures/tailwind-v3.json`; only behavior covered by fixtures or
 other conformance evidence SHOULD be advertised as compatible.
 
 ## Conformance
@@ -79,5 +79,5 @@ feature floors, verified against MDN browser-compat-data:
 - `field-sizing`: Safari 26.2 (unsupported).
 
 `modern` and `evergreen` accept all tracked features; `legacy` accepts none. Fixtures live in
-`crates/utilitycss-css-ir/tests/fixtures/browser_targets.json` and run through
-`crates/utilitycss-css-ir/tests/browser_support.rs`.
+`crates/windrust-css-ir/tests/fixtures/browser_targets.json` and run through
+`crates/windrust-css-ir/tests/browser_support.rs`.

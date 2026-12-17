@@ -12,7 +12,7 @@ Main goals:
 * Give every component its own focused view.
 * Group examples using DaisyUI-like categories.
 * Keep Bun + Preact lightweight.
-* Keep `utilitycss` classes statically discoverable.
+* Keep `windrust` classes statically discoverable.
 * Eventually cover the full DaisyUI-style component catalog.
 * Preserve `bun run verify`, `typecheck`, and production builds.
 
@@ -88,7 +88,7 @@ Desktop example:
 
 ```text
 ┌───────────────────────────────────────────────────────────┐
-│ utilitycss                    GitHub       Theme           │
+│ windrust                    GitHub       Theme           │
 ├───────────────────────────────────────────────────────────┤
 │ Actions | Data display | Navigation | Feedback | Forms   │
 ├───────────────┬───────────────────────────────────────────┤
@@ -586,7 +586,7 @@ because that becomes confusing once the catalog grows.
 Instead use:
 
 ```text
-utilitycss Component Gallery
+windrust Component Gallery
 ```
 
 and metadata badges:
@@ -594,7 +594,7 @@ and metadata badges:
 ```text
 DaisyUI pattern
 Flowbite pattern
-utilitycss native
+windrust native
 ```
 
 Optional category:
@@ -605,7 +605,7 @@ Compatibility
   DaisyUI
 ```
 
-The examples demonstrate **utilitycss capabilities**, not runtime compatibility with those libraries, which the current README already correctly explains.
+The examples demonstrate **windrust capabilities**, not runtime compatibility with those libraries, which the current README already correctly explains.
 
 ---
 
@@ -647,7 +647,7 @@ System
 
 Use CSS variables rather than duplicating component definitions.
 
-Later additional demo themes could be added to prove utilitycss token/theme behavior.
+Later additional demo themes could be added to prove windrust token/theme behavior.
 
 ---
 
@@ -658,7 +658,7 @@ Keep the existing separation initially:
 ```text
 app.css
 style.css
-utilitycss.config.css
+windrust.config.css
 ```
 
 The current README says `app.css` contains `@apply` component recipes while `style.css` contains authored layout styles.
@@ -676,11 +676,11 @@ styles/
   themes.css
 ```
 
-provided the Bun/utilitycss pipeline handles those imports correctly.
+provided the Bun/windrust pipeline handles those imports correctly.
 
 ---
 
-## 15. Static utilitycss scanning requirement
+## 15. Static windrust scanning requirement
 
 Keep components statically imported through the catalog.
 

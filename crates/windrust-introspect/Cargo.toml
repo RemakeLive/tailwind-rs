@@ -1,0 +1,16 @@
+[package]
+name = "windrust-introspect"
+description = "Registry-backed explain, validation, completion, and capability APIs for WindRust."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[dependencies]
+windrust-compiler = { version = "0.1.0", path = "../windrust-compiler" }
+
+[lints]
+workspace = true

@@ -37,7 +37,7 @@ export function FooterDemo() {
       <div className="footer-brand">
         <span className="brand-mark">u</span>
         <div>
-          <strong>utilitycss</strong>
+          <strong>windrust</strong>
           <p>Deterministic utility CSS, compiled in Rust.</p>
         </div>
       </div>

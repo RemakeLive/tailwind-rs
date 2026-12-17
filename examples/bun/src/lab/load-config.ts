@@ -7,5 +7,5 @@ import { resolve } from "node:path";
  * config path from the emitted `dist/server.js` at runtime would break.
  */
 export function loadLabConfig(): string {
-  return readFileSync(resolve(import.meta.dir, "..", "..", "utilitycss.config.css"), "utf8");
+  return readFileSync(resolve(import.meta.dir, "..", "..", "windrust.config.css"), "utf8");
 }

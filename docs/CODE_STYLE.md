@@ -16,7 +16,7 @@ Use Clippy with warnings denied in CI, with narrowly documented exceptions.
 
 ### Naming
 
-- crates: `utilitycss-*`
+- crates: `windrust-*`
 - modules/functions/variables: `snake_case`
 - types/traits: `UpperCamelCase`
 - constants: `SCREAMING_SNAKE_CASE`

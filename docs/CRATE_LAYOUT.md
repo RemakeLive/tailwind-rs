@@ -4,34 +4,34 @@
 
 ```text
 crates/
-  utilitycss-span/
-  utilitycss-diagnostics/
-  utilitycss-scanner/
-  utilitycss-extractor/
-  utilitycss-syntax/
-  utilitycss-theme/
-  utilitycss-css-ir/
-  utilitycss-stylesheet/
-  utilitycss-utilities/
-  utilitycss-variants/
-  utilitycss-compiler/
-  utilitycss-introspect/
-  utilitycss-compat/
-  utilitycss-config/
-  utilitycss-cli/
-  utilitycss-napi/
-  utilitycss-wasm/
-  utilitycss-protocol/
-  utilitycss-swc/
-  utilitycss-lsp/
-  utilitycss-bench/
+  windrust-span/
+  windrust-diagnostics/
+  windrust-scanner/
+  windrust-extractor/
+  windrust-syntax/
+  windrust-theme/
+  windrust-css-ir/
+  windrust-stylesheet/
+  windrust-utilities/
+  windrust-variants/
+  windrust-compiler/
+  windrust-introspect/
+  windrust-compat/
+  windrust-config/
+  windrust-cli/
+  windrust-napi/
+  windrust-wasm/
+  windrust-protocol/
+  windrust-swc/
+  windrust-lsp/
+  windrust-bench/
 ```
 
 Not every crate should be created immediately. Split only when boundaries are useful.
 
 ## Suggested responsibilities
 
-### `utilitycss-span`
+### `windrust-span`
 
 Tiny common types:
 
@@ -41,101 +41,101 @@ Tiny common types:
 
 Should have minimal dependencies.
 
-### `utilitycss-diagnostics`
+### `windrust-diagnostics`
 
 Typed diagnostic structures and stable error codes.
 
-### `utilitycss-scanner`
+### `windrust-scanner`
 
 Fast token/candidate extraction.
 
 No theme or CSS dependencies.
 
-### `utilitycss-syntax`
+### `windrust-syntax`
 
 Class DSL parser and AST.
 
 No filesystem or JS runtime dependencies.
 
-### `utilitycss-extractor`
+### `windrust-extractor`
 
 Conservative static extraction for quoted class attributes and known class helper calls. It may
 depend on the scanner and span crates, but MUST NOT evaluate user code or own CSS semantics.
 
-### `utilitycss-theme`
+### `windrust-theme`
 
 Compiled design-token representation.
 
-### `utilitycss-css-ir`
+### `windrust-css-ir`
 
 Minimal CSS internal representation and serializer.
 
-### `utilitycss-stylesheet`
+### `windrust-stylesheet`
 
 Token-aware authored CSS parser and transformer for `@apply`-compatible composition. It delegates
-utility and variant semantics to `utilitycss-compiler` and does not become a dependency of the
+utility and variant semantics to `windrust-compiler` and does not become a dependency of the
 compiler facade.
 
-### `utilitycss-utilities`
+### `windrust-utilities`
 
 Built-in utility registry and lowering.
 
-### `utilitycss-variants`
+### `windrust-variants`
 
 Built-in variant registry and transformations.
 
-### `utilitycss-compiler`
+### `windrust-compiler`
 
 High-level compiler facade, caches, incremental indexes.
 
-### `utilitycss-introspect`
+### `windrust-introspect`
 
 Thin discoverable package boundary for explain, validate, completion, hover, and generated
 capability artifacts. It owns no parser or resolver semantics.
 
-### `utilitycss-compat`
+### `windrust-compat`
 
 Explicit compatibility profile and conformance-reporting boundary. Compatibility claims remain
 scoped and data-backed.
 
 Depends on lower semantic crates.
 
-### `utilitycss-config`
+### `windrust-config`
 
 Configuration parsing/merging/validation.
 
 Keep execution of arbitrary JavaScript out of this crate.
 
-### `utilitycss-cli`
+### `windrust-cli`
 
 Filesystem traversal, watch mode, terminal diagnostics.
 
-### `utilitycss-napi`
+### `windrust-napi`
 
 Node/Bun native bindings.
 
 No compiler semantics.
 
-### `utilitycss-wasm`
+### `windrust-wasm`
 
 WASM bindings for Deno/browser-compatible hosts when justified.
 
-### `utilitycss-protocol`
+### `windrust-protocol`
 
 Versioned plain-data request/response messages for external hosts. It may depend on the compiler
 facade, but MUST NOT expose internal AST or CSS IR implementation details.
 
-### `utilitycss-swc`
+### `windrust-swc`
 
 AST-assisted candidate extractor for JavaScript-family sources. It may depend on SWC crates and
 feeds candidates into the same compiler pipeline.
 
-### `utilitycss-lsp`
+### `windrust-lsp`
 
 Language Server Protocol adapter. It owns editor lifecycle state and delegates extraction and
 semantic work to the compiler crates.
 
-### `utilitycss-bench`
+### `windrust-bench`
 
 Benchmark fixtures and harness.
 

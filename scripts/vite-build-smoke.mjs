@@ -5,9 +5,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { utilitycss } from "../packages/utilitycss-vite/dist/index.js";
+import { windrust } from "../packages/windrust-vite/dist/index.js";
 
-const root = mkdtempSync(join(tmpdir(), "utilitycss-vite-smoke-"));
+const root = mkdtempSync(join(tmpdir(), "windrust-vite-smoke-"));
 try {
   writeFileSync(
     join(root, "index.html"),
@@ -16,14 +16,14 @@ try {
   writeFileSync(join(root, "App.vue"), '<template><main class="grid gap-4">Vue</main></template>');
   writeFileSync(
     join(root, "main.js"),
-    'import { createApp } from "vue"; import App from "./App.vue"; import "./app.css"; import "virtual:utilitycss.css"; createApp(App).mount("body");'
+    'import { createApp } from "vue"; import App from "./App.vue"; import "./app.css"; import "virtual:windrust.css"; createApp(App).mount("body");'
   );
   writeFileSync(join(root, "app.css"), ".button { @apply flex p-4 hover:bg-red-500; }");
 
   const result = await build({
     root,
     logLevel: "silent",
-    plugins: [vue(), utilitycss()],
+    plugins: [vue(), windrust()],
     resolve: { alias: { vue: fileURLToPath(import.meta.resolve("vue/dist/vue.runtime.esm-bundler.js")) } },
     build: { write: false }
   });

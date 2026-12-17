@@ -6,7 +6,7 @@ theme tokens, diagnostic codes, and compatibility labels.
 Use the native CLI to generate deterministic artifacts:
 
 ```bash
-cargo run -p utilitycss-cli -- capabilities --output-dir dist/utilitycss
+cargo run -p windrust-cli -- capabilities --output-dir dist/windrust
 ```
 
 The output contains:

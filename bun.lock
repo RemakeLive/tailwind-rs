@@ -3,18 +3,18 @@
   "configVersion": 0,
   "workspaces": {
     "": {
-      "name": "utilitycss-workspace",
+      "name": "windrust-workspace",
       "devDependencies": {
         "@vitejs/plugin-vue": "6.1.1",
         "vite": "8.4.1",
         "vue": "3.5.47",
       },
     },
-    "packages/utilitycss-bun": {
-      "name": "@utilitycss/bun",
+    "packages/windrust-bun": {
+      "name": "@windrust/bun",
       "version": "0.1.0",
       "dependencies": {
-        "@utilitycss/node": "0.1.0",
+        "@windrust/node": "0.1.0",
       },
       "devDependencies": {
         "@types/bun": "^1.4.0",
@@ -22,29 +22,29 @@
         "typescript": "^5.9.0",
       },
     },
-    "packages/utilitycss-napi": {
-      "name": "@utilitycss/napi",
+    "packages/windrust-napi": {
+      "name": "@windrust/napi",
       "version": "0.1.0",
       "devDependencies": {
         "@napi-rs/cli": "3.8.6",
       },
     },
-    "packages/utilitycss-node": {
-      "name": "@utilitycss/node",
+    "packages/windrust-node": {
+      "name": "@windrust/node",
       "version": "0.1.0",
       "devDependencies": {
         "@types/node": "^24.0.0",
         "typescript": "^5.9.0",
       },
       "optionalDependencies": {
-        "@utilitycss/napi": "0.1.0",
+        "@windrust/napi": "0.1.0",
       },
     },
-    "packages/utilitycss-vite": {
-      "name": "@utilitycss/vite",
+    "packages/windrust-vite": {
+      "name": "@windrust/vite",
       "version": "0.1.0",
       "dependencies": {
-        "@utilitycss/node": "0.1.0",
+        "@windrust/node": "0.1.0",
       },
       "devDependencies": {
         "@types/node": "^24.0.0",
@@ -54,8 +54,8 @@
         "vite": ">=5",
       },
     },
-    "packages/utilitycss-wasm": {
-      "name": "@utilitycss/wasm",
+    "packages/windrust-wasm": {
+      "name": "@windrust/wasm",
       "version": "0.1.0",
       "devDependencies": {
         "typescript": "^5.9.0",
@@ -281,15 +281,15 @@
 
     "@types/node": ["@types/node@24.13.3", "", { "dependencies": { "undici-types": "~7.18.0" } }, "sha512-Dh8vAsV36ig5wa9OX4pXvMc9D3Veibfw2wix0CUwYODLD8nkj9UsLjASr49nPg+2eKzxhBV+v7L8pXvT4e639Q=="],
 
-    "@utilitycss/bun": ["@utilitycss/bun@workspace:packages/utilitycss-bun"],
+    "@windrust/bun": ["@windrust/bun@workspace:packages/windrust-bun"],
 
-    "@utilitycss/napi": ["@utilitycss/napi@workspace:packages/utilitycss-napi"],
+    "@windrust/napi": ["@windrust/napi@workspace:packages/windrust-napi"],
 
-    "@utilitycss/node": ["@utilitycss/node@workspace:packages/utilitycss-node"],
+    "@windrust/node": ["@windrust/node@workspace:packages/windrust-node"],
 
-    "@utilitycss/vite": ["@utilitycss/vite@workspace:packages/utilitycss-vite"],
+    "@windrust/vite": ["@windrust/vite@workspace:packages/windrust-vite"],
 
-    "@utilitycss/wasm": ["@utilitycss/wasm@workspace:packages/utilitycss-wasm"],
+    "@windrust/wasm": ["@windrust/wasm@workspace:packages/windrust-wasm"],
 
     "@vitejs/plugin-vue": ["@vitejs/plugin-vue@6.1.1", "", { "dependencies": { "@rolldown/pluginutils": "^1.1.1" }, "peerDependencies": { "vite": "^5.0.0 || ^6.0.0 || ^7.0.0 || ^8.0.0", "vue": "^3.2.25 || ^3.6.0-rc.15" } }, "sha512-ESHe2nVa454xILK3YHLF0NCbtk6CMib3VdxAcGuyis1P6amD5WtTxkPXrQc6s6NtGzqz/Nf9aNA22wJJA8rK7g=="],
 

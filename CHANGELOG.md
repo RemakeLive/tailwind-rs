@@ -15,6 +15,8 @@ versions MAY contain breaking API or grammar changes until 1.0.
 
 ### Changed
 
+- Adopted WindRust as the project name, with the `windrust` CLI and `@windrust/*` packages. See
+  the [migration guide](docs/MIGRATION_WINDRUST.md) for the commands and imports to update.
 - Bumped the transport protocol to version 2 for structured diagnostic severity and help fields.
 
 ### Security

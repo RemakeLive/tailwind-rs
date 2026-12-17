@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 
-import type { BrowserTarget } from "../../../../packages/utilitycss-node/src/index.ts";
+import type { BrowserTarget } from "../../../../packages/windrust-node/src/index.ts";
 import { Button } from "../components/actions/Button.tsx";
 import { Badge } from "../components/data-display/Badge.tsx";
 import { Tabs } from "../components/ui/Tabs.tsx";
@@ -21,7 +21,7 @@ const PRESETS: readonly LabPreset[] = [
     mode: "markup",
     browserTarget: "modern",
     source: `<div class="mx-auto grid max-w-[24rem] gap-6 md:grid-cols-2 2xl:grid-cols-4">\n  <button class="bg-brand-600 px-4 py-2 text-white hover:bg-brand-700">Continue</button>\n</div>`,
-    note: "Custom xs/2xl breakpoints from utilitycss.config.css sort by min-width value."
+    note: "Custom xs/2xl breakpoints from windrust.config.css sort by min-width value."
   },
   {
     name: "Arbitrary values",

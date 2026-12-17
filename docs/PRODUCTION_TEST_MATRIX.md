@@ -15,14 +15,14 @@ For GitHub-hosted coverage, use the workflow's manual dispatch.
 
 ```bash
 cargo fmt --all -- --check
-cargo test -p utilitycss-swc
-cargo test -p utilitycss-extractor
-cargo test -p utilitycss-compiler --test conformance
-cargo test -p utilitycss-lsp
-npm run build --workspace=@utilitycss/node
-npm test --workspace=@utilitycss/node
-npm run build --workspace=@utilitycss/bun
-npm test --workspace=@utilitycss/bun
+cargo test -p windrust-swc
+cargo test -p windrust-extractor
+cargo test -p windrust-compiler --test conformance
+cargo test -p windrust-lsp
+npm run build --workspace=@windrust/node
+npm test --workspace=@windrust/node
+npm run build --workspace=@windrust/bun
+npm test --workspace=@windrust/bun
 bun install --cwd examples/bun --frozen-lockfile
 npm --prefix examples/bun run typecheck
 npm --prefix examples/bun run setup
@@ -40,7 +40,7 @@ Svelte directives, and Astro `class:list` expressions.
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
-cargo bench -p utilitycss-bench
+cargo bench -p windrust-bench
 npm run lint
 npm run typecheck
 npm run build
@@ -71,8 +71,8 @@ The native package must be built for each declared target before running the Nod
 
 ```bash
 npm run build:native
-npm run build --workspace=@utilitycss/node
-npm test --workspace=@utilitycss/node
+npm run build --workspace=@windrust/node
+npm test --workspace=@windrust/node
 ```
 
 The current-platform native smoke should also be followed by the Vite and packed Bun checks:
@@ -90,8 +90,8 @@ it on Linux, Windows, and macOS. A skipped test is not release evidence.
 The Bun gate uses Bun's plugin lifecycle, not a CLI watcher:
 
 ```bash
-npm run build --workspace=@utilitycss/bun
-npm test --workspace=@utilitycss/bun
+npm run build --workspace=@windrust/bun
+npm test --workspace=@windrust/bun
 bun install --cwd examples/bun --frozen-lockfile
 npm --prefix examples/bun run typecheck
 npm --prefix examples/bun run setup
@@ -100,7 +100,7 @@ npm --prefix examples/bun run build
 ```
 
 The example's `bunfig.toml` loads the plugin for `bun --hot src/server.ts`; its production script
-passes the plugin explicitly to `Bun.build()`. Both paths must prove that the virtual `utilitycss`
+passes the plugin explicitly to `Bun.build()`. Both paths must prove that the virtual `windrust`
 stylesheet contains expected rules. The test suite also proves that source replacement and graph
 deletion remove stale CSS.
 

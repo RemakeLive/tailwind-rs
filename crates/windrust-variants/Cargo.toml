@@ -1,0 +1,21 @@
+[package]
+name = "windrust-variants"
+description = "Composable selector and wrapper variants for WindRust."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+windrust-css-ir = { version = "0.1.0", path = "../windrust-css-ir" }
+windrust-diagnostics = { version = "0.1.0", path = "../windrust-diagnostics" }
+windrust-span = { version = "0.1.0", path = "../windrust-span" }
+windrust-syntax = { version = "0.1.0", path = "../windrust-syntax" }
+windrust-theme = { version = "0.1.0", path = "../windrust-theme" }
+
+[lints]
+workspace = true

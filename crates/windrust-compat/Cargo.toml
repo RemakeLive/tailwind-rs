@@ -1,0 +1,19 @@
+[package]
+name = "windrust-compat"
+description = "Explicit compatibility profiles and conformance reporting for WindRust."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+windrust-compiler = { version = "0.1.0", path = "../windrust-compiler" }
+windrust-config = { version = "0.1.0", path = "../windrust-config" }
+
+[lints]
+workspace = true

@@ -4,7 +4,7 @@
 
 Utility class names are a versioned language, not opaque strings. The native implementation is
 grammar version `2`; its normative production list is in [`CLASS_DSL.ebnf`](./CLASS_DSL.ebnf), and
-the exported `utilitycss-syntax::GRAMMAR_VERSION` constant is the machine-readable value.
+the exported `windrust-syntax::GRAMMAR_VERSION` constant is the machine-readable value.
 Compatibility profiles MAY accept additional spellings, but native semantics MUST remain explicit.
 
 ## Candidate structure

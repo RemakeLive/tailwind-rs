@@ -7,10 +7,10 @@ import { packageScript } from "./lib/workspaces.mjs";
 const repositoryRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 const TS_PACKAGES = [
-  "@utilitycss/node",
-  "@utilitycss/bun",
-  "@utilitycss/vite",
-  "@utilitycss/wasm"
+  "@windrust/node",
+  "@windrust/bun",
+  "@windrust/vite",
+  "@windrust/wasm"
 ];
 
 function run(packageName, scriptName) {
@@ -29,40 +29,40 @@ const tasks = {
     runEach("build", TS_PACKAGES);
   },
   "build:native"() {
-    run("@utilitycss/napi", "build:native");
+    run("@windrust/napi", "build:native");
   },
   "prepare:release"() {
-    run("@utilitycss/napi", "prepare:release");
+    run("@windrust/napi", "prepare:release");
   },
   lint() {
-    run("@utilitycss/node", "lint");
-    run("@utilitycss/node", "build");
-    runEach("lint", ["@utilitycss/bun", "@utilitycss/vite", "@utilitycss/wasm"]);
+    run("@windrust/node", "lint");
+    run("@windrust/node", "build");
+    runEach("lint", ["@windrust/bun", "@windrust/vite", "@windrust/wasm"]);
   },
   typecheck() {
-    run("@utilitycss/node", "typecheck");
-    run("@utilitycss/node", "build");
-    runEach("typecheck", ["@utilitycss/bun", "@utilitycss/vite", "@utilitycss/wasm"]);
+    run("@windrust/node", "typecheck");
+    run("@windrust/node", "build");
+    runEach("typecheck", ["@windrust/bun", "@windrust/vite", "@windrust/wasm"]);
   },
   test() {
     runCommand(nodeExecutable(), ["--test", "scripts/exec.test.mjs"], { cwd: repositoryRoot });
     runCommand(nodeExecutable(), ["--test", "scripts/repo-consistency.test.mjs"], {
       cwd: repositoryRoot
     });
-    run("@utilitycss/node", "build");
-    run("@utilitycss/vite", "build");
-    run("@utilitycss/wasm", "build");
-    run("@utilitycss/node", "test");
-    run("@utilitycss/vite", "test");
-    run("@utilitycss/wasm", "test");
+    run("@windrust/node", "build");
+    run("@windrust/vite", "build");
+    run("@windrust/wasm", "build");
+    run("@windrust/node", "test");
+    run("@windrust/vite", "test");
+    run("@windrust/wasm", "test");
   },
   "test:bun"() {
-    run("@utilitycss/bun", "test");
+    run("@windrust/bun", "test");
   },
   "example-setup"() {
-    run("@utilitycss/napi", "build:native");
-    run("@utilitycss/node", "build");
-    run("@utilitycss/bun", "build");
+    run("@windrust/napi", "build:native");
+    run("@windrust/node", "build");
+    run("@windrust/bun", "build");
   },
   "example-typecheck"() {
     const example = join(repositoryRoot, "examples", "bun");

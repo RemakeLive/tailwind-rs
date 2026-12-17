@@ -1,4 +1,4 @@
-/* Component recipes — all via utilitycss @apply (deterministic, Rust-backed). */
+/* Component recipes — all via windrust @apply (deterministic, Rust-backed). */
 .button {
   @apply inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold transition;
   border: 0;

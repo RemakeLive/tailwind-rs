@@ -1,7 +1,7 @@
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { utilitycss } from "../../../packages/utilitycss-bun/src/index.ts";
+import { windrust } from "../../../packages/windrust-bun/src/index.ts";
 import { buildProduction } from "./production-build.ts";
 import { catalog, categoryDefinitions } from "./catalog.ts";
 import { formatHashRoute, parseHashRoute } from "./hooks/useHashRoute.ts";
@@ -136,7 +136,7 @@ const expectedOutput = [
   "@media"
 ];
 const missing = expectedOutput.filter(fragment => !css.includes(fragment));
-assert(missing.length === 0, `utilitycss output is missing: ${missing.join(", ")}`);
+assert(missing.length === 0, `windrust output is missing: ${missing.join(", ")}`);
 // Visual-regression proofs: recipes emit border width+color but no style, so a
 // preflight reset is required; the timeline must not show list numerals; the
 // carousel slide carries its own layout (template-literal classes are never
@@ -192,10 +192,10 @@ assert(outputKinds.includes("js"), "Bun production build did not emit the Preact
 // builds proves edited sources refresh the stylesheet and deleted sources
 // are pruned instead of lingering as stale CSS. The fixture mirrors the
 // demo pipeline (entry imports HTML; the stylesheet enters via the HTML
-// `utilitycss` link) and keeps classes in a helper call: plain string
+// `windrust` link) and keeps classes in a helper call: plain string
 // literals are not candidates by design, and the helper stays deliberately
 // unresolved because only the build graph matters here, never execution.
-const fixtureDir = mkdtempSync(join(tmpdir(), "utilitycss-verify-"));
+const fixtureDir = mkdtempSync(join(tmpdir(), "windrust-verify-"));
 try {
   const fixtureEntry = join(fixtureDir, "entry.ts");
   const fixturePage = join(fixtureDir, "page.html");
@@ -207,13 +207,13 @@ try {
     const script = withScript ? `<script type="module" src="./widget.ts"></script>` : "";
     writeFileSync(
       fixturePage,
-      `<!doctype html><html><head><link rel="stylesheet" href="utilitycss"></head><body>${script}</body></html>\n`
+      `<!doctype html><html><head><link rel="stylesheet" href="windrust"></head><body>${script}</body></html>\n`
     );
   };
   writeWidget("flex");
   writePage(true);
   writeFileSync(fixtureEntry, `import homepage from "./page.html";\nconsole.log(homepage);\n`);
-  const fixturePlugin = utilitycss({ pretty: false });
+  const fixturePlugin = windrust({ pretty: false });
   const buildFixtureCss = async (): Promise<string> => {
     const fixture = await Bun.build({
       entrypoints: [fixtureEntry],

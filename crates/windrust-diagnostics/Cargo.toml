@@ -1,0 +1,17 @@
+[package]
+name = "windrust-diagnostics"
+description = "Typed, source-aware diagnostics for WindRust."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+windrust-span = { version = "0.1.0", path = "../windrust-span" }
+
+[lints]
+workspace = true

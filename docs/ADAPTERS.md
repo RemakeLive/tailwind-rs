@@ -43,20 +43,20 @@ const result = compiler.build()
 
 ## Bun
 
-`@utilitycss/node` is the generic JavaScript lifecycle/compiler API. `@utilitycss/bun` is the
+`@windrust/node` is the generic JavaScript lifecycle/compiler API. `@windrust/bun` is the
 first-class Bun bundler and fullstack integration built on that API. The Bun adapter MUST preserve
 Rust compiler semantics and MUST NOT start a second filesystem watcher.
 
 Use the plugin with Bun's bundler:
 
 ```ts
-import { utilitycss } from "@utilitycss/bun";
+import { windrust } from "@windrust/bun";
 
 const result = await Bun.build({
   entrypoints: ["src/server.ts"],
   outdir: "dist",
   target: "bun",
-  plugins: [utilitycss()]
+  plugins: [windrust()]
 });
 ```
 
@@ -64,13 +64,13 @@ For Bun fullstack development, configure `bunfig.toml`:
 
 ```toml
 [serve.static]
-plugins = ["@utilitycss/bun"]
+plugins = ["@windrust/bun"]
 ```
 
 HTML references the virtual stylesheet without a generated development file:
 
 ```html
-<link rel="stylesheet" href="utilitycss" />
+<link rel="stylesheet" href="windrust" />
 ```
 
 The plugin MUST:
@@ -89,13 +89,13 @@ The plugin MUST:
 - rely on `Bun.serve({ development: { hmr: true } })` for frontend graph/HMR behavior in development;
 - avoid writing development CSS to disk and avoid an adapter-owned watcher.
 
-The default virtual specifier is `utilitycss`; callers MAY override it with `specifier`. The package
-exports the configurable `utilitycss()` factory and a zero-options plugin object as its default
+The default virtual specifier is `windrust`; callers MAY override it with `specifier`. The package
+exports the configurable `windrust()` factory and a zero-options plugin object as its default
 export, which lets Bun load it directly from `bunfig.toml`.
 
 The repository example in [`examples/bun`](../examples/bun/) uses Preact for its browser UI. Preact
-is an application dependency, not part of the Bun adapter: `@utilitycss/node` remains the generic
-compiler lifecycle API, while `@utilitycss/bun` supplies Bun bundler/fullstack/HMR hooks. The
+is an application dependency, not part of the Bun adapter: `@windrust/node` remains the generic
+compiler lifecycle API, while `@windrust/bun` supplies Bun bundler/fullstack/HMR hooks. The
 example demonstrates authored `@apply` CSS alongside generated utility CSS.
 
 ## Deno
@@ -133,14 +133,14 @@ The Vite adapter should:
 The virtual module is:
 
 ```text
-virtual:utilitycss.css
+virtual:windrust.css
 ```
 
 The plugin should avoid rescanning the full project on every HMR update.
 
 ## SWC and framework extraction
 
-`utilitycss-swc` is the production JavaScript-family extraction path. The CLI and N-API binding use
+`windrust-swc` is the production JavaScript-family extraction path. The CLI and N-API binding use
 it automatically for JavaScript, TypeScript, JSX, and TSX inputs when the host does not provide
 candidate spans.
 
@@ -174,7 +174,7 @@ It should be implemented as an adapter around the compiler, not as the canonical
 ## Adapter conformance tests
 
 The canonical behavior fixtures are the Rust conformance suite under
-`crates/utilitycss-compiler/tests/fixtures`: input candidates, config, expected diagnostics, and
+`crates/windrust-compiler/tests/fixtures`: input candidates, config, expected diagnostics, and
 expected CSS. That suite pins compiler semantics; the JavaScript adapters do not execute it
 directly. Instead, adapter behavior is pinned per adapter: native Node smoke coverage runs after a
 platform N-API build, while the regular JavaScript tests use injectable fakes so they remain

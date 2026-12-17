@@ -120,7 +120,7 @@ function runWasmGate() {
     skip("WASM runtime smoke", "wasm32-unknown-unknown target is not installed");
     return;
   }
-  if (!run("WASM Rust build", "cargo", ["build", "-p", "utilitycss-wasm", "--release", "--target", "wasm32-unknown-unknown"])) {
+  if (!run("WASM Rust build", "cargo", ["build", "-p", "windrust-wasm", "--release", "--target", "wasm32-unknown-unknown"])) {
     return;
   }
   if (!commandAvailable("wasm-bindgen", ["--version"])) {
@@ -131,7 +131,7 @@ function runWasmGate() {
   rmSync(outputDirectory, { recursive: true, force: true });
   mkdirSync(outputDirectory, { recursive: true });
   if (!run("WASM binding generation", "wasm-bindgen", [
-    join(repositoryRoot, "target", "wasm32-unknown-unknown", "release", "utilitycss_wasm.wasm"),
+    join(repositoryRoot, "target", "wasm32-unknown-unknown", "release", "windrust_wasm.wasm"),
     "--target",
     "nodejs",
     "--out-dir",
@@ -141,21 +141,21 @@ function runWasmGate() {
   }
   run("WASM runtime smoke", process.execPath, [join(repositoryRoot, "scripts", "wasm-runtime-smoke.mjs")], {
     cwd: repositoryRoot,
-    env: { ...process.env, UTILITYCSS_WASM_BINDINGS: outputDirectory }
+    env: { ...process.env, WINDRUST_WASM_BINDINGS: outputDirectory }
   });
 }
 
-console.log(`utilitycss local release check${strict ? " (strict: required skips fail)" : ""}`);
+console.log(`windrust local release check${strict ? " (strict: required skips fail)" : ""}`);
 
 const npmReady = runNpm("Clean npm install", ["ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
 run("Rust format", "cargo", ["fmt", "--all", "--", "--check"]);
 run("Rust Clippy", "cargo", ["clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"]);
 run("Rust workspace tests", "cargo", ["test", "--workspace", "--all-features"]);
 run("Malformed input property tests", "cargo", ["test", "malformed", "--workspace", "--all-features"]);
-run("Compiler conformance", "cargo", ["test", "-p", "utilitycss-compiler", "--test", "conformance"]);
-run("Stylesheet Rust tests", "cargo", ["test", "-p", "utilitycss-stylesheet"]);
-run("@apply conformance", "cargo", ["test", "-p", "utilitycss-stylesheet", "--test", "apply_fixtures"]);
-run("Rust benchmark", "cargo", ["bench", "-p", "utilitycss-bench"]);
+run("Compiler conformance", "cargo", ["test", "-p", "windrust-compiler", "--test", "conformance"]);
+run("Stylesheet Rust tests", "cargo", ["test", "-p", "windrust-stylesheet"]);
+run("@apply conformance", "cargo", ["test", "-p", "windrust-stylesheet", "--test", "apply_fixtures"]);
+run("Rust benchmark", "cargo", ["bench", "-p", "windrust-bench"]);
 // Workspace crates intentionally share the pre-1.0 version while they are
 // unpublished. Cargo's normal package verification resolves path dependencies
 // from crates.io, which can select an older copy of a sibling crate and make a
@@ -186,7 +186,7 @@ runJsTask("JavaScript lint", "lint");
 runJsTask("JavaScript typecheck", "typecheck");
 runJsTask("JavaScript build", "build");
 runJsTask("JavaScript tests", "test");
-runWorkspaceScript("Node @apply smoke", "test", "@utilitycss/node");
+runWorkspaceScript("Node @apply smoke", "test", "@windrust/node");
 runReleaseNpm("JavaScript dependency audit", ["audit", "--audit-level=high"]);
 runReleaseNpm("Package-content validation", ["run", "validate:packages"]);
 
@@ -195,9 +195,9 @@ let currentPlatformEvidence = false;
 if (currentPlatform) {
   const nativeBuild = runJsTask("Current-platform native build", "build:native");
   if (nativeBuild) {
-    const nodeBuild = runWorkspaceScript("Current-platform Node adapter build", "build", "@utilitycss/node");
-    runWorkspaceScript("Current-platform Bun adapter build", "build", "@utilitycss/bun");
-    const nodeSmoke = runWorkspaceScript("Current-platform native Node smoke", "test", "@utilitycss/node");
+    const nodeBuild = runWorkspaceScript("Current-platform Node adapter build", "build", "@windrust/node");
+    runWorkspaceScript("Current-platform Bun adapter build", "build", "@windrust/bun");
+    const nodeSmoke = runWorkspaceScript("Current-platform native Node smoke", "test", "@windrust/node");
     currentPlatformEvidence = nodeBuild && nodeSmoke;
     runReleaseNpm("Vite production smoke", ["run", "smoke:vite"]);
     runReleaseNpm("Packed Node clean-project smoke", ["run", "smoke:packed-node"]);

@@ -1,0 +1,22 @@
+[package]
+name = "windrust-extractor"
+description = "Conservative static candidate extraction for common template and class helper syntax."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[dependencies]
+regex = "=1.13.1"
+windrust-scanner = { version = "0.1.0", path = "../windrust-scanner" }
+windrust-swc = { version = "0.1.0", path = "../windrust-swc" }
+windrust-span = { version = "0.1.0", path = "../windrust-span" }
+
+[dev-dependencies]
+proptest = "=1.11.0"
+
+[lints]
+workspace = true

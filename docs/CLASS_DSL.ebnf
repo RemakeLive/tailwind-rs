@@ -1,4 +1,4 @@
-(* utilitycss native candidate grammar, version 1 *)
+(* windrust native candidate grammar, version 1 *)
 
 candidate             = [ "!" ] , { variant , ":" } , utility , [ "!" ] ;
 variant               = variant-name , [ "-" , value ] , [ variant-modifier ]

@@ -26,10 +26,10 @@ Create the smallest trustworthy foundation for the compiler.
 ## Tasks
 
 1. Create workspace `Cargo.toml`.
-2. Add `utilitycss-span`.
-3. Add `utilitycss-diagnostics`.
-4. Add minimal `utilitycss-css-ir`.
-5. Add `utilitycss-compiler` placeholder facade.
+2. Add `windrust-span`.
+3. Add `windrust-diagnostics`.
+4. Add minimal `windrust-css-ir`.
+5. Add `windrust-compiler` placeholder facade.
 6. Set formatting/lints.
 7. Add test/benchmark CI.
 8. Add architecture dependency checks if practical.

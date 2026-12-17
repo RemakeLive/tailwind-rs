@@ -1,0 +1,34 @@
+[package]
+name = "windrust-wasm"
+description = "Thin WebAssembly binding for the WindRust compiler facade."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde-wasm-bindgen = "0.6"
+serde_json = "1.0.157"
+windrust-compiler = { version = "0.1.0", path = "../windrust-compiler" }
+windrust-config = { version = "0.1.0", path = "../windrust-config" }
+windrust-css-ir = { version = "0.1.0", path = "../windrust-css-ir" }
+windrust-diagnostics = { version = "0.1.0", path = "../windrust-diagnostics" }
+windrust-extractor = { version = "0.1.0", path = "../windrust-extractor" }
+windrust-scanner = { version = "0.1.0", path = "../windrust-scanner" }
+windrust-stylesheet = { version = "0.1.0", path = "../windrust-stylesheet" }
+windrust-theme = { version = "0.1.0", path = "../windrust-theme" }
+windrust-utilities = { version = "0.1.0", path = "../windrust-utilities" }
+windrust-merge = { version = "0.1.0", path = "../windrust-merge" }
+windrust-span = { version = "0.1.0", path = "../windrust-span" }
+windrust-swc = { version = "0.1.0", path = "../windrust-swc" }
+wasm-bindgen = "0.2"
+
+[lints]
+workspace = true

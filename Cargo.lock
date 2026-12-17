@@ -1785,78 +1785,78 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
-name = "utilitycss-bench"
+name = "windrust-bench"
 version = "0.1.0"
 dependencies = [
- "utilitycss-compiler",
- "utilitycss-extractor",
- "utilitycss-scanner",
- "utilitycss-span",
- "utilitycss-stylesheet",
- "utilitycss-swc",
- "utilitycss-syntax",
+ "windrust-compiler",
+ "windrust-extractor",
+ "windrust-scanner",
+ "windrust-span",
+ "windrust-stylesheet",
+ "windrust-swc",
+ "windrust-syntax",
 ]
 
 [[package]]
-name = "utilitycss-cli"
+name = "windrust-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
  "notify",
  "serde_json",
- "utilitycss-compiler",
- "utilitycss-config",
- "utilitycss-css-ir",
- "utilitycss-diagnostics",
- "utilitycss-extractor",
- "utilitycss-merge",
- "utilitycss-scanner",
- "utilitycss-span",
- "utilitycss-stylesheet",
- "utilitycss-swc",
+ "windrust-compiler",
+ "windrust-config",
+ "windrust-css-ir",
+ "windrust-diagnostics",
+ "windrust-extractor",
+ "windrust-merge",
+ "windrust-scanner",
+ "windrust-span",
+ "windrust-stylesheet",
+ "windrust-swc",
  "walkdir",
 ]
 
 [[package]]
-name = "utilitycss-compat"
+name = "windrust-compat"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "utilitycss-compiler",
- "utilitycss-config",
+ "windrust-compiler",
+ "windrust-config",
 ]
 
 [[package]]
-name = "utilitycss-compiler"
+name = "windrust-compiler"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "utilitycss-css-ir",
- "utilitycss-diagnostics",
- "utilitycss-scanner",
- "utilitycss-span",
- "utilitycss-syntax",
- "utilitycss-theme",
- "utilitycss-utilities",
- "utilitycss-variants",
+ "windrust-css-ir",
+ "windrust-diagnostics",
+ "windrust-scanner",
+ "windrust-span",
+ "windrust-syntax",
+ "windrust-theme",
+ "windrust-utilities",
+ "windrust-variants",
 ]
 
 [[package]]
-name = "utilitycss-config"
+name = "windrust-config"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "utilitycss-css-ir",
- "utilitycss-theme",
- "utilitycss-utilities",
- "utilitycss-variants",
+ "windrust-css-ir",
+ "windrust-theme",
+ "windrust-utilities",
+ "windrust-variants",
 ]
 
 [[package]]
-name = "utilitycss-css-ir"
+name = "windrust-css-ir"
 version = "0.1.0"
 dependencies = [
  "cssparser",
@@ -1865,126 +1865,126 @@ dependencies = [
 ]
 
 [[package]]
-name = "utilitycss-diagnostics"
+name = "windrust-diagnostics"
 version = "0.1.0"
 dependencies = [
  "serde",
- "utilitycss-span",
+ "windrust-span",
 ]
 
 [[package]]
-name = "utilitycss-extractor"
+name = "windrust-extractor"
 version = "0.1.0"
 dependencies = [
  "proptest",
  "regex",
- "utilitycss-scanner",
- "utilitycss-span",
- "utilitycss-swc",
+ "windrust-scanner",
+ "windrust-span",
+ "windrust-swc",
 ]
 
 [[package]]
-name = "utilitycss-introspect"
+name = "windrust-introspect"
 version = "0.1.0"
 dependencies = [
- "utilitycss-compiler",
+ "windrust-compiler",
 ]
 
 [[package]]
-name = "utilitycss-lsp"
+name = "windrust-lsp"
 version = "0.1.0"
 dependencies = [
  "serde_json",
  "tokio",
  "tower-lsp",
- "utilitycss-compiler",
- "utilitycss-config",
- "utilitycss-diagnostics",
- "utilitycss-extractor",
- "utilitycss-scanner",
- "utilitycss-span",
- "utilitycss-swc",
+ "windrust-compiler",
+ "windrust-config",
+ "windrust-diagnostics",
+ "windrust-extractor",
+ "windrust-scanner",
+ "windrust-span",
+ "windrust-swc",
 ]
 
 [[package]]
-name = "utilitycss-merge"
+name = "windrust-merge"
 version = "0.1.0"
 dependencies = [
- "utilitycss-css-ir",
- "utilitycss-syntax",
- "utilitycss-theme",
- "utilitycss-utilities",
+ "windrust-css-ir",
+ "windrust-syntax",
+ "windrust-theme",
+ "windrust-utilities",
 ]
 
 [[package]]
-name = "utilitycss-napi"
+name = "windrust-napi"
 version = "0.1.0"
 dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
  "serde_json",
- "utilitycss-compiler",
- "utilitycss-config",
- "utilitycss-css-ir",
- "utilitycss-diagnostics",
- "utilitycss-extractor",
- "utilitycss-merge",
- "utilitycss-scanner",
- "utilitycss-span",
- "utilitycss-stylesheet",
- "utilitycss-swc",
- "utilitycss-theme",
- "utilitycss-utilities",
+ "windrust-compiler",
+ "windrust-config",
+ "windrust-css-ir",
+ "windrust-diagnostics",
+ "windrust-extractor",
+ "windrust-merge",
+ "windrust-scanner",
+ "windrust-span",
+ "windrust-stylesheet",
+ "windrust-swc",
+ "windrust-theme",
+ "windrust-utilities",
 ]
 
 [[package]]
-name = "utilitycss-protocol"
+name = "windrust-protocol"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "utilitycss-compiler",
- "utilitycss-css-ir",
- "utilitycss-diagnostics",
- "utilitycss-scanner",
- "utilitycss-span",
+ "windrust-compiler",
+ "windrust-css-ir",
+ "windrust-diagnostics",
+ "windrust-scanner",
+ "windrust-span",
 ]
 
 [[package]]
-name = "utilitycss-scanner"
+name = "windrust-scanner"
 version = "0.1.0"
 dependencies = [
  "proptest",
- "utilitycss-span",
+ "windrust-span",
 ]
 
 [[package]]
-name = "utilitycss-span"
+name = "windrust-span"
 version = "0.1.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
-name = "utilitycss-stylesheet"
+name = "windrust-stylesheet"
 version = "0.1.0"
 dependencies = [
  "cssparser",
  "proptest",
  "serde",
  "serde_json",
- "utilitycss-compiler",
- "utilitycss-css-ir",
- "utilitycss-diagnostics",
- "utilitycss-span",
- "utilitycss-syntax",
- "utilitycss-utilities",
- "utilitycss-variants",
+ "windrust-compiler",
+ "windrust-css-ir",
+ "windrust-diagnostics",
+ "windrust-span",
+ "windrust-syntax",
+ "windrust-utilities",
+ "windrust-variants",
 ]
 
 [[package]]
-name = "utilitycss-swc"
+name = "windrust-swc"
 version = "0.1.0"
 dependencies = [
  "proptest",
@@ -1992,71 +1992,71 @@ dependencies = [
  "swc_ecma_ast",
  "swc_ecma_parser",
  "swc_ecma_visit",
- "utilitycss-scanner",
- "utilitycss-span",
+ "windrust-scanner",
+ "windrust-span",
 ]
 
 [[package]]
-name = "utilitycss-syntax"
+name = "windrust-syntax"
 version = "0.1.0"
 dependencies = [
  "proptest",
  "serde",
- "utilitycss-diagnostics",
- "utilitycss-span",
+ "windrust-diagnostics",
+ "windrust-span",
 ]
 
 [[package]]
-name = "utilitycss-theme"
+name = "windrust-theme"
 version = "0.1.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
-name = "utilitycss-utilities"
+name = "windrust-utilities"
 version = "0.1.0"
 dependencies = [
  "cssparser",
  "serde",
- "utilitycss-css-ir",
- "utilitycss-diagnostics",
- "utilitycss-span",
- "utilitycss-syntax",
- "utilitycss-theme",
+ "windrust-css-ir",
+ "windrust-diagnostics",
+ "windrust-span",
+ "windrust-syntax",
+ "windrust-theme",
 ]
 
 [[package]]
-name = "utilitycss-variants"
+name = "windrust-variants"
 version = "0.1.0"
 dependencies = [
  "serde",
- "utilitycss-css-ir",
- "utilitycss-diagnostics",
- "utilitycss-span",
- "utilitycss-syntax",
- "utilitycss-theme",
+ "windrust-css-ir",
+ "windrust-diagnostics",
+ "windrust-span",
+ "windrust-syntax",
+ "windrust-theme",
 ]
 
 [[package]]
-name = "utilitycss-wasm"
+name = "windrust-wasm"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
- "utilitycss-compiler",
- "utilitycss-config",
- "utilitycss-css-ir",
- "utilitycss-diagnostics",
- "utilitycss-extractor",
- "utilitycss-merge",
- "utilitycss-scanner",
- "utilitycss-span",
- "utilitycss-stylesheet",
- "utilitycss-swc",
- "utilitycss-theme",
- "utilitycss-utilities",
+ "windrust-compiler",
+ "windrust-config",
+ "windrust-css-ir",
+ "windrust-diagnostics",
+ "windrust-extractor",
+ "windrust-merge",
+ "windrust-scanner",
+ "windrust-span",
+ "windrust-stylesheet",
+ "windrust-swc",
+ "windrust-theme",
+ "windrust-utilities",
  "wasm-bindgen",
 ]
 

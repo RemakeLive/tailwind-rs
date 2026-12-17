@@ -7,7 +7,7 @@ Expand capabilities without compromising the simple compiler core.
 ## SWC smart extractor
 
 The dependency-free extractor remains the low-cost fallback. The production JavaScript-family
-path is now `utilitycss-swc`, pinned to the current SWC parser/AST/visitor releases used by the
+path is now `windrust-swc`, pinned to the current SWC parser/AST/visitor releases used by the
 workspace. It feeds candidate text and byte spans toward the same compiler pipeline and does not
 evaluate expressions.
 
@@ -52,7 +52,7 @@ Prefer declarative plugin descriptions where possible.
 
 ## IDE services
 
-The `utilitycss-lsp` crate now provides:
+The `windrust-lsp` crate now provides:
 
 - candidate parse API,
 - validation,
@@ -60,12 +60,12 @@ The `utilitycss-lsp` crate now provides:
 - hover docs,
 - basic candidate hover information,
 - generated-CSS previews for static class lists in hover (parser-backed for JavaScript-family
-  sources through `utilitycss-swc`, heuristic fallback for framework templates),
-- workspace `utilitycss.json` loading and watched configuration reloads.
+  sources through `windrust-swc`, heuristic fallback for framework templates),
+- workspace `windrust.json` loading and watched configuration reloads.
 
 ## Compatibility presets
 
-The config crate now provides a versioned `utilitycss` baseline and an explicitly named
+The config crate now provides a versioned `windrust` baseline and an explicitly named
 `tailwind-v4-subset` profile, plus declarative utility and variant extensions. This is not full
 Tailwind compatibility. Any broader compatibility MUST add a conformance suite before being
 advertised.

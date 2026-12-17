@@ -3,7 +3,7 @@ import {
   type BrowserTarget,
   type CompileStats,
   type Diagnostic
-} from "../../../../packages/utilitycss-node/src/index.ts";
+} from "../../../../packages/windrust-node/src/index.ts";
 import { loadLabConfig } from "./load-config.ts" with { type: "macro" };
 
 /** Lab compilation modes: utility extraction from markup, or `@apply` stylesheets. */
