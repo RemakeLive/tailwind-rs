@@ -658,12 +658,20 @@ fn watch_inputs(options: &Options, snapshot: &StylesheetSnapshot) -> Vec<(PathBu
         .chain(&snapshot.referenced)
         .chain(&options.config)
         .map(|path| (stable_path(path), path.is_dir()))
+        .chain(
+            snapshot
+                .restricted_dependencies
+                .iter()
+                .filter(|(path, target)| path != target)
+                .map(|(path, _)| (path.clone(), false)),
+        )
         .collect()
 }
 
-fn matches_watch(key: &Path, watches: &[(PathBuf, bool)]) -> bool {
+fn matches_watch(path: &Path, key: &Path, watches: &[(PathBuf, bool)]) -> bool {
     watches.iter().any(|(input, directory)| {
         key == input
+            || path == input
             || (*directory
                 && key.strip_prefix(input).is_ok_and(|relative| !is_ignored_directory(relative)))
             // A missing dependency may be created together with its parent tree.
@@ -756,7 +764,7 @@ fn run_watch(options: Options) -> Result<(), CliError> {
                             && !path.file_name().is_some_and(|name| {
                                 name.to_string_lossy().starts_with(".windrust-output-")
                             })
-                            && matches_watch(&key, &watches)
+                            && matches_watch(path, &key, &watches)
                     });
                 }
                 events.retain(|event| !event.paths.is_empty());
@@ -786,7 +794,7 @@ fn run_watch(options: Options) -> Result<(), CliError> {
                     let mut discovered = dependencies
                         .into_iter()
                         .map(|path| {
-                            let directory = path.is_dir();
+                            let directory = path.is_dir() && stable_path(&path) == path;
                             (path, directory)
                         })
                         .collect::<Vec<_>>();
@@ -909,7 +917,7 @@ struct StylesheetSnapshot {
     entries: BTreeMap<PathBuf, Vec<PathBuf>>,
     files: BTreeMap<PathBuf, StylesheetFile>,
     referenced: BTreeSet<PathBuf>,
-    restricted_dependencies: BTreeSet<PathBuf>,
+    restricted_dependencies: BTreeMap<PathBuf, PathBuf>,
 }
 
 impl StylesheetSnapshot {
@@ -932,7 +940,7 @@ impl StylesheetSnapshot {
             entries: BTreeMap::new(),
             files: BTreeMap::new(),
             referenced: BTreeSet::new(),
-            restricted_dependencies: BTreeSet::new(),
+            restricted_dependencies: BTreeMap::new(),
         };
         for path in paths.into_iter().filter(|path| is_stylesheet(path)) {
             snapshot.load_file(&path)?;
@@ -973,15 +981,18 @@ impl StylesheetSnapshot {
         snapshot.inputs.sort();
         snapshot.inputs.dedup();
         if options.project_root.is_some() {
-            snapshot.restricted_dependencies.clone_from(dependencies);
+            snapshot.restricted_dependencies = dependencies
+                .iter()
+                .filter_map(|path| fs::canonicalize(path).ok().map(|target| (path.clone(), target)))
+                .collect();
         }
         Ok(snapshot)
     }
 
     fn resolved_dependencies_changed(&self) -> bool {
-        self.restricted_dependencies
-            .iter()
-            .any(|path| fs::canonicalize(path).map_or(true, |resolved| resolved != *path))
+        self.restricted_dependencies.iter().any(|(path, target)| {
+            fs::canonicalize(path).map_or(true, |resolved| &resolved != target)
+        })
     }
 
     fn load_file(&mut self, path: &Path) -> Result<&StylesheetFile, CliError> {
@@ -1099,6 +1110,22 @@ fn resolve_stylesheet_path(
         ));
     }
     dependencies.insert(target.clone());
+    // Watch the symlink entries as well as the resolved target, so replacing a
+    // link triggers revalidation even when the old target still exists.
+    for ancestor in path.ancestors() {
+        if !fs::symlink_metadata(ancestor).is_ok_and(|metadata| metadata.is_symlink()) {
+            continue;
+        }
+        if let Some(alias) = ancestor
+            .parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .zip(ancestor.file_name())
+            .map(|(parent, name)| parent.join(name))
+            .filter(|alias| alias.starts_with(root))
+        {
+            dependencies.insert(alias);
+        }
+    }
     Ok(target)
 }
 
@@ -1496,7 +1523,10 @@ fn collect_path(
             ),
         })?;
         if entry.depth() == 0 && entry.file_type().is_file() && !is_supported_source(entry.path()) {
-            return Err(usage(format!("unsupported source file: {}", entry.path().display())));
+            return Err(input_error(
+                entry.path(),
+                io::Error::new(io::ErrorKind::InvalidInput, "unsupported source file"),
+            ));
         }
         if entry.depth() > 0
             && entry.file_type().is_dir()
@@ -1975,8 +2005,9 @@ mod tests {
 
         let snapshot = StylesheetSnapshot::load(&options).unwrap();
         let watches = super::watch_inputs(&options, &snapshot);
-        assert!(super::matches_watch(&stable_path(&config), &watches));
-        assert!(!super::matches_watch(&stable_path(&root.join("build/other.json")), &watches));
+        assert!(super::matches_watch(&config, &stable_path(&config), &watches));
+        let other = root.join("build/other.json");
+        assert!(!super::matches_watch(&other, &stable_path(&other), &watches));
     }
 
     #[test]
@@ -2019,12 +2050,16 @@ mod tests {
             (reference.parent().unwrap(), notify::RecursiveMode::NonRecursive)
         );
         fs::write(&reference, "@source unquoted;").unwrap();
-        assert!(super::matches_watch(&stable_path(reference.parent().unwrap()), &watches));
+        assert!(super::matches_watch(
+            reference.parent().unwrap(),
+            &stable_path(reference.parent().unwrap()),
+            &watches,
+        ));
         assert!(super::watch_snapshot(&options, &mut dependencies).unwrap().is_none());
         assert_eq!(fs::read_to_string(&output).unwrap(), last_good);
 
         fs::write(&reference, ".recipe { @apply p-8; }").unwrap();
-        assert!(super::matches_watch(&stable_path(&reference), &watches));
+        assert!(super::matches_watch(&reference, &stable_path(&reference), &watches));
         let repaired = super::watch_snapshot(&options, &mut dependencies).unwrap().unwrap();
         let event = Event::new(EventKind::Any).add_path(reference);
         assert!(super::handle_watch_batch(
@@ -2082,6 +2117,46 @@ mod tests {
         let mut dependencies = std::collections::BTreeSet::new();
         assert!(super::watch_snapshot(&options, &mut dependencies).unwrap().is_none());
         assert!(dependencies.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restricted_watch_detects_an_existing_dependency_symlink_retargeted_outside_the_project() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = stable_path(temp.path());
+        let project = root.join("project");
+        fs::create_dir_all(project.join("inputs")).unwrap();
+        let entry = project.join("app.css");
+        let original = project.join("valid");
+        fs::create_dir(&original).unwrap();
+        let alias = project.join("inputs/recipes");
+        symlink(&original, &alias).unwrap();
+        fs::write(original.join("base.css"), ".recipe { @apply flex; }").unwrap();
+        fs::write(&entry, r#"@reference "inputs/recipes/base.css";"#).unwrap();
+
+        let mut options = watch_test_options(&root, root.join("out.css"));
+        options.inputs.clear();
+        options.stylesheet_inputs.push(entry);
+        options.project_root = Some(project);
+        let snapshot = StylesheetSnapshot::load(&options).unwrap();
+        assert!(!snapshot.resolved_dependencies_changed());
+        let watches = super::watch_inputs(&options, &snapshot);
+        assert!(watches.contains(&(alias.clone(), false)));
+
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("base.css"), ".recipe { @apply grid; }").unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&outside, &alias).unwrap();
+        assert!(super::matches_watch(&alias, &stable_path(&alias), &watches));
+        assert!(snapshot.resolved_dependencies_changed());
+        assert!(super::watch_snapshot(&options, &mut Default::default()).unwrap().is_none());
+
+        fs::remove_file(&alias).unwrap();
+        symlink(&original, &alias).unwrap();
+        assert!(super::watch_snapshot(&options, &mut Default::default()).unwrap().is_some());
     }
 
     #[test]
@@ -2503,6 +2578,37 @@ mod tests {
         assert!(handle_watch_batch(&mut compiler, &[event], &options, &mut known)
             .expect("restored entry rebuilds"));
         assert!(fs::read_to_string(&output).expect("output is rebuilt").contains("padding:2rem"));
+    }
+
+    #[test]
+    fn watch_keeps_last_output_when_an_edited_source_directive_has_an_unsupported_file() {
+        let directory = tempfile::tempdir().expect("test directory is created");
+        let stylesheet = directory.path().join("entry.css");
+        let output = directory.path().join("output.css");
+        let mut options = watch_test_options(directory.path(), output.clone());
+        options.inputs.clear();
+        options.stylesheet_inputs.push(stylesheet.clone());
+        fs::write(directory.path().join("notes.txt"), "notes").unwrap();
+        fs::write(&stylesheet, ".entry { @apply p-4; }").unwrap();
+        let mut compiler = make_compiler(&options).unwrap();
+        let mut known = BTreeMap::new();
+        assert!(emit_watch(&mut compiler, &options).unwrap());
+        let last_good = fs::read(&output).unwrap();
+
+        let event = Event::new(EventKind::Any).add_path(stylesheet.clone());
+        fs::write(&stylesheet, r#"@source "notes.txt"; .entry { @apply p-8; }"#).unwrap();
+        assert!(!handle_watch_batch(
+            &mut compiler,
+            std::slice::from_ref(&event),
+            &options,
+            &mut known,
+        )
+        .unwrap());
+        assert_eq!(fs::read(&output).unwrap(), last_good);
+
+        fs::write(&stylesheet, ".entry { @apply p-8; }").unwrap();
+        assert!(handle_watch_batch(&mut compiler, &[event], &options, &mut known).unwrap());
+        assert!(fs::read_to_string(output).unwrap().contains("padding:2rem"));
     }
 
     #[test]
