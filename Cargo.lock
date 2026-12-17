@@ -2237,6 +2237,7 @@ dependencies = [
 name = "windrust-wasm"
 version = "0.2.0"
 dependencies = [
+ "js-sys",
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
