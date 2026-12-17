@@ -3,6 +3,8 @@
 WindRust is a utility CSS compiler written in Rust. It turns supported class names into
 deterministic CSS through a native CLI and runtime adapters. The project is pre-1.0.
 
+[Documentation](https://remakelive.github.io/windrust/) · [Playground](https://remakelive.github.io/windrust/PLAYGROUND.html) · [Compiler reference](https://remakelive.github.io/windrust/REFERENCE.html)
+
 ## Quickstart
 
 From the checkout, compile the included HTML fixture.
@@ -24,6 +26,8 @@ The adapters support **Node.js** 20+. The Bun adapter uses **Bun** 1.4+.
 - [GitHub releases](https://github.com/RemakeLive/windrust/releases) for prebuilt tarballs.
 
 ## Documentation
+
+To contribute guides or preview the site locally, see [the VizePress workflow](./docs/DOCUMENTATION.md).
 
 Upgrading from v0.1.0? See the [WindRust migration guide](./docs/MIGRATION_WINDRUST.md).
 

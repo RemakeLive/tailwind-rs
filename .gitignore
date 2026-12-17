@@ -5,3 +5,6 @@
 /crates/windrust-napi/*.node
 **.tmp
 /packages/windrust-napi/.napi-rs-filesystem-transaction.swp/
+/docs/node_modules/
+/docs/.vizepress/cache/
+/docs/.vizepress/dist/

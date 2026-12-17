@@ -18,7 +18,11 @@
     "test:bun": "node scripts/js-tasks.mjs test:bun",
     "lint": "node scripts/js-tasks.mjs lint",
     "test": "node scripts/js-tasks.mjs test",
-    "typecheck": "node scripts/js-tasks.mjs typecheck"
+    "typecheck": "node scripts/js-tasks.mjs typecheck",
+    "docs:dev": "npm --prefix docs run dev --",
+    "docs:build": "npm --prefix docs run build",
+    "docs:preview": "npm --prefix docs run preview --",
+    "docs:check": "npm --prefix docs run check"
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "6.1.1",

@@ -1,6 +1,6 @@
 # Roadmap
 
-The roadmap is organized around compiler risk, not marketing features.
+These phases describe planned work and acceptance criteria. Check the [compiler reference](./REFERENCE.md) for features in the published release.
 
 ## Phase 0 — Foundation
 
@@ -14,7 +14,7 @@ Exit criteria:
 - Benchmark harness exists.
 - Error type and source span conventions exist.
 
-See `roadmap/PHASE_0_FOUNDATION.md`.
+See the [phase 0 plan](./roadmap/PHASE_0_FOUNDATION.md).
 
 ## Phase 1 — Scanner + DSL parser
 
@@ -27,7 +27,7 @@ Exit criteria:
 - candidate AST is stable enough for semantic work,
 - fuzzing exists for parser/scanner boundaries.
 
-See `roadmap/PHASE_1_SCANNER_PARSER.md`.
+See the [phase 1 plan](./roadmap/PHASE_1_SCANNER_PARSER.md).
 
 ## Phase 2 — Utility compiler
 
@@ -50,7 +50,7 @@ Exit criteria:
 - arbitrary values work for approved grammars,
 - utility registry API is established.
 
-See `roadmap/PHASE_2_UTILITY_COMPILER.md`.
+See the [phase 2 plan](./roadmap/PHASE_2_UTILITY_COMPILER.md).
 
 ## Phase 3 — Variants + incremental engine
 
@@ -73,7 +73,7 @@ Exit criteria:
 - unchanged candidates are not recompiled,
 - watch benchmark suite exists.
 
-See `roadmap/PHASE_3_VARIANTS_INCREMENTAL.md`.
+See the [phase 3 plan](./roadmap/PHASE_3_VARIANTS_INCREMENTAL.md).
 
 ## Phase 4 — Native CLI + JS bindings
 
@@ -86,7 +86,7 @@ Deliverables:
 - WASM package where useful,
 - stable serialization protocol.
 
-See `roadmap/PHASE_4_BINDINGS_CLI.md`.
+See the [phase 4 plan](./roadmap/PHASE_4_BINDINGS_CLI.md).
 
 ## Phase 5 — Vite + runtime adapters
 
@@ -101,7 +101,7 @@ Deliverables:
 - file invalidation bridge,
 - dev/prod behavior parity.
 
-See `roadmap/PHASE_5_ADAPTERS.md`.
+See the [phase 5 plan](./roadmap/PHASE_5_ADAPTERS.md).
 
 ## Phase 6 — Smart extraction + ecosystem
 
@@ -120,7 +120,7 @@ Remaining release work is broader compatibility coverage and platform/package re
 verification. These MUST be accompanied by conformance fixtures before
 being advertised as stable.
 
-See `roadmap/PHASE_6_ECOSYSTEM.md`.
+See the [phase 6 plan](./roadmap/PHASE_6_ECOSYSTEM.md).
 
 ## Release milestones
 
