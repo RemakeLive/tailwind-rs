@@ -61,7 +61,12 @@ runs:
         rustup toolchain install "$toolchain" --profile minimal --component clippy --component rustfmt
         target=${BUILD_TARGET:-$host}
         rustup target add --toolchain "$toolchain" "$target"
-        cargo "+$toolchain" fetch --locked --target "$target"
+        # Cross builds also resolve host-only dependencies before Forge goes offline.
+        fetch_targets=(--target "$target")
+        if [[ "$host" != "$target" ]]; then
+          fetch_targets+=(--target "$host")
+        fi
+        cargo "+$toolchain" fetch --locked "${fetch_targets[@]}"
         bin_directory="$directory/bin"
         if [[ "$RUNNER_OS" == Windows ]]; then
           executable=$(cygpath -w "$executable")
