@@ -175,9 +175,29 @@ function reportDiagnostics(
 ): void {
   const errors: string[] = [];
   const nonErrors: string[] = [];
+  const sources = new Map<string | undefined, {
+    text: string;
+    offsets: Set<number>;
+    positions?: Map<number, SourcePosition>;
+  } | undefined>();
 
   for (const diagnostic of result.diagnostics) {
-    const formatted = formatDiagnostic(diagnostic, sourceLookup?.(diagnostic.source));
+    if (diagnostic.start === undefined) continue;
+    const key = diagnostic.source;
+    if (!sources.has(key)) {
+      const text = sourceLookup?.(key);
+      sources.set(key, text === undefined ? undefined : { text, offsets: new Set() });
+    }
+    const source = sources.get(key);
+    source?.offsets.add(diagnostic.start);
+    source?.offsets.add(diagnostic.end ?? diagnostic.start + 1);
+  }
+  for (const source of sources.values()) {
+    if (source) source.positions = diagnosticPositions(source.text, source.offsets);
+  }
+
+  for (const diagnostic of result.diagnostics) {
+    const formatted = formatDiagnostic(diagnostic, sources.get(diagnostic.source));
     if (diagnostic.severity === "error" || diagnostic.severity === undefined) {
       errors.push(formatted);
     } else {
@@ -201,71 +221,89 @@ function reportDiagnostics(
   }
 }
 
-function formatDiagnostic(diagnostic: Diagnostic, sourceText?: string): string {
+interface SourcePosition {
+  index: number;
+  lineStart: number;
+  lineEnd: number;
+  line: number;
+  column: number;
+}
+
+function formatDiagnostic(
+  diagnostic: Diagnostic,
+  sourceText?: { text: string; positions?: Map<number, SourcePosition> }
+): string {
   const source = diagnostic.source ?? "<windrust>";
   const span = diagnostic.start === undefined
     ? ""
     : `:${diagnostic.start}-${diagnostic.end ?? diagnostic.start}`;
-  const location = sourceText !== undefined && diagnostic.start !== undefined
-    ? formatSourceLocation(sourceText, diagnostic.start, diagnostic.end)
-    : "";
+  const start = diagnostic.start === undefined ? undefined : sourceText?.positions?.get(diagnostic.start);
+  const end = diagnostic.start === undefined ? undefined : sourceText?.positions?.get(diagnostic.end ?? diagnostic.start + 1);
+  const location = sourceText && start && end ? formatSourceLocation(sourceText.text, start, end) : "";
   return formatCompilerDiagnostic(diagnostic, source + span + location);
 }
 
-function formatSourceLocation(source: string, start: number, end?: number): string {
-  const startIndex = utf8OffsetToStringIndex(source, start);
-  const endIndex = utf8OffsetToStringIndex(source, end ?? start + 1);
-  const lineStart = source.lastIndexOf("\n", Math.max(0, startIndex - 1)) + 1;
-  const lineEnd = source.indexOf("\n", startIndex) === -1
-    ? source.length
-    : source.indexOf("\n", startIndex);
-  const lineNumber = 1 + countNewlines(source, lineStart);
-  const line = source.slice(lineStart, lineEnd);
+function formatSourceLocation(source: string, start: SourcePosition, end: SourcePosition): string {
   const maximumExcerptLength = 140;
-  const excerptStart = line.length > maximumExcerptLength
-    ? Math.max(0, Math.min(startIndex - lineStart - 60, line.length - maximumExcerptLength))
-    : 0;
-  const excerptEnd = Math.min(line.length, excerptStart + maximumExcerptLength);
-  const prefix = excerptStart > 0 ? "…" : "";
-  const suffix = excerptEnd < line.length ? "…" : "";
-  const excerpt = `${prefix}${line.slice(excerptStart, excerptEnd)}${suffix}`;
-  const caretStart = prefix.length + visibleLength(line.slice(excerptStart, startIndex));
-  const highlightEnd = Math.max(startIndex + 1, Math.min(endIndex, lineEnd));
-  const caretLength = Math.max(1, visibleLength(line.slice(startIndex, highlightEnd)));
-  const gutter = String(lineNumber).length;
-  return ` (line ${lineNumber}, column ${visibleLength(line.slice(lineStart, startIndex)) + 1})` +
-    `\n${" ".repeat(gutter + 3)}| ${lineNumber} | ${excerpt}` +
+  let excerptStart = start.lineEnd - start.lineStart > maximumExcerptLength
+    ? Math.max(start.lineStart, Math.min(start.index - 60, start.lineEnd - maximumExcerptLength))
+    : start.lineStart;
+  if (insideSurrogatePair(source, excerptStart)) excerptStart -= 1;
+  let excerptEnd = Math.min(start.lineEnd, excerptStart + maximumExcerptLength);
+  if (insideSurrogatePair(source, excerptEnd)) excerptEnd -= 1;
+  const prefix = excerptStart > start.lineStart ? "…" : "";
+  const suffix = excerptEnd < start.lineEnd ? "…" : "";
+  const excerpt = `${prefix}${source.slice(excerptStart, excerptEnd)}${suffix}`;
+  const caretStart = prefix.length + visibleLength(source.slice(excerptStart, start.index));
+  const highlightEnd = Math.min(excerptEnd, Math.max(start.index + 1, Math.min(end.index, start.lineEnd)));
+  const caretLength = Math.max(1, visibleLength(source.slice(start.index, highlightEnd)));
+  const gutter = String(start.line).length;
+  return ` (line ${start.line}, column ${start.column})` +
+    `\n${" ".repeat(gutter + 3)}| ${start.line} | ${excerpt}` +
     `\n${" ".repeat(gutter + 3)}| ${" ".repeat(caretStart)}${"^".repeat(caretLength)}`;
 }
 
-function utf8OffsetToStringIndex(source: string, offset: number): number {
-  const target = Math.max(0, Math.trunc(offset));
-  let bytes = 0;
-  let index = 0;
-  while (index < source.length) {
-    const codePoint = source.codePointAt(index);
-    if (codePoint === undefined) {
-      break;
-    }
-    const character = String.fromCodePoint(codePoint);
-    const characterBytes = Buffer.byteLength(character, "utf8");
-    if (bytes + characterBytes > target) {
-      break;
-    }
-    bytes += characterBytes;
-    index += character.length;
-  }
-  return index;
+function insideSurrogatePair(source: string, index: number): boolean {
+  const current = source.charCodeAt(index);
+  const previous = source.charCodeAt(index - 1);
+  return current >= 0xdc00 && current <= 0xdfff && previous >= 0xd800 && previous <= 0xdbff;
 }
 
-function countNewlines(source: string, end: number): number {
-  let count = 0;
-  for (let index = 0; index < end; index += 1) {
-    if (source[index] === "\n") {
-      count += 1;
+function diagnosticPositions(source: string, offsets: ReadonlySet<number>): Map<number, SourcePosition> {
+  const positions = new Map<number, SourcePosition>();
+  const sorted = [...offsets].sort((left, right) => left - right);
+  let bytes = 0;
+  let index = 0;
+  let lineStart = 0;
+  let line = 1;
+  let column = 1;
+  let pending: SourcePosition[] = [];
+  for (const target of sorted) {
+    while (index < source.length) {
+      const codePoint = source.codePointAt(index)!;
+      const length = codePoint > 0xffff ? 2 : 1;
+      const byteLength = codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
+      if (bytes + byteLength > target) break;
+      if (codePoint === 0x0a) {
+        for (const position of pending) position.lineEnd = index;
+        pending = [];
+        line += 1;
+        lineStart = index + length;
+        column = 1;
+      } else {
+        column += 1;
+      }
+      bytes += byteLength;
+      index += length;
     }
+    const position = { index, lineStart, lineEnd: source.length, line, column };
+    positions.set(target, position);
+    pending.push(position);
   }
-  return count;
+  const nextNewline = source.indexOf("\n", index);
+  const lineEnd = nextNewline === -1 ? source.length : nextNewline;
+  for (const position of pending) position.lineEnd = lineEnd;
+  return positions;
 }
 
 function visibleLength(value: string): number {

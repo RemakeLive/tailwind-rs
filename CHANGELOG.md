@@ -8,12 +8,15 @@ versions MAY contain breaking API or grammar changes until 1.0.
 ### Changed
 
 - Preserve authored composition order, follow static Vue class expressions, validate adapter responses, and verify packed native binaries before release.
+- Share strict JavaScript adapter validation, bound adapter source storage, and verify WASM packages before release.
 
 ### Fixed
 
 - Correct negative padding policy, parse diagnostic positions, important-marker
   validation, mixed-case static class extraction, compatibility fixture strictness,
   warning-only validation, and benchmark median-noise comparison.
+- Fix rootless editor configuration, batched Unicode locations, WASM source identity,
+  and Vite plugin cleanup.
 
 ## [0.2.0] - 2026-12-17
 

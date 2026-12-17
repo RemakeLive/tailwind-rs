@@ -1,7 +1,121 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
 import { createBundledWasmCompiler, createWasmCompiler, createWasmCompilerAdapter } from "../dist/index.js";
+
+function isolatedPackage(t) {
+  const root = mkdtempSync(join(tmpdir(), "windrust-wasm-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "dist", "bindings"), { recursive: true });
+  writeFileSync(join(root, "package.json"), '{"type":"module"}');
+  copyFileSync(new URL("../dist/index.js", import.meta.url), join(root, "dist", "index.js"));
+  copyFileSync(new URL("../dist/validation.js", import.meta.url), join(root, "dist", "validation.js"));
+  writeFileSync(join(root, "dist", "index.d.ts"), "export {};\n");
+  writeFileSync(join(root, "dist", "bindings", "windrust_wasm_bg.wasm"),
+    new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+  return root;
+}
+
+const stubBindings = `
+export const calls = [];
+let failNext = false;
+export function failOnce() { failNext = true; }
+export default async function init(options) {
+  calls.push(options);
+  if (failNext) { failNext = false; throw new Error("initialization failed"); }
+}
+export function initSync({ module }) {
+  if (!(module instanceof WebAssembly.Module)) throw new Error("mismatched bindings");
+}
+export class WasmCompiler {
+  updateSource() {}
+  build() { return { css: ".flex{display:flex;}" }; }
+  free() {}
+}
+`;
+
+test("bundled initialization snapshots byte views and compares their contents", async (t) => {
+  const root = isolatedPackage(t);
+  const bindingPath = join(root, "dist", "bindings", "windrust_wasm.js");
+  writeFileSync(bindingPath, stubBindings);
+  const api = await import(pathToFileURL(join(root, "dist", "index.js")).href);
+  const bindings = await import(pathToFileURL(bindingPath).href);
+  const first = new Uint8Array([90, 1, 2, 3, 91]).subarray(1, 4);
+  const backing = new Uint8Array([80, 81, 1, 2, 3, 82]);
+  const second = new DataView(backing.buffer, 2, 3);
+  const firstCall = api.createBundledWasmCompiler({ moduleSource: first });
+  const secondCall = api.createBundledWasmCompiler({ moduleSource: second });
+  first.fill(9);
+  backing.fill(8);
+  await assert.rejects(api.createBundledWasmCompiler({ moduleSource: first }), /different moduleSource/);
+  await assert.rejects(api.createBundledWasmCompiler({ moduleSource: new Uint8Array([1, 2]) }), /different moduleSource/);
+  const [one, two] = await Promise.all([firstCall, secondCall]);
+  const equal = await api.createBundledWasmCompiler({ moduleSource: new Uint8Array([1, 2, 3]).buffer });
+  assert.equal(bindings.calls.length, 1);
+  assert.deepEqual([...bindings.calls[0].module_or_path], [1, 2, 3]);
+  one.free();
+  two.free();
+  equal.free();
+});
+
+test("implicit and explicit default URLs share initialization and failures reset identity", async (t) => {
+  const root = isolatedPackage(t);
+  const bindingPath = join(root, "dist", "bindings", "windrust_wasm.js");
+  writeFileSync(bindingPath, stubBindings);
+  const api = await import(pathToFileURL(join(root, "dist", "index.js")).href);
+  const bindings = await import(pathToFileURL(bindingPath).href);
+  bindings.failOnce();
+  await assert.rejects(api.createBundledWasmCompiler({ moduleSource: new Uint8Array([1]) }), /initialization failed/);
+  const implicit = await api.createBundledWasmCompiler();
+  const url = pathToFileURL(join(root, "dist", "bindings", "windrust_wasm_bg.wasm"));
+  const explicit = await api.createBundledWasmCompiler({ moduleSource: url });
+  const equivalent = await api.createBundledWasmCompiler({
+    moduleSource: url.href.replace("/bindings/", "/bindings/../bindings/")
+  });
+  await assert.rejects(api.createBundledWasmCompiler({ moduleSource: new URL("other.wasm", url) }),
+    /different moduleSource/);
+  assert.equal(bindings.calls.length, 2);
+  assert.deepEqual([...bindings.calls[1].module_or_path], [0, 97, 115, 109, 1, 0, 0, 0]);
+  implicit.free();
+  explicit.free();
+  equivalent.free();
+});
+
+test("prepack validates JS exports, binary integrity and binding compatibility", (t) => {
+  const root = isolatedPackage(t);
+  const checkPath = join(root, "check-artifacts.mjs");
+  const wasmPath = join(root, "dist", "bindings", "windrust_wasm_bg.wasm");
+  const bindingPath = join(root, "dist", "bindings", "windrust_wasm.js");
+  const indexPath = join(root, "dist", "index.js");
+  const validationPath = join(root, "dist", "validation.js");
+  copyFileSync(new URL("../check-artifacts.mjs", import.meta.url), checkPath);
+  writeFileSync(bindingPath, stubBindings);
+  const run = () => spawnSync(process.execPath, [checkPath], { encoding: "utf8" });
+  assert.equal(run().status, 0);
+
+  writeFileSync(wasmPath, new Uint8Array([0, 97, 115, 109, 1, 0, 0]));
+  assert.notEqual(run().status, 0, "truncated binary must fail");
+  writeFileSync(wasmPath, new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+  writeFileSync(bindingPath, 'export function initSync() { throw new Error("mismatched bindings"); }');
+  const mismatch = run();
+  assert.notEqual(mismatch.status, 0);
+  assert.match(mismatch.stderr, /mismatched bindings/);
+  writeFileSync(bindingPath, stubBindings);
+
+  const index = readFileSync(indexPath);
+  writeFileSync(indexPath, "export function broken(");
+  assert.notEqual(run().status, 0, "unparseable entrypoint must fail");
+  writeFileSync(indexPath, "export const unrelated = 1;");
+  assert.match(run().stderr, /missing createWasmCompiler/);
+  writeFileSync(indexPath, index);
+  rmSync(validationPath);
+  assert.match(run().stderr, /without dist\/validation.js/);
+});
 
 test("forwards the WASM compiler surface", () => {
   const stats = {

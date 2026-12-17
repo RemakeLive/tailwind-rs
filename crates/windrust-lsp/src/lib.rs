@@ -1051,9 +1051,9 @@ fn class_list_context(
                         ) {
                             let mut end = start;
                             while bytes.get(end).is_some_and(|byte| {
-                                !byte.is_ascii_whitespace()
-                                    && !matches!(byte, b'<' | b'>')
-                                    && !(byte == &b'/' && bytes.get(end + 1) == Some(&b'>'))
+                                !(byte.is_ascii_whitespace()
+                                    || matches!(byte, b'<' | b'>')
+                                    || byte == &b'/' && bytes.get(end + 1) == Some(&b'>'))
                             }) {
                                 end += 1;
                             }

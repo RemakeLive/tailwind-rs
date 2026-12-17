@@ -194,14 +194,16 @@ export interface WasmCompilerOptions {
 }
 
 let initializedBindings: Promise<WasmModule> | undefined;
-let initializedSource: WasmCompilerOptions["moduleSource"];
+type SourceIdentity = string | Uint8Array | WebAssembly.Module | Request | Response;
+let initializedSource: SourceIdentity | undefined;
 
 async function runtimeSource(source: WasmCompilerOptions["moduleSource"]): Promise<WasmCompilerOptions["moduleSource"]> {
   const requested = source ?? new URL("./bindings/windrust_wasm_bg.wasm", import.meta.url);
   const url = requested instanceof URL
     ? requested
     : typeof requested === "string" && requested.startsWith("file:") ? new URL(requested) : undefined;
-  if (url?.protocol === "file:" && typeof process !== "undefined" && process.versions?.node) {
+  if (url?.protocol === "file:"
+    && (globalThis as typeof globalThis & { process?: { versions?: { node?: string } } }).process?.versions?.node) {
     const filesystem = "node:fs/promises";
     const { readFile } = await import(/* @vite-ignore */ filesystem);
     return new Uint8Array(await readFile(url));
@@ -209,21 +211,36 @@ async function runtimeSource(source: WasmCompilerOptions["moduleSource"]): Promi
   return source;
 }
 
-function sourceIdentity(source: WasmCompilerOptions["moduleSource"]): WasmCompilerOptions["moduleSource"] {
-  return source instanceof URL ? source.href : source;
+function sourceIdentity(source: WasmCompilerOptions["moduleSource"]): SourceIdentity {
+  if (source === undefined) return new URL("./bindings/windrust_wasm_bg.wasm", import.meta.url).href;
+  if (source instanceof URL) return source.href;
+  if (typeof source === "string") return source.startsWith("file:") ? new URL(source).href : source;
+  if (source instanceof ArrayBuffer) return new Uint8Array(source);
+  if (ArrayBuffer.isView(source)) return new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+  return source;
+}
+
+function sameSource(left: SourceIdentity | undefined, right: SourceIdentity): boolean {
+  if (left instanceof Uint8Array && right instanceof Uint8Array) {
+    return left.length === right.length && left.every((byte, index) => byte === right[index]);
+  }
+  return left === right;
 }
 
 /** Initializes the packaged WASM module and creates a separate compiler instance. */
 export async function createBundledWasmCompiler(options: WasmCompilerOptions = {}): Promise<WasmCompiler> {
   validateCompilerOptions(options, "wasm");
   const { moduleSource } = options;
-  if (initializedBindings && sourceIdentity(moduleSource) !== initializedSource) {
+  const identity = sourceIdentity(moduleSource);
+  if (initializedBindings && !sameSource(initializedSource, identity)) {
     throw new TypeError("bundled WASM bindings already use a different moduleSource");
   }
   if (!initializedBindings) {
-    initializedSource = sourceIdentity(moduleSource);
+    const snapshot = identity instanceof Uint8Array ? identity.slice() : identity;
+    initializedSource = snapshot;
+    const initialSource = snapshot instanceof Uint8Array ? snapshot : moduleSource;
     initializedBindings = import("./bindings/windrust_wasm.js").then(async (bindings) => {
-      const source = await runtimeSource(moduleSource);
+      const source = await runtimeSource(initialSource);
       await bindings.default(source === undefined ? undefined : { module_or_path: source });
       return bindings;
     }).catch((error: unknown) => {

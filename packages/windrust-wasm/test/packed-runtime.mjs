@@ -91,10 +91,13 @@ try {
     createBundledWasmCompiler({ browserTarget: "ie11" }),
     (error) => error instanceof Error && /unknown browser target `ie11`/.test(error.message)
   );
-  await assert.rejects(
-    createBundledWasmCompiler({ moduleSource: new URL(import.meta.resolve("@windrust/wasm/module.wasm")) }),
-    /already use a different moduleSource/
-  );
+  const defaultUrl = new URL(import.meta.resolve("@windrust/wasm/module.wasm"));
+  const explicit = await createBundledWasmCompiler({ moduleSource: defaultUrl });
+  explicit.free();
+  const equivalent = await createBundledWasmCompiler({ moduleSource: defaultUrl.href });
+  equivalent.free();
+  await assert.rejects(createBundledWasmCompiler({ moduleSource: new URL("different.wasm", defaultUrl) }),
+    /already use a different moduleSource/);
 } finally {
   compiler.free();
   parity.free();

@@ -84,6 +84,10 @@ From the [built workspace root](./JAVASCRIPT_SETUP.md#build-from-a-checkout), ru
 `npm run smoke:vite` for a standalone check of HTML, Vue, and authored CSS. A successful
 run prints `Vite build smoke passed`.
 
+In the current checkout, the plugin retains its compiler between watch builds.
+Closing the watcher or completing a non-watch build disposes it permanently; create a
+new plugin instance for a later build.
+
 ## Find a missing utility
 
 - **No generated rules** — check the virtual import. If you set `virtualModuleId`, the
