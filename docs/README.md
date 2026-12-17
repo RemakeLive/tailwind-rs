@@ -1,0 +1,70 @@
+# Documentation
+
+## Start here
+
+| I want to | Guide |
+| --- | --- |
+| Compile a source file or watch a directory | [CLI quickstart](./GETTING_STARTED.md) |
+| Build the Node or Bun bindings locally | [JavaScript setup](./JAVASCRIPT_SETUP.md) |
+| Generate Vue utility CSS in Vite | [Vite integration](./VITE.md) |
+| Run the component gallery | [Bun and Preact example](../examples/bun/README.md) |
+| Validate or release a change | [Test matrix](./PRODUCTION_TEST_MATRIX.md) and [release guide](./RELEASE.md) |
+
+Start with [`LLMS.md`](../LLMS.md) for agent guidance and [`VISION.md`](./VISION.md) for project goals. [`SPECS.md`](./SPECS.md) defines the requirements.
+
+## Repository guidance
+
+- [`README.md`](../README.md) — project overview and quickstart.
+- [`AGENTS.md`](../AGENTS.md) — repository rules for contributors and coding agents.
+- [`LLMS.md`](../LLMS.md) — instructions and priorities for autonomous coding agents.
+- [`MANIFEST.json`](../MANIFEST.json) — machine-readable inventory of git-tracked repository files (see its `manifest_scope`; freshness is enforced by `scripts/repo-consistency.test.mjs`).
+
+## Product and compiler design
+
+- [`VISION.md`](./VISION.md) — product vision, principles, goals, and v1 non-goals.
+- [`SPECS.md`](./SPECS.md) — functional and non-functional requirements.
+- [`ARCHITECTURE.md`](./ARCHITECTURE.md) — layers and responsibilities.
+- [`CLASS_DSL_SPEC.md`](./CLASS_DSL_SPEC.md) — candidate grammar and parsing rules.
+- [`CLASS_DSL.ebnf`](./CLASS_DSL.ebnf) — normative versioned grammar productions.
+- [`COMPILER_PIPELINE.md`](./COMPILER_PIPELINE.md) — scan-to-CSS pipeline.
+- [`CONFIGURATION.md`](./CONFIGURATION.md) — configuration, merging, and validation.
+- [`CAPABILITIES.md`](./CAPABILITIES.md) — generated manifests and LLM/IDE metadata.
+- [`MIGRATION_VNEXT.md`](./MIGRATION_VNEXT.md) — vNext grammar and API migration notes.
+- [`CRATE_LAYOUT.md`](./CRATE_LAYOUT.md) — Rust workspace boundaries.
+- [`API_DESIGN.md`](./API_DESIGN.md) — core API and serialized type guidance.
+
+## Integrations and operations
+
+- [`ADAPTERS.md`](./ADAPTERS.md) — Node.js, Bun, Deno, Vite, and SWC adapter plans.
+- [`APPLY.md`](./APPLY.md) — `@apply` composition.
+- [`COMPATIBILITY.md`](./COMPATIBILITY.md) — compatibility and conformance policy.
+- [`OBSERVABILITY.md`](./OBSERVABILITY.md) — optional statistics, tracing, and privacy rules.
+- [`PERFORMANCE.md`](./PERFORMANCE.md) — performance targets and benchmark guidance.
+- [`TESTING.md`](./TESTING.md) — unit, integration, snapshot, fuzz, and conformance strategy.
+- [`PRODUCTION_TEST_MATRIX.md`](./PRODUCTION_TEST_MATRIX.md) — executable local and CI test gates.
+- [`SECURITY.md`](./SECURITY.md) — threat model and safe handling of untrusted input.
+- [`CODE_STYLE.md`](./CODE_STYLE.md) — Rust, TypeScript, and JavaScript conventions.
+
+## Project process and reference
+
+- [`ROADMAP.md`](./ROADMAP.md) — phases, exit criteria, and release milestones.
+- [`CONTRIBUTING.md`](./CONTRIBUTING.md) — change, review, and RFC/ADR expectations.
+- [`DECISIONS.md`](./DECISIONS.md) — accepted architectural decisions.
+- [`RELEASE.md`](./RELEASE.md) — versioning, protocols, and release checklist.
+- [`GLOSSARY.md`](./GLOSSARY.md) — canonical terminology.
+
+## Roadmap phases
+
+- [`roadmap/PHASE_0_FOUNDATION.md`](./roadmap/PHASE_0_FOUNDATION.md)
+- [`roadmap/PHASE_1_SCANNER_PARSER.md`](./roadmap/PHASE_1_SCANNER_PARSER.md)
+- [`roadmap/PHASE_2_UTILITY_COMPILER.md`](./roadmap/PHASE_2_UTILITY_COMPILER.md)
+- [`roadmap/PHASE_3_VARIANTS_INCREMENTAL.md`](./roadmap/PHASE_3_VARIANTS_INCREMENTAL.md)
+- [`roadmap/PHASE_4_BINDINGS_CLI.md`](./roadmap/PHASE_4_BINDINGS_CLI.md)
+- [`roadmap/PHASE_5_ADAPTERS.md`](./roadmap/PHASE_5_ADAPTERS.md)
+- [`roadmap/PHASE_6_ECOSYSTEM.md`](./roadmap/PHASE_6_ECOSYSTEM.md)
+
+## Reusable templates
+
+- [`templates/ADR_TEMPLATE.md`](./templates/ADR_TEMPLATE.md)
+- [`templates/RFC_TEMPLATE.md`](./templates/RFC_TEMPLATE.md)
+- [`templates/PR_CHECKLIST.md`](./templates/PR_CHECKLIST.md)
