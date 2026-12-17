@@ -1,5 +1,5 @@
 {
   "input": ".button { @apply p-8 p-4; }",
-  "expected": ".button{padding:1rem;padding:2rem;}",
+  "expected": ".button{padding:2rem;padding:1rem;}",
   "diagnostics": []
 }

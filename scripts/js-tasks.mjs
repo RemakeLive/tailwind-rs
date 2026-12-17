@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -30,10 +31,10 @@ function buildNative(args) {
   const separator = args.indexOf("--");
   const napiArgs = separator < 0 ? args : args.slice(0, separator);
   const cargoArgs = separator < 0 ? [] : args.slice(separator + 1);
-  runCommand(file, [
+  execFileSync(file, [
     ...prefix, "build", "--manifest-path", "../../crates/windrust-napi/Cargo.toml",
     "--output-dir", ".", "--platform", "--release", ...napiArgs, "--", "--locked", ...cargoArgs
-  ], { cwd: dir });
+  ], { cwd: dir, stdio: "inherit" });
 }
 
 const tasks = {
