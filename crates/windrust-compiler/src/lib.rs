@@ -1140,7 +1140,31 @@ impl Compiler {
         })
     }
 
+    /// Applies a parsed candidate's variants to authored declarations in an `@apply` batch.
+    #[allow(clippy::result_large_err)]
+    pub fn compose_authored_declarations(
+        &self,
+        candidate: &windrust_syntax::CandidateAst<'_>,
+        selector: &str,
+        declarations: Vec<CssDeclaration>,
+        source: SourceId,
+        span: Span,
+    ) -> Result<CssRule, Diagnostic> {
+        let theme = self.config.theme();
+        let variants = self.config.variants();
+        let order = OrderKey::new(0, variants.order(candidate, theme), 0, 0)
+            .with_width_order(windrust_variants::width_variant_ordering(candidate, theme, variants))
+            .with_container_width_order(windrust_variants::container_width_constraint_ordering(
+                candidate, theme,
+            ));
+        let rule = CssRule::style(order, selector, declarations);
+        windrust_variants::apply(candidate, rule, theme, variants)
+            .map_err(|error| error.to_diagnostic(source, span))
+    }
+
     /// Compiles all candidates in one explicit composition batch.
+    ///
+    /// Candidates within the same layer and variant context retain their authored sequence.
     #[must_use]
     pub fn compose(&mut self, input: CompositionInput<'_>) -> CompositionOutput {
         let mut rules = Vec::new();
@@ -1168,7 +1192,7 @@ impl Compiler {
             collect_animation_names(rule, &mut animation_names);
         }
         rules.extend(animation_keyframe_rules(&animation_names));
-        rules.sort_by(CssRule::compare_order);
+        rules.sort_by(CssRule::compare_variant_order);
         CompositionOutput {
             rules,
             diagnostics,

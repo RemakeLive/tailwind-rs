@@ -51,9 +51,10 @@ Pseudo, ancestor, attribute, arbitrary, dark, and registered responsive variants
 when they are valid normal candidates. Variant rules are emitted with the caller's selector; the
 transformer does not generate a utility selector and perform string replacement.
 
-Applied utilities within one directive use the compiler's deterministic utility ordering. Repeated
-declarations are retained so normal CSS cascade behavior remains visible. Identical input,
-configuration, theme, utility registry, and variant registry produce byte-identical output.
+Within the same variant context, utilities expand in the order written. For example,
+`@apply p-8 p-4` emits `padding: 2rem` followed by `padding: 1rem`, so the second wins.
+Different variant contexts retain their normal cascade order. Identical inputs and compiler
+configuration produce byte-identical output.
 
 `!important` is supported at the end of a directive and is applied to every declaration expanded
 from that directive:
@@ -114,9 +115,11 @@ A custom class is eligible only when all of the following hold:
 
 `!important` cannot be combined with custom classes (`apply.unsupported-important-custom`).
 
-Custom classes MAY be referenced through variant prefixes (`@apply hover:btn`, `dark:hover:btn`): the class candidates compose through the same variant machinery as utility candidates, so chained variants produce identical selector hierarchy and at-rule wrapping, including functional and arbitrary variants. Re-composed candidates carry the natural ordering keys of their utilities: within one rule they interleave exactly as if the recipe's utilities had been written inline at that position, rather than ordering after same-variant utilities.
-
-Two composability limits remain, both diagnosed rather than silent: applying a class whose styles exist only as variant-application output (`apply.unsupported-transitive-generated` — nothing re-composable survives in its body), and mixing authored declarations with utilities for the same property inside one recipe applied through a variant prefix, whose relative order is not guaranteed.
+Custom classes MAY be referenced through variant prefixes (`@apply hover:btn`, `dark:hover:btn`).
+Their declarations and utilities keep their authored sequence within the same variant context,
+including when a directive mixes a custom class with utility candidates. A class whose styles
+exist only as previously generated variant rules cannot be composed further and reports
+`apply.unsupported-transitive-generated`.
 
 Because inlining copies declarations at each reference, the total number of inlined declaration items per stylesheet is bounded (4096): chained or repeated custom-class references cannot amplify a small input into unbounded memory usage. Exceeding the budget emits `apply.expansion-limit`.
 When a custom class shares its name with a registered utility, the

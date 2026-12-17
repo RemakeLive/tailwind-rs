@@ -10,6 +10,9 @@ homepage.workspace = true
 readme.workspace = true
 
 [dependencies]
+windrust-css-ir = { version = "0.2.0", path = "../windrust-css-ir" }
+windrust-theme = { version = "0.2.0", path = "../windrust-theme" }
+windrust-variants = { version = "0.2.0", path = "../windrust-variants" }
 windrust-compiler = { version = "0.2.0", path = "../windrust-compiler" }
 windrust-extractor = { version = "0.2.0", path = "../windrust-extractor" }
 windrust-merge = { version = "0.2.0", path = "../windrust-merge" }

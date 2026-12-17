@@ -17,7 +17,6 @@ windrust-diagnostics = { version = "0.2.0", path = "../windrust-diagnostics" }
 windrust-span = { version = "0.2.0", path = "../windrust-span" }
 windrust-utilities = { version = "0.2.0", path = "../windrust-utilities" }
 windrust-syntax = { version = "0.2.0", path = "../windrust-syntax" }
-windrust-variants = { version = "0.2.0", path = "../windrust-variants" }
 
 [dev-dependencies]
 proptest = "=1.11.0"

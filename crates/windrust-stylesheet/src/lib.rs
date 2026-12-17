@@ -14,7 +14,7 @@ use windrust_compiler::{
     composable_custom_property_reset_rule_with_contain, composable_custom_property_reset_style,
     ApplyCandidate, Compiler, CompositionInput,
 };
-use windrust_css_ir::{CssDeclaration, CssDocument, CssRule, CssSerializationMode, OrderKey};
+use windrust_css_ir::{CssDeclaration, CssDocument, CssRule, CssSerializationMode};
 use windrust_diagnostics::{Diagnostic, DiagnosticCode};
 use windrust_span::{validate_source_len, SourceId, Span};
 
@@ -2036,6 +2036,36 @@ fn expand_variant_custom(
     // prefixed with the outer variants and recompiled against the target selector, so a
     // composite class (`focus:btn` where `btn` itself uses `hover:`) composes with chained
     // variant semantics instead of being rejected.
+    let parsed = match windrust_syntax::parse(raw) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            transformer.diagnostics.push(stylesheet_diagnostic(
+                "apply.invalid-syntax",
+                format!("invalid @apply candidate `{raw}`: {error}"),
+                transformer.source.clone(),
+                span_for_range(cursor, item_end),
+                None,
+            ));
+            return;
+        }
+    };
+    let emit_authored = |declarations: Vec<CssDeclaration>,
+                         generated: &mut Vec<CssRule>,
+                         transformer: &mut Transformer<'_>| {
+        if declarations.is_empty() {
+            return;
+        }
+        match transformer.compiler.compose_authored_declarations(
+            &parsed,
+            selector,
+            declarations,
+            transformer.source.clone(),
+            span_for_range(cursor, item_end),
+        ) {
+            Ok(rule) => generated.push(rule),
+            Err(error) => transformer.diagnostics.push(error),
+        }
+    };
     let prefixes = variant_prefixes(raw);
     let prefix = prefixes.join(":");
     let mut declarations = Vec::new();
@@ -2043,6 +2073,7 @@ fn expand_variant_custom(
     for item in custom_items {
         match item {
             BodyItem::Apply { candidates, important, .. } => {
+                emit_authored(std::mem::take(&mut declarations), generated, transformer);
                 let prefixed = candidates
                     .iter()
                     .map(|candidate| {
@@ -2084,45 +2115,7 @@ fn expand_variant_custom(
             Some("use plain declarations inside composable custom classes"),
         ));
     }
-    if declarations.is_empty() {
-        return;
-    }
-    let parsed = match windrust_syntax::parse(raw) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            transformer.diagnostics.push(stylesheet_diagnostic(
-                "apply.invalid-syntax",
-                format!("invalid @apply candidate `{raw}`: {error}"),
-                transformer.source.clone(),
-                span_for_range(cursor, item_end),
-                None,
-            ));
-            return;
-        }
-    };
-    let base = CssRule::style(OrderKey::new(0, 0, 0, 0), selector, declarations);
-    let theme = transformer.compiler.config().theme();
-    let registry = transformer.compiler.config().variants();
-    let variant_order = registry.order(&parsed, theme);
-    let width_order = windrust_variants::width_variant_ordering(&parsed, theme, registry);
-    let container_width_order =
-        windrust_variants::container_width_constraint_ordering(&parsed, theme);
-    match windrust_variants::apply(&parsed, base, theme, registry) {
-        Ok(rule) => {
-            generated.push(
-                rule.with_order(
-                    OrderKey::new(0, variant_order, u16::MAX, 0)
-                        .with_width_order(width_order)
-                        .with_container_width_order(container_width_order),
-                ),
-            );
-        }
-        Err(error) => {
-            transformer.diagnostics.push(
-                error.to_diagnostic(transformer.source.clone(), span_for_range(cursor, item_end)),
-            );
-        }
-    }
+    emit_authored(declarations, generated, transformer);
 }
 
 fn css_without_comments(text: &str) -> String {
@@ -2316,22 +2309,25 @@ fn serialize_node(
             };
             if !generated.is_empty() {
                 let render_group = |varianted: bool| {
-                    let mut document = CssDocument::new();
-                    for rule in
-                        generated.iter().filter(|rule| (rule.order().variant() != 0) == varianted)
-                    {
-                        if rule.at_rule_name() == Some("keyframes")
-                            && rule
-                                .prelude()
-                                .is_some_and(|name| context.authored_keyframes.contains(name))
-                        {
-                            continue;
-                        }
-                        document.push(rule.clone());
-                    }
-                    match &context.scope {
-                        Some(scope) => document.scoped(scope).to_css(context.mode),
-                        None => document.to_css(context.mode),
+                    let mut rules = generated
+                        .iter()
+                        .filter(|rule| (rule.order().variant() != 0) == varianted)
+                        .filter(|rule| {
+                            !(rule.at_rule_name() == Some("keyframes")
+                                && rule
+                                    .prelude()
+                                    .is_some_and(|name| context.authored_keyframes.contains(name)))
+                        })
+                        .collect::<Vec<_>>();
+                    if varianted {
+                        rules.sort_by(|left, right| left.compare_variant_order(right));
+                        CssDocument::serialize_rules_in_order(
+                            rules,
+                            context.mode,
+                            context.scope.as_deref(),
+                        )
+                    } else {
+                        CssDocument::serialize_rules(rules, context.mode, context.scope.as_deref())
                     }
                 };
                 let unvarianted_css = render_group(false);
@@ -2829,6 +2825,20 @@ mod tests {
 
         assert_eq!(output.diagnostics().len(), 0);
         assert_eq!(output.css(), ".button{color:red;display:flex;padding:1rem;display:block;}");
+    }
+
+    #[test]
+    fn apply_keeps_cascade_order_within_a_variant_context() {
+        let output = transform(".x { @apply p-8 p-4; }");
+        assert_eq!(output.css(), ".x{padding:2rem;padding:1rem;}");
+        let source =
+            ".btn{padding:2rem;}.x{@apply hover:btn hover:p-4;}.y{@apply hover:p-4 hover:btn;}";
+        let output = transform(source);
+        assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+        assert_eq!(
+            output.css(),
+            ".btn{padding:2rem;}.x{}.x:hover{padding:2rem;}.x:hover{padding:1rem;}.y{}.y:hover{padding:1rem;}.y:hover{padding:2rem;}"
+        );
     }
 
     #[test]

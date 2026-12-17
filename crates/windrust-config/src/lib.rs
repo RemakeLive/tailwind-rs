@@ -175,8 +175,8 @@ impl ConfigFile {
     /// authored in the plugin or its extensions are overlaid. The receiving configuration
     /// retains its own preset, output mode, and browser target.
     pub fn extend_with_plugin(&mut self, plugin: &Self) {
-        self.theme = merge_theme(&self.theme, &plugin.theme_overlay);
-        self.theme_overlay = merge_theme(&self.theme_overlay, &plugin.theme_overlay);
+        self.theme.extend(&plugin.theme_overlay);
+        self.theme_overlay.extend(&plugin.theme_overlay);
         for (name, definition) in plugin.utilities.definitions() {
             self.utilities.register(name, definition.clone());
         }
@@ -255,6 +255,16 @@ pub enum ConfigError {
         /// Maximum accepted size in bytes.
         limit: u64,
     },
+    /// The in-memory configuration exceeds the file size limit.
+    InputTooLarge {
+        /// Maximum accepted size in bytes.
+        limit: u64,
+    },
+    /// The number of authored tokens, definitions, and declarations exceeds the limit.
+    TooManyEntries {
+        /// Maximum accepted number of entries.
+        limit: usize,
+    },
     /// The configured output mode is not recognized.
     InvalidMode(String),
     /// The configured compatibility profile is not recognized.
@@ -289,6 +299,12 @@ impl fmt::Display for ConfigError {
             Self::TooLarge { path, limit } => {
                 write!(formatter, "configuration `{path}` exceeds the {limit} byte limit")
             }
+            Self::InputTooLarge { limit } => {
+                write!(formatter, "configuration exceeds the {limit} byte limit")
+            }
+            Self::TooManyEntries { limit } => {
+                write!(formatter, "configuration exceeds the {limit} entry limit")
+            }
             Self::InvalidMode(mode) => write!(formatter, "invalid output mode `{mode}`"),
             Self::InvalidPreset(preset) => {
                 write!(formatter, "invalid compatibility preset `{preset}`")
@@ -309,8 +325,19 @@ impl Error for ConfigError {}
 
 /// Parses a JSON configuration document.
 pub fn parse_json(input: &str) -> Result<ConfigFile, ConfigError> {
+    check_config_size(input)?;
     let raw: RawConfig =
         serde_json::from_str(input).map_err(|error| ConfigError::InvalidJson(error.to_string()))?;
+    let utility_entries = raw
+        .utilities
+        .values()
+        .map(|definition| match definition {
+            RawUtilityDefinition::Composite { declarations, .. }
+            | RawUtilityDefinition::Match { declarations, .. } => 1 + declarations.len(),
+            _ => 1,
+        })
+        .sum::<usize>();
+    check_config_entries(raw.theme.entry_count() + utility_entries + raw.variants.len())?;
     let mode = match raw.mode.as_deref() {
         None | Some("minified") => CssSerializationMode::Minified,
         Some("pretty") => CssSerializationMode::Pretty,
@@ -320,7 +347,7 @@ pub fn parse_json(input: &str) -> Result<ConfigFile, ConfigError> {
     let browser_target = match raw.browser_target.as_deref() {
         None => BrowserTarget::Modern,
         Some(target) => BrowserTarget::parse(target)
-            .ok_or_else(|| ConfigError::InvalidBrowserTarget(target.to_owned()))?,
+            .map_err(|error| ConfigError::InvalidBrowserTarget(error.input().to_owned()))?,
     };
 
     let preset = match raw.preset.as_deref() {
@@ -390,12 +417,17 @@ pub fn parse_json(input: &str) -> Result<ConfigFile, ConfigError> {
 /// Only `@theme`, `@utility`, and `@variant` directives are interpreted. Other CSS is rejected so
 /// that configuration cannot accidentally execute or read host-language content.
 pub fn parse_css(input: &str) -> Result<ConfigFile, ConfigError> {
+    check_config_size(input)?;
+    let mut entries = 0;
     let input = strip_css_comments(input)?;
     validate_css_surface(&input)?;
     let mut builder = Theme::builder();
     let mut overlay = ThemeBuilder::empty();
     for (_, block) in named_named_blocks(&input, "theme")? {
-        for (property, value) in css_declarations(block)? {
+        let declarations = css_declarations(block)?;
+        entries += declarations.len();
+        check_config_entries(entries)?;
+        for (property, value) in declarations {
             let Some(property) = property.strip_prefix("--") else {
                 return Err(ConfigError::InvalidCss(
                     "@theme declarations must use custom properties".to_owned(),
@@ -410,6 +442,8 @@ pub fn parse_css(input: &str) -> Result<ConfigFile, ConfigError> {
     let mut utilities = UtilityRegistry::default();
     for (index, (name, block)) in named_named_blocks(&input, "utility")?.into_iter().enumerate() {
         let declarations = css_declarations(block)?;
+        entries += 1 + declarations.len();
+        check_config_entries(entries)?;
         if declarations.is_empty() {
             return Err(ConfigError::InvalidCss(format!(
                 "@utility `{name}` must contain at least one declaration"
@@ -426,7 +460,9 @@ pub fn parse_css(input: &str) -> Result<ConfigFile, ConfigError> {
     }
 
     let mut variants = VariantRegistry::default();
-    for (index, (name, body)) in named_statements(&input, "variant")?.into_iter().enumerate() {
+    let definitions = named_statements(&input, "variant")?;
+    check_config_entries(entries + definitions.len())?;
+    for (index, (name, body)) in definitions.into_iter().enumerate() {
         let order = u16::try_from(400_usize.saturating_add(index)).unwrap_or(u16::MAX);
         let body = body.trim();
         let body =
@@ -466,6 +502,22 @@ pub fn parse_css(input: &str) -> Result<ConfigFile, ConfigError> {
 }
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+const MAX_CONFIG_ENTRIES: usize = 16_384;
+
+fn check_config_size(input: &str) -> Result<(), ConfigError> {
+    if input.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(ConfigError::InputTooLarge { limit: MAX_CONFIG_BYTES });
+    }
+    Ok(())
+}
+
+fn check_config_entries(entries: usize) -> Result<(), ConfigError> {
+    if entries > MAX_CONFIG_ENTRIES {
+        return Err(ConfigError::TooManyEntries { limit: MAX_CONFIG_ENTRIES });
+    }
+    Ok(())
+}
 
 fn read_config_file(path: &Path) -> Result<String, ConfigError> {
     let io_error = |error: std::io::Error| ConfigError::Io {
@@ -522,14 +574,6 @@ pub fn load(path: impl AsRef<Path>) -> Result<ConfigFile, ConfigError> {
     } else {
         parse_json(&input)
     }
-}
-
-fn merge_theme(base: &Theme, overlay: &Theme) -> Theme {
-    let mut builder = ThemeBuilder::empty();
-    for token in base.tokens().into_iter().chain(overlay.tokens()) {
-        builder = builder.token(token.namespace, token.key, token.value);
-    }
-    builder.build()
 }
 
 fn theme_variable(variable: &str) -> (String, String) {
@@ -1231,11 +1275,53 @@ struct RawTheme {
     custom: BTreeMap<String, BTreeMap<String, String>>,
 }
 
+impl RawTheme {
+    fn entry_count(&self) -> usize {
+        [
+            &self.colors,
+            &self.spacing,
+            &self.breakpoints,
+            &self.radii,
+            &self.widths,
+            &self.heights,
+            &self.font_families,
+            &self.font_sizes,
+            &self.line_heights,
+            &self.letter_spacings,
+            &self.shadows,
+            &self.durations,
+            &self.easings,
+            &self.z_indices,
+        ]
+        .into_iter()
+        .chain(self.custom.values())
+        .map(BTreeMap::len)
+        .sum()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use windrust_css_ir::{BrowserTarget, CssSerializationMode};
 
     use super::{parse_json, CompatibilityPreset, ConfigError};
+
+    #[test]
+    fn string_parsers_enforce_file_size_limit() {
+        let input = " ".repeat(super::MAX_CONFIG_BYTES as usize + 1);
+        for parse in [parse_json, super::parse_css] {
+            assert!(matches!(parse(&input), Err(ConfigError::InputTooLarge { .. })));
+        }
+    }
+
+    #[test]
+    fn css_configuration_limits_authored_entries() {
+        let input = format!(
+            "@theme {{ {} }}",
+            "--spacing-item: 1px;".repeat(super::MAX_CONFIG_ENTRIES + 1)
+        );
+        assert!(matches!(super::parse_css(&input), Err(ConfigError::TooManyEntries { .. })));
+    }
 
     #[test]
     fn custom_aliases_write_the_same_typed_theme_tokens_as_primary_fields() {

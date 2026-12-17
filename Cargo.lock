@@ -1972,6 +1972,7 @@ name = "windrust-bench"
 version = "0.2.0"
 dependencies = [
  "windrust-compiler",
+ "windrust-css-ir",
  "windrust-extractor",
  "windrust-merge",
  "windrust-scanner",
@@ -1979,6 +1980,8 @@ dependencies = [
  "windrust-stylesheet",
  "windrust-swc",
  "windrust-syntax",
+ "windrust-theme",
+ "windrust-variants",
 ]
 
 [[package]]
@@ -2172,7 +2175,6 @@ dependencies = [
  "windrust-span",
  "windrust-syntax",
  "windrust-utilities",
- "windrust-variants",
 ]
 
 [[package]]
@@ -2203,6 +2205,7 @@ name = "windrust-theme"
 version = "0.2.0"
 dependencies = [
  "serde",
+ "windrust-css-ir",
 ]
 
 [[package]]

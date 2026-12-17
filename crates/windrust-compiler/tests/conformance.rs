@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use windrust_compiler::{Compiler, CompilerConfig, SourceInput};
+use windrust_css_ir::CssSerializationMode;
 use windrust_span::SourceId;
 use windrust_theme::ThemeBuilder;
 
@@ -82,4 +83,29 @@ fn diagnostic_fixture() {
 #[test]
 fn leading_digit_escaping_fixture() {
     run_fixture(include_str!("fixtures/escaping.json"));
+}
+
+#[test]
+fn incremental_sources_match_clean_builds_and_use_replaced_configuration() {
+    let a = SourceId::new("a");
+    let b = SourceId::new("b");
+    let config = CompilerConfig::new()
+        .with_scope(".host")
+        .with_serialization_mode(CssSerializationMode::Pretty);
+    let mut incremental = Compiler::new(CompilerConfig::new());
+    incremental.update_source(SourceInput::new(a.clone(), "p-2")).unwrap();
+    incremental.update_source(SourceInput::new(b.clone(), "p-8")).unwrap();
+    assert!(incremental.build().css().contains(".p-2"));
+    incremental.update_source(SourceInput::new(a, "p-4")).unwrap();
+    incremental.replace_config(config.clone());
+    let output = incremental.build();
+    assert!(output.css().contains(".host .p-4 {\n  padding: 1rem;\n}"));
+    assert!(!output.css().contains(".p-2"));
+
+    let mut clean = Compiler::new(config);
+    clean.update_source(SourceInput::new(b.clone(), "p-8")).unwrap();
+    clean.update_source(SourceInput::new(SourceId::new("a"), "p-4")).unwrap();
+    assert_eq!(output.css(), clean.build().css());
+    assert!(incremental.remove_source(&b));
+    assert!(!incremental.build().css().contains(".p-8"));
 }

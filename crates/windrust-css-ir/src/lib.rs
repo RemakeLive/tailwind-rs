@@ -33,6 +33,28 @@ pub enum BrowserTarget {
     Legacy,
 }
 
+/// An unrecognized browser-target configuration name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BrowserTargetError {
+    input: String,
+}
+
+impl BrowserTargetError {
+    /// Returns the invalid name supplied by the caller.
+    #[must_use]
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+}
+
+impl std::fmt::Display for BrowserTargetError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "invalid browser target `{}`", self.input)
+    }
+}
+
+impl std::error::Error for BrowserTargetError {}
+
 impl BrowserTarget {
     /// Returns the stable configuration name for this target.
     #[must_use]
@@ -46,14 +68,13 @@ impl BrowserTarget {
     }
 
     /// Parses a stable browser-target name.
-    #[must_use]
-    pub fn parse(name: &str) -> Option<Self> {
+    pub fn parse(name: &str) -> Result<Self, BrowserTargetError> {
         match name {
-            "modern" => Some(Self::Modern),
-            "evergreen" => Some(Self::Evergreen),
-            "safari-15" | "safari15" => Some(Self::Safari15),
-            "legacy" => Some(Self::Legacy),
-            _ => None,
+            "modern" => Ok(Self::Modern),
+            "evergreen" => Ok(Self::Evergreen),
+            "safari-15" | "safari15" => Ok(Self::Safari15),
+            "legacy" => Ok(Self::Legacy),
+            _ => Err(BrowserTargetError { input: name.to_owned() }),
         }
     }
 
@@ -486,15 +507,23 @@ impl CssRule {
     pub fn compare_order(&self, other: &Self) -> Ordering {
         let a = &self.order;
         let b = &other.order;
+        self.compare_variant_order(other).then_with(|| {
+            (a.utility, a.modifier, a.tie_breaker).cmp(&(b.utility, b.modifier, b.tie_breaker))
+        })
+    }
+
+    /// Compares layer and variant cascade context, allowing callers to keep declaration order
+    /// within the same context.
+    #[must_use]
+    pub fn compare_variant_order(&self, other: &Self) -> Ordering {
+        let a = &self.order;
+        let b = &other.order;
         (a.layer, a.variant, a.width_order, &a.container_width_order)
             .cmp(&(b.layer, b.variant, b.width_order, &b.container_width_order))
             .then_with(|| self.stacked_variant_order.len().cmp(&other.stacked_variant_order.len()))
             // For equally deep stacks, higher secondary ranks precede lower
             // ones, so md:focus comes before md:hover regardless of the hash.
             .then_with(|| other.stacked_variant_order.cmp(&self.stacked_variant_order))
-            .then_with(|| {
-                (a.utility, a.modifier, a.tie_breaker).cmp(&(b.utility, b.modifier, b.tie_breaker))
-            })
     }
 
     /// Returns the style selector when this is a style rule.
@@ -556,8 +585,12 @@ impl CssRule {
                 if name.eq_ignore_ascii_case("layer") {
                     features.push(CssFeature::CascadeLayers);
                 }
-                if !is_negated_supports_condition(name, prelude) {
-                    features.extend(scanned_value_features(&prelude.to_ascii_lowercase()));
+                let prelude = prelude.to_ascii_lowercase();
+                if name.eq_ignore_ascii_case("supports") {
+                    let mut input = cssparser::ParserInput::new(&prelude);
+                    supports_features(&mut cssparser::Parser::new(&mut input), 0, &mut features);
+                } else {
+                    features.extend(scanned_value_features(&prelude));
                 }
                 for child in children {
                     features.extend(child.required_features());
@@ -704,6 +737,25 @@ impl CssDocument {
         } else {
             render_rules(rules, mode, 0)
         }
+    }
+
+    /// Serializes top-level rules in the order supplied by the caller.
+    /// Nested rules retain their normal canonical order.
+    #[must_use]
+    pub fn serialize_rules_in_order<'a>(
+        rules: impl IntoIterator<Item = &'a CssRule>,
+        mode: CssSerializationMode,
+        scope: Option<&str>,
+    ) -> String {
+        let separator = if mode == CssSerializationMode::Pretty { "\n" } else { "" };
+        rules
+            .into_iter()
+            .map(|rule| match scope {
+                Some(scope) => render_rule(&scope_rule(rule, scope), mode, 0),
+                None => render_rule(rule, mode, 0),
+            })
+            .collect::<Vec<_>>()
+            .join(separator)
     }
 
     /// Returns a copy with every style selector scoped under `scope`.
@@ -891,85 +943,20 @@ fn scope_complex_selector(scope: &str, selector: &str) -> String {
     }
 }
 
-fn declaration_features(property: &str, value: &str) -> Vec<CssFeature> {
-    let lower_property = property.to_ascii_lowercase();
-    let lower_value = value.to_ascii_lowercase();
-    let mut features = Vec::new();
-    if lower_value.contains("color-mix(") {
-        features.push(CssFeature::ColorMix);
-    }
-    if lower_value.contains("light-dark(") {
-        features.push(CssFeature::LightDark);
-    }
-    if lower_value.contains("oklch(") {
-        features.push(CssFeature::Oklch);
-    }
-    if lower_property == "content-visibility" {
-        features.push(CssFeature::ContentVisibility);
-    }
-    if lower_property == "field-sizing" {
-        features.push(CssFeature::FieldSizing);
-    }
-    if lower_property == "backdrop-filter" || lower_value.contains("backdrop-filter(") {
-        features.push(CssFeature::BackdropFilter);
-    }
-    if lower_property.starts_with("mask-") || lower_property == "mask" {
-        features.push(CssFeature::Masking);
-    }
-    if lower_property == "forced-color-adjust" {
-        features.push(CssFeature::ForcedColorAdjust);
-    }
-    features.extend(scanned_value_features(&lower_value));
-    features
-}
-
-fn strip_wrapping_parentheses(mut value: &str) -> &str {
-    loop {
-        let trimmed = value.trim();
-        if !trimmed.starts_with('(') {
-            return trimmed;
-        }
-        let mut depth = 0_u32;
-        let mut closing = None;
-        for (index, character) in trimmed.char_indices() {
-            match character {
-                '(' => depth = depth.saturating_add(1),
-                ')' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        closing = Some(index);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if closing == Some(trimmed.len().saturating_sub(1)) {
-            value = trimmed[1..trimmed.len().saturating_sub(1)].trim();
-        } else {
-            return trimmed;
-        }
-    }
-}
-
-fn is_negated_supports_condition(name: &str, prelude: &str) -> bool {
-    if !name.eq_ignore_ascii_case("supports") {
+/// Checks balance and rejects tokens that cannot safely be embedded in a CSS fragment.
+/// Callers still validate the grammar of the specific CSS context.
+#[must_use]
+pub fn is_safe_css_fragment(value: &str) -> bool {
+    if value.as_bytes().windows(7).any(|bytes| bytes.eq_ignore_ascii_case(b"</style")) {
         return false;
     }
-    let lower = prelude.trim_start().to_ascii_lowercase();
-    let condition = strip_wrapping_parentheses(lower.trim_start());
-    let Some(rest) = condition.strip_prefix("not") else {
-        return false;
-    };
-    let rest = rest.trim_start();
-    if !rest.starts_with('(') {
-        return false;
-    }
-
-    let mut depth = 0_u32;
+    let mut closing = Vec::new();
     let mut quote = None;
     let mut escaped = false;
-    for (index, character) in rest.char_indices() {
+    for (offset, character) in value.char_indices() {
+        if character.is_control() {
+            return false;
+        }
         if escaped {
             escaped = false;
             continue;
@@ -984,24 +971,130 @@ fn is_negated_supports_condition(name: &str, prelude: &str) -> bool {
             }
             continue;
         }
+        if value[offset..].starts_with("/*") || value[offset..].starts_with("*/") {
+            return false;
+        }
         match character {
             '\'' | '"' => quote = Some(character),
-            '(' => depth = depth.saturating_add(1),
-            ')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return rest[index + 1..].trim().is_empty();
-                }
-            }
+            ';' | '{' | '}' => return false,
+            '(' => closing.push(')'),
+            '[' => closing.push(']'),
+            ')' | ']' if closing.pop() != Some(character) => return false,
             _ => {}
         }
     }
-    false
+    !escaped && quote.is_none() && closing.is_empty()
+}
+
+/// Checks the inside of an attribute selector for one name and optional matcher and value.
+#[must_use]
+pub fn is_attribute_selector_body(value: &str) -> bool {
+    use cssparser::Token;
+
+    if !is_safe_css_fragment(value) {
+        return false;
+    }
+    let mut input = cssparser::ParserInput::new(value);
+    let mut parser = cssparser::Parser::new(&mut input);
+    if parser.expect_ident().is_err() {
+        return false;
+    }
+    if parser.is_exhausted() {
+        return true;
+    }
+    if !matches!(
+        parser.next(),
+        Ok(Token::Delim('=')
+            | Token::IncludeMatch
+            | Token::DashMatch
+            | Token::PrefixMatch
+            | Token::SuffixMatch
+            | Token::SubstringMatch)
+    ) || !matches!(parser.next(), Ok(Token::Ident(_) | Token::QuotedString(_)))
+    {
+        return false;
+    }
+    if parser.is_exhausted() {
+        return true;
+    }
+    matches!(parser.next(), Ok(Token::Ident(flag)) if flag.eq_ignore_ascii_case("i") || flag.eq_ignore_ascii_case("s"))
+        && parser.is_exhausted()
+}
+
+fn declaration_features(property: &str, value: &str) -> Vec<CssFeature> {
+    let lower_property = property.to_ascii_lowercase();
+    let lower_value = value.to_ascii_lowercase();
+    let mut features = Vec::new();
+    if lower_property == "content-visibility" {
+        features.push(CssFeature::ContentVisibility);
+    }
+    if lower_property == "field-sizing" {
+        features.push(CssFeature::FieldSizing);
+    }
+    if lower_property == "backdrop-filter" {
+        features.push(CssFeature::BackdropFilter);
+    }
+    if lower_property.starts_with("mask-") || lower_property == "mask" {
+        features.push(CssFeature::Masking);
+    }
+    if lower_property == "forced-color-adjust" {
+        features.push(CssFeature::ForcedColorAdjust);
+    }
+    features.extend(scanned_value_features(&lower_value));
+    features.sort_unstable();
+    features.dedup();
+    features
+}
+
+fn supports_features(
+    parser: &mut cssparser::Parser<'_, '_>,
+    depth: usize,
+    features: &mut Vec<CssFeature>,
+) {
+    use cssparser::Token;
+
+    if depth >= 128 {
+        // Consume the nested input without growing the Rust stack further.
+        while parser.next().is_ok() {}
+        return;
+    }
+    let negated = parser.try_parse(|parser| parser.expect_ident_matching("not")).is_ok();
+    if negated {
+        // The condition tested by `not` is a fallback, independent of the rule body.
+        while parser.next().is_ok() {}
+        return;
+    }
+    let property = parser.try_parse(|parser| {
+        let property = parser.expect_ident_cloned()?;
+        parser.expect_colon()?;
+        Ok::<_, cssparser::BasicParseError<'_>>(property)
+    });
+    if let Ok(property) = property {
+        let value_start = parser.position();
+        while parser.next().is_ok() {}
+        features.extend(declaration_features(&property, parser.slice_from(value_start)));
+        return;
+    }
+    while let Ok(token) = parser.next() {
+        if matches!(token, Token::ParenthesisBlock) {
+            let _ = parser.parse_nested_block(|nested| {
+                supports_features(nested, depth + 1, features);
+                Ok::<_, cssparser::ParseError<'_, ()>>(())
+            });
+        } else if matches!(token, Token::Function(_)) {
+            let _ = parser.parse_nested_block(|nested| {
+                let start = nested.position();
+                while nested.next().is_ok() {}
+                features.extend(scanned_value_features(nested.slice_from(start)));
+                Ok::<_, cssparser::ParseError<'_, ()>>(())
+            });
+        }
+    }
 }
 
 fn scanned_value_features(value: &str) -> Vec<CssFeature> {
     let value_scan = scan_css_value(value);
-    let mut features = Vec::new();
+    let mut features = value_scan.functions.into_iter().flatten().collect::<Vec<_>>();
     if value_scan.container_units {
         features.push(CssFeature::ContainerUnits);
     }
@@ -1019,6 +1112,7 @@ struct CssValueFeatureScan {
     container_units: bool,
     viewport_unit_variants: bool,
     calc_keywords: bool,
+    functions: [Option<CssFeature>; 4],
 }
 
 fn scan_css_value(mut value: &str) -> CssValueFeatureScan {
@@ -1065,17 +1159,26 @@ fn scan_css_value(mut value: &str) -> CssValueFeatureScan {
                 }
                 Token::Ident(ident) => {
                     scan.calc_keywords |= outer_calc.is_some()
-                        && matches!(ident.as_ref(), "infinity" | "pi" | "e" | "nan");
+                        && matches!(ident.as_ref(), "infinity" | "-infinity" | "pi" | "e" | "nan");
                 }
                 Token::Function(_)
                 | Token::ParenthesisBlock
                 | Token::SquareBracketBlock
                 | Token::CurlyBracketBlock => {
                     depth += 1;
-                    if outer_calc.is_none()
-                        && matches!(token, Token::Function(name) if name.eq_ignore_ascii_case("calc"))
-                    {
-                        outer_calc = Some(depth);
+                    if let Token::Function(name) = token {
+                        match name.as_ref() {
+                            "color-mix" => scan.functions[0] = Some(CssFeature::ColorMix),
+                            "light-dark" => scan.functions[1] = Some(CssFeature::LightDark),
+                            "oklch" => scan.functions[2] = Some(CssFeature::Oklch),
+                            "backdrop-filter" => {
+                                scan.functions[3] = Some(CssFeature::BackdropFilter)
+                            }
+                            "calc" | "min" | "max" | "clamp" if outer_calc.is_none() => {
+                                outer_calc = Some(depth);
+                            }
+                            _ => {}
+                        }
                     }
                     value = &value[parser.position().byte_index()..];
                     break;
@@ -1138,20 +1241,26 @@ fn render_rules<'a>(
     mode: CssSerializationMode,
     indent: usize,
 ) -> String {
-    let mut ordered = rules.into_iter().collect::<Vec<_>>();
-    ordered.sort_by(|left, right| compare_rules(left, right, mode));
+    let mut ordered =
+        rules.into_iter().map(|rule| (rule, std::cell::OnceCell::new())).collect::<Vec<_>>();
+    ordered.sort_by(|(left, left_css), (right, right_css)| {
+        left.compare_order(right).then_with(|| {
+            left_css
+                .get_or_init(|| render_rule(left, mode, indent))
+                .cmp(right_css.get_or_init(|| render_rule(right, mode, indent)))
+        })
+    });
 
     let separator = match mode {
         CssSerializationMode::Pretty => "\n",
         CssSerializationMode::Minified => "",
     };
 
-    ordered.iter().map(|rule| render_rule(rule, mode, indent)).collect::<Vec<_>>().join(separator)
-}
-
-fn compare_rules(left: &CssRule, right: &CssRule, mode: CssSerializationMode) -> Ordering {
-    left.compare_order(right)
-        .then_with(|| render_rule(left, mode, 0).cmp(&render_rule(right, mode, 0)))
+    ordered
+        .into_iter()
+        .map(|(rule, css)| css.into_inner().unwrap_or_else(|| render_rule(rule, mode, indent)))
+        .collect::<Vec<_>>()
+        .join(separator)
 }
 
 fn render_rule(rule: &CssRule, mode: CssSerializationMode, indent: usize) -> String {
@@ -1328,7 +1437,7 @@ mod tests {
         assert_eq!(report.required, vec![CssFeature::ColorMix, CssFeature::FieldSizing]);
         assert_eq!(report.unsupported, report.required);
         assert!(!report.is_supported());
-        assert_eq!(BrowserTarget::parse("safari-15"), Some(BrowserTarget::Safari15));
+        assert_eq!(BrowserTarget::parse("safari-15"), Ok(BrowserTarget::Safari15));
     }
 
     #[test]
@@ -1408,6 +1517,36 @@ mod tests {
             viewport_length.browser_support(BrowserTarget::Safari15).unsupported,
             vec![CssFeature::ViewportUnitVariants]
         );
+    }
+
+    #[test]
+    fn browser_support_does_not_treat_quoted_text_as_functions() {
+        let literal = CssDeclaration::new("content", r#""oklch(""#);
+        assert!(literal.required_features().is_empty());
+        let width = CssDeclaration::new("width", "min(infinity, 1px)");
+        assert_eq!(width.required_features(), vec![CssFeature::CalcKeywords]);
+        assert_eq!(BrowserTarget::parse("legacy-typo").unwrap_err().input(), "legacy-typo");
+    }
+
+    #[test]
+    fn embedded_fragments_require_closed_groups_and_strings() {
+        assert!(super::is_safe_css_fragment("calc(1px + var(--offset))"));
+        assert!(!super::is_safe_css_fragment("calc(1px"));
+        assert!(!super::is_safe_css_fragment("'unfinished"));
+        assert!(super::is_attribute_selector_body("data-state"));
+        assert!(super::is_attribute_selector_body(r#"data-state="open" i"#));
+        assert!(!super::is_attribute_selector_body("data-state="));
+    }
+
+    #[test]
+    fn supports_only_counts_positive_conditions() {
+        let rule = CssRule::at_rule(
+            OrderKey::new(0, 0, 0, 0),
+            "supports",
+            "(not (width: 1cqw)) and (height: 100dvh)",
+            Vec::new(),
+        );
+        assert_eq!(rule.required_features(), vec![CssFeature::ViewportUnitVariants]);
     }
 
     #[test]

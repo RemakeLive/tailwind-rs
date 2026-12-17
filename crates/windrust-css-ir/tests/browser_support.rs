@@ -7,6 +7,8 @@ use windrust_css_ir::{BrowserTarget, CssDeclaration, CssDocument, CssFeature, Cs
 struct Fixture {
     target: String,
     declarations: Vec<FixtureDeclaration>,
+    #[serde(default)]
+    layer: bool,
     expected_required: Vec<String>,
     expected_unsupported: Vec<String>,
 }
@@ -36,7 +38,12 @@ fn browser_target_support_fixtures() {
             .map(|declaration| CssDeclaration::new(&declaration.property, &declaration.value))
             .collect();
         let mut document = CssDocument::new();
-        document.push(CssRule::style(OrderKey::default(), ".fixture", declarations));
+        let rule = CssRule::style(OrderKey::default(), ".fixture", declarations);
+        document.push(if fixture.layer {
+            CssRule::at_rule(OrderKey::default(), "layer", "fixtures", vec![rule])
+        } else {
+            rule
+        });
 
         let report = document.browser_support(target);
         assert_eq!(

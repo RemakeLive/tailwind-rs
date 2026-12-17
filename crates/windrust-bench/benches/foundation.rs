@@ -11,6 +11,9 @@ use windrust_stylesheet::{transform_stylesheet, StylesheetInput};
 use windrust_swc::{extract as extract_swc, SourceKind};
 use windrust_syntax::parse;
 
+#[path = "foundation/cascade_cases.rs"]
+mod cascade_cases;
+
 const SAMPLE_COUNT: u32 = 9;
 const NANOSECONDS_PER_SECOND: f64 = 1_000_000_000.0;
 
@@ -74,6 +77,7 @@ fn main() {
     benchmark_introspection(&mut report);
     benchmark_stylesheet(&mut report);
     benchmark_merge(&mut report);
+    cascade_cases::measure(&mut report);
     report.finish();
 }
 
