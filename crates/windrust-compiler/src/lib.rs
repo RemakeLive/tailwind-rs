@@ -1094,24 +1094,7 @@ impl Compiler {
         source: SourceId,
         span: Span,
     ) -> Result<Vec<windrust_css_ir::CssRule>, Diagnostic> {
-        if selector.trim().is_empty() {
-            return Err(apply_diagnostic(
-                "apply.invalid-selector",
-                format!("cannot compose `{raw}` into an empty selector"),
-                source,
-                span,
-                Some("add @apply inside a style rule with a selector"),
-            ));
-        }
-        if validate_selector(selector).is_err() {
-            return Err(apply_diagnostic(
-                "apply.invalid-selector",
-                format!("cannot compose `{raw}` into an unsafe selector"),
-                source,
-                span,
-                Some("use a valid CSS style-rule selector"),
-            ));
-        }
+        validate_composition_selector(raw, selector, &source, span)?;
 
         let candidate = parse(raw).map_err(|error| {
             apply_diagnostic(
@@ -1164,6 +1147,7 @@ impl Compiler {
         source: SourceId,
         span: Span,
     ) -> Result<CssRule, Diagnostic> {
+        validate_composition_selector(candidate.raw(), selector, &source, span)?;
         let theme = self.config.theme();
         let variants = self.config.variants();
         let order = OrderKey::new(0, variants.order(candidate, theme), 0, 0)
@@ -1207,6 +1191,9 @@ impl Compiler {
         }
         rules.extend(animation_keyframe_rules(&animation_names));
         rules.sort_by(CssRule::compare_variant_order);
+        for (index, rule) in rules.iter_mut().enumerate() {
+            rule.set_composition_order(index as u64);
+        }
         CompositionOutput {
             rules,
             diagnostics,
@@ -2569,6 +2556,34 @@ fn browser_diagnostics(report: &BrowserSupportReport) -> Vec<Diagnostic> {
             )
         })
         .collect()
+}
+
+#[allow(clippy::result_large_err)]
+fn validate_composition_selector(
+    raw: &str,
+    selector: &str,
+    source: &SourceId,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    if selector.trim().is_empty() {
+        return Err(apply_diagnostic(
+            "apply.invalid-selector",
+            format!("cannot compose `{raw}` into an empty selector"),
+            source.clone(),
+            span,
+            Some("add @apply inside a style rule with a selector"),
+        ));
+    }
+    if validate_selector(selector).is_err() {
+        return Err(apply_diagnostic(
+            "apply.invalid-selector",
+            format!("cannot compose `{raw}` into an unsafe selector"),
+            source.clone(),
+            span,
+            Some("use a valid CSS style-rule selector"),
+        ));
+    }
+    Ok(())
 }
 
 fn apply_diagnostic(
@@ -4332,6 +4347,82 @@ mod tests {
             .expect_err("unsafe selector must be rejected");
 
         assert_eq!(error.code().as_str(), "apply.invalid-selector");
+    }
+
+    #[test]
+    fn authored_composition_uses_the_same_selector_validation_as_candidates() {
+        let source = SourceId::new("styles.css");
+        let span = Span::empty(0);
+        let compiler = Compiler::new(CompilerConfig::new());
+        let candidate = windrust_syntax::parse("p-4").expect("candidate is valid");
+
+        for selector in ["", ".button{body{color:red}}"] {
+            let mut compiler = Compiler::new(CompilerConfig::new());
+            let candidate_error = compiler
+                .compose_candidate("p-4", selector, source.clone(), span)
+                .expect_err("candidate composition rejects the selector");
+            let authored_error = compiler
+                .compose_authored_declarations(
+                    &candidate,
+                    selector,
+                    Vec::new(),
+                    source.clone(),
+                    span,
+                )
+                .expect_err("authored composition rejects the selector");
+            assert_eq!(candidate_error.code().as_str(), "apply.invalid-selector");
+            assert_eq!(authored_error.code().as_str(), candidate_error.code().as_str());
+        }
+
+        let valid = compiler
+            .compose_authored_declarations(&candidate, ".button", Vec::new(), source, span)
+            .expect("valid authored selector composes");
+        assert_eq!(valid.selector(), Some(".button"));
+    }
+
+    #[test]
+    fn composition_order_is_authored_without_changing_normal_rule_sorting() {
+        let source = SourceId::new("styles.css");
+        let candidates = [
+            ApplyCandidate::new("p-8", Span::new(0, 3).expect("span is ordered")),
+            ApplyCandidate::new("p-4", Span::new(4, 7).expect("span is ordered")),
+        ];
+        let mut compiler = Compiler::new(CompilerConfig::new());
+        let output = compiler.compose(CompositionInput {
+            source: &source,
+            selector: ".button",
+            candidates: &candidates,
+        });
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+
+        let mut document = windrust_css_ir::CssDocument::new();
+        for rule in &output.rules {
+            document.push(rule.clone());
+        }
+        let minified = document.to_css(CssSerializationMode::Minified);
+        assert_eq!(minified, ".button{padding:2rem;}.button{padding:1rem;}");
+        let pretty = document.to_css(CssSerializationMode::Pretty);
+        assert!(
+            pretty.find("padding: 2rem").expect(&pretty)
+                < pretty.find("padding: 1rem").expect(&pretty)
+        );
+
+        let mut normal = windrust_css_ir::CssDocument::new();
+        normal.push(windrust_css_ir::CssRule::style(
+            windrust_css_ir::OrderKey::new(0, 0, 20, 1),
+            ".late-order",
+            vec![windrust_css_ir::CssDeclaration::new("padding", "2rem")],
+        ));
+        normal.push(windrust_css_ir::CssRule::style(
+            windrust_css_ir::OrderKey::new(0, 0, 10, 0),
+            ".early-order",
+            vec![windrust_css_ir::CssDeclaration::new("padding", "1rem")],
+        ));
+        let normal_css = normal.to_css(CssSerializationMode::Minified);
+        assert!(
+            normal_css.find(".early-order").expect(&normal_css)
+                < normal_css.find(".late-order").expect(&normal_css)
+        );
     }
 
     #[test]

@@ -622,7 +622,9 @@ pub fn apply(
     for variant in candidate.variants().iter().rev() {
         rule = apply_one(variant, rule, theme, registry)?;
     }
-    Ok(rule.with_stacked_variant_order(registry.stacked_order(candidate, theme)))
+    Ok(rule
+        .with_stacked_variant_order(registry.stacked_order(candidate, theme))
+        .with_variant_context(!candidate.variants().is_empty()))
 }
 
 fn apply_one(
@@ -726,21 +728,29 @@ fn apply_one(
                 return apply_named_width_variant("max", breakpoint, rule, theme);
             }
             if let Some(attribute) = name.strip_prefix("data-") {
-                let attribute = safe_selector(attribute, name)?;
-                if attribute.is_empty() {
-                    return Err(VariantError::new(VariantErrorKind::InvalidValue, name, None));
+                let attribute = format!("data-{attribute}");
+                if attribute == "data-" || !windrust_css_ir::is_attribute_name(&attribute) {
+                    return Err(VariantError::new(
+                        VariantErrorKind::InvalidValue,
+                        name,
+                        Some(attribute.as_str()),
+                    ));
                 }
                 return Ok(rule.map_selectors(|selector| {
-                    append_subject_suffix(selector, &format!("[data-{attribute}]"))
+                    append_subject_suffix(selector, &format!("[{attribute}]"))
                 }));
             }
             if let Some(attribute) = name.strip_prefix("aria-") {
-                let attribute = safe_selector(attribute, name)?;
-                if attribute.is_empty() {
-                    return Err(VariantError::new(VariantErrorKind::InvalidValue, name, None));
+                let attribute = format!("aria-{attribute}");
+                if attribute == "aria-" || !windrust_css_ir::is_attribute_name(&attribute) {
+                    return Err(VariantError::new(
+                        VariantErrorKind::InvalidValue,
+                        name,
+                        Some(attribute.as_str()),
+                    ));
                 }
                 return Ok(rule.map_selectors(|selector| {
-                    append_subject_suffix(selector, &format!("[aria-{attribute}=\"true\"]"))
+                    append_subject_suffix(selector, &format!("[{attribute}=\"true\"]"))
                 }));
             }
             Err(VariantError::new(VariantErrorKind::UnknownVariant, name, None))
@@ -1008,10 +1018,13 @@ fn apply_attribute(
     let content = decode_arbitrary(value.content()).map_err(|_| {
         VariantError::new(VariantErrorKind::InvalidValue, name, Some(value.content()))
     })?;
-    let body = format!("{name}-{content}");
-    if content.is_empty() || !windrust_css_ir::is_attribute_selector_body(&body) {
+    if content.is_empty() {
         return Err(VariantError::new(VariantErrorKind::InvalidValue, name, Some(&content)));
     }
+    let body = format!("{name}-{content}");
+    let Some(body) = windrust_css_ir::normalize_attribute_selector_body(&body) else {
+        return Err(VariantError::new(VariantErrorKind::InvalidValue, name, Some(&content)));
+    };
     let suffix = format!("[{body}]");
     Ok(rule.map_selectors(|selector| append_subject_suffix(selector, &suffix)))
 }
@@ -1714,6 +1727,52 @@ mod tests {
         let data_rule = apply(&data, base_rule(), &Theme::default(), &VariantRegistry::new())
             .expect("attribute selector is safe");
         assert_eq!(data_rule.selector(), Some(".hover\\:bg-red-500[data-state=open]"));
+    }
+
+    #[test]
+    fn numeric_attribute_variant_values_are_quoted_without_changing_their_spelling() {
+        for (candidate, expected) in [
+            ("data-[count=5]:p-4", r#".hover\:bg-red-500[data-count="5"]"#),
+            ("data-[w=+5.25px]:p-4", r#".hover\:bg-red-500[data-w="+5.25px"]"#),
+            ("data-[w=5PX_s]:p-4", r#".hover\:bg-red-500[data-w="5PX" s]"#),
+            ("data-[count|=5]:p-4", r#".hover\:bg-red-500[data-count|="5"]"#),
+            ("data-[state=-pending]:p-4", r#".hover\:bg-red-500[data-state=-pending]"#),
+        ] {
+            let candidate = parse(candidate).expect("attribute candidate is valid");
+            let rule = apply(&candidate, base_rule(), &Theme::default(), &VariantRegistry::new())
+                .expect("numeric attribute selector is valid");
+            assert_eq!(rule.selector(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn named_data_and_aria_variants_require_one_whole_attribute_name() {
+        for raw in ["aria-a=b:p-4", "data-a=b:p-4", "data-:p-4", "aria-:p-4"] {
+            let rejected = match parse(raw) {
+                Err(_) => true,
+                Ok(candidate) => {
+                    apply(&candidate, base_rule(), &Theme::default(), &VariantRegistry::new())
+                        .is_err()
+                }
+            };
+            assert!(rejected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn variant_context_is_semantic_even_when_the_rank_is_zero() {
+        let mut registry = VariantRegistry::new();
+        registry.register("zero", VariantDefinition::pseudo(":where(.zero)", 0));
+        let candidate = parse("zero:p-4").expect("candidate is valid");
+        let rule = apply(&candidate, base_rule(), &Theme::default(), &registry)
+            .expect("custom zero-rank variant applies");
+        assert_eq!(rule.order().variant(), 0);
+        assert!(rule.has_variant_context());
+
+        let plain = parse("p-4").expect("candidate is valid");
+        let rule = apply(&plain, base_rule(), &Theme::default(), &registry)
+            .expect("unvarianted rule applies");
+        assert!(!rule.has_variant_context());
     }
 
     #[test]

@@ -2175,6 +2175,7 @@ dependencies = [
  "windrust-span",
  "windrust-syntax",
  "windrust-utilities",
+ "windrust-variants",
 ]
 
 [[package]]

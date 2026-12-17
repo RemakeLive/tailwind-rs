@@ -2311,7 +2311,7 @@ fn serialize_node(
                 let render_group = |varianted: bool| {
                     let mut rules = generated
                         .iter()
-                        .filter(|rule| (rule.order().variant() != 0) == varianted)
+                        .filter(|rule| rule.has_variant_context() == varianted)
                         .filter(|rule| {
                             !(rule.at_rule_name() == Some("keyframes")
                                 && rule
@@ -3313,6 +3313,23 @@ mod tests {
         assert!(!output.css().contains(".button{ }"));
         assert!(output.css().contains(".button:hover{background-color:#ef4444;}"));
         assert!(output.css().contains("@media (min-width: 768px){.button{padding:2rem;}}"));
+    }
+
+    #[test]
+    fn custom_variant_with_rank_zero_still_applies_after_the_rule_body() {
+        let mut variants = windrust_variants::VariantRegistry::new();
+        variants.register("zero", windrust_variants::VariantDefinition::pseudo(":where(.zero)", 0));
+        let mut compiler = Compiler::new(CompilerConfig::new().with_variant_registry(variants));
+        let output = transform_stylesheet(
+            &mut compiler,
+            StylesheetInput::new(
+                SourceId::new("styles.css"),
+                ".x { color: red; @apply zero:p-4; }",
+            ),
+        );
+
+        assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+        assert_eq!(output.css(), ".x{color:red;}.x:where(.zero){padding:1rem;}");
     }
 
     #[test]
