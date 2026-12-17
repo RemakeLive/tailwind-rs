@@ -25,7 +25,7 @@ export function CardDemo() {
       <article className="component-card">
         <div className="component-heading"><div><span className="eyebrow">Activity</span><h3>Recent updates</h3></div><Badge variant="neutral">Today</Badge></div>
         <div className="mt-5 space-y-4">
-          <div className="activity-row"><span className="activity-icon activity-icon-green"><Icon name="check" className="h-4 w-4" /></span><div><strong>Build completed</strong><small>utilitycss-bun · 4 min ago</small></div></div>
+          <div className="activity-row"><span className="activity-icon activity-icon-green"><Icon name="check" className="h-4 w-4" /></span><div><strong>Build completed</strong><small>windrust-bun · 4 min ago</small></div></div>
           <div className="activity-row"><span className="activity-icon activity-icon-brand"><Icon name="spark" className="h-4 w-4" /></span><div><strong>Theme updated</strong><small>brand palette · 18 min ago</small></div></div>
           <div className="activity-row"><span className="activity-icon activity-icon-gray"><Icon name="user" className="h-4 w-4" /></span><div><strong>New teammate</strong><small>Jordan joined · 1 hr ago</small></div></div>
         </div>

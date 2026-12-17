@@ -6,7 +6,7 @@ described as supported until their gate is present.
 
 ## Supported extraction
 
-The `utilitycss-swc` crate MUST parse JavaScript, TypeScript, JSX, and TSX with SWC and MUST
+The `windrust-swc` crate MUST parse JavaScript, TypeScript, JSX, and TSX with SWC and MUST
 preserve byte-accurate candidate spans. It MUST extract static `class` and `className` attributes
 and literals used by the configured class helpers (`clsx`, `classnames`, `cn`, `cva`, `tv`,
 `twJoin`, and `twMerge`). It MUST NOT evaluate arbitrary JavaScript or claim that dynamic template

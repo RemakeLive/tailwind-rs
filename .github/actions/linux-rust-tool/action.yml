@@ -34,7 +34,7 @@ runs:
             ;;
           *) echo "::error::Unrecognized Linux Rust utility"; exit 1 ;;
         esac
-        directory=$(mktemp -d "$RUNNER_TEMP/utilitycss-tool.XXXXXXXX")
+        directory=$(mktemp -d "$RUNNER_TEMP/windrust-tool.XXXXXXXX")
         cd "$directory"
         curl -qfsSL --proto '=https' --retry 2 --max-time 120 \
           "https://github.com/$repository/releases/download/$tag/$archive" -o "$archive"

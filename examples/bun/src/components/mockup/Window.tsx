@@ -4,7 +4,7 @@ export function WindowMockupDemo() {
     <div className="mockup-window" role="img" aria-label="Window mockup showing project files">
       <div className="mockup-window-bar">
         <span className="mockup-dots" aria-hidden="true"><i /><i /><i /></span>
-        <span className="mockup-window-title">utilitycss — main</span>
+        <span className="mockup-window-title">windrust — main</span>
       </div>
       <div className="mockup-window-body">
         <ul className="mockup-window-side" aria-hidden="true">

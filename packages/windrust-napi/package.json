@@ -1,0 +1,36 @@
+{
+  "name": "@windrust/napi",
+  "version": "0.1.0",
+  "description": "Native N-API artifact for windrust; produced from the windrust-napi Rust crate.",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/RemakeLive/windrust",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build:native": "napi build --manifest-path ../../crates/windrust-napi/Cargo.toml --output-dir . --platform --release",
+    "prepare:release": "napi pre-publish --cwd . --no-gh-release --skip-optional-publish",
+    "prepublishOnly": "napi pre-publish --cwd ."
+  },
+  "napi": {
+    "binaryName": "windrust-napi",
+    "packageName": "@windrust/napi",
+    "targets": [
+      "x86_64-pc-windows-msvc",
+      "x86_64-unknown-linux-gnu",
+      "aarch64-apple-darwin",
+      "x86_64-apple-darwin"
+    ]
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "3.8.6"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "*.node"
+  ]
+}

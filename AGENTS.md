@@ -23,8 +23,8 @@ Expected baseline commands once the workspace exists:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
-cargo test -p utilitycss-compiler
-cargo bench -p utilitycss-bench
+cargo test -p windrust-compiler
+cargo bench -p windrust-bench
 ```
 
 For JavaScript adapter packages, npm is the selected package manager:

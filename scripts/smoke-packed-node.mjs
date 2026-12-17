@@ -6,15 +6,15 @@ import { join } from "node:path";
 import { npmCommand } from "./lib/npm.mjs";
 
 const npm = npmCommand();
-const root = mkdtempSync(join(tmpdir(), "utilitycss-packed-smoke-"));
+const root = mkdtempSync(join(tmpdir(), "windrust-packed-smoke-"));
 try {
-  const napiTarball = pack("@utilitycss/napi");
-  const nodeTarball = pack("@utilitycss/node");
+  const napiTarball = pack("@windrust/napi");
+  const nodeTarball = pack("@windrust/node");
   const platformTarballs = [
-    ["@utilitycss/napi-darwin-arm64", "packages/utilitycss-napi/npm/darwin-arm64", "darwin", "arm64"],
-    ["@utilitycss/napi-darwin-x64", "packages/utilitycss-napi/npm/darwin-x64", "darwin", "x64"],
-    ["@utilitycss/napi-linux-x64-gnu", "packages/utilitycss-napi/npm/linux-x64-gnu", "linux", "x64"],
-    ["@utilitycss/napi-win32-x64-msvc", "packages/utilitycss-napi/npm/win32-x64-msvc", "win32", "x64"]
+    ["@windrust/napi-darwin-arm64", "packages/windrust-napi/npm/darwin-arm64", "darwin", "arm64"],
+    ["@windrust/napi-darwin-x64", "packages/windrust-napi/npm/darwin-x64", "darwin", "x64"],
+    ["@windrust/napi-linux-x64-gnu", "packages/windrust-napi/npm/linux-x64-gnu", "linux", "x64"],
+    ["@windrust/napi-win32-x64-msvc", "packages/windrust-napi/npm/win32-x64-msvc", "win32", "x64"]
   ]
     .filter(([, cwd, platform, arch]) =>
       process.platform === platform && process.arch === arch && readdirSync(cwd).some((entry) => entry.endsWith(".node"))
@@ -29,7 +29,7 @@ try {
     stdio: "inherit"
   });
   const smoke = `
-    import { createCompiler } from "@utilitycss/node";
+    import { createCompiler } from "@windrust/node";
     const compiler = createCompiler();
     compiler.updateSource("src/app.html", '<div class="flex p-4"></div>', "src/app.html");
     const result = compiler.build();

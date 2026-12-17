@@ -16,14 +16,14 @@ npm run build:native
 npm run build
 ```
 
-The native step uses `@napi-rs/cli` to compile `crates/utilitycss-napi` and places a platform
-`.node` file in `packages/utilitycss-napi`. Rerun that step if the loader reports a missing
+The native step uses `@napi-rs/cli` to compile `crates/windrust-napi` and places a platform
+`.node` file in `packages/windrust-napi`. Rerun that step if the loader reports a missing
 binding. The TypeScript step builds the Node, Bun, Vite, and WASM wrappers. The root scripts
 also run through `bun run`.
 
 The CI release matrix builds Linux x64 GNU, Windows x64 MSVC, macOS ARM64, and macOS x64. The
 [release guide](./RELEASE.md) covers packaging those targets. See the
-[GitHub release notes](https://github.com/RemakeLive/tailwind-rs/releases) for installing
+[GitHub release notes](https://github.com/RemakeLive/windrust/releases) for installing
 prebuilt tarballs into another project.
 
 ## Connect an adapter

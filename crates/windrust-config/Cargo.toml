@@ -1,0 +1,21 @@
+[package]
+name = "windrust-config"
+description = "Declarative JSON configuration loading for WindRust hosts."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+windrust-css-ir = { version = "0.1.0", path = "../windrust-css-ir" }
+windrust-utilities = { version = "0.1.0", path = "../windrust-utilities" }
+windrust-variants = { version = "0.1.0", path = "../windrust-variants" }
+windrust-theme = { version = "0.1.0", path = "../windrust-theme" }
+
+[lints]
+workspace = true

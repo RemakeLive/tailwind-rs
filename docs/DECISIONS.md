@@ -92,14 +92,14 @@ Status: accepted.
 
 Decision:
 
-`utilitycss-stylesheet` owns CSS stylesheet parsing, source spans, `@apply` discovery, and
+`windrust-stylesheet` owns CSS stylesheet parsing, source spans, `@apply` discovery, and
 authored-CSS serialization. It uses the standards-oriented `cssparser` tokenizer for CSS token
 validation and a small scope AST for deterministic transformation. The stylesheet crate consumes
 the compiler facade; the compiler does not depend on the stylesheet layer.
 
 Reason:
 
-- `utilitycss-css-ir` remains a semantic output representation rather than a general-purpose CSS
+- `windrust-css-ir` remains a semantic output representation rather than a general-purpose CSS
   parser;
 - comments, strings, nested functions, brackets, and blocks cannot be handled safely by a regular
   expression;

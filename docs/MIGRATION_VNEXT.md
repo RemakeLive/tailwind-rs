@@ -1,6 +1,6 @@
 # vNext migration notes
 
-This release keeps the initial utilitycss behavior while making the candidate language explicit.
+This release keeps the initial windrust behavior while making the candidate language explicit.
 
 - Native important output is normalized to trailing `!`. Leading `!` remains accepted.
 - Arbitrary selectors and arbitrary at-rules now have separate AST kinds.

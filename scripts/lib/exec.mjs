@@ -109,8 +109,8 @@ export function resolveBin(cwd, repositoryRoot, name) {
   const requirers = [
     createRequire(join(cwd, "package.json")),
     createRequire(join(repositoryRoot, "package.json")),
-    createRequire(join(repositoryRoot, "packages", "utilitycss-node", "package.json")),
-    createRequire(join(repositoryRoot, "packages", "utilitycss-napi", "package.json"))
+    createRequire(join(repositoryRoot, "packages", "windrust-node", "package.json")),
+    createRequire(join(repositoryRoot, "packages", "windrust-napi", "package.json"))
   ];
   const resolveFromWorkspaces = (specifier) => {
     for (const requireFrom of requirers) {

@@ -6,15 +6,15 @@ import { npmCommand } from "./lib/npm.mjs";
 
 const npm = npmCommand();
 const packages = [
-  { name: "@utilitycss/napi", cwd: "packages/utilitycss-napi", api: "index.d.ts" },
-  { name: "@utilitycss/node", cwd: "packages/utilitycss-node", api: "dist/index.d.ts" },
-  { name: "@utilitycss/bun", cwd: "packages/utilitycss-bun", api: "dist/index.js" },
-  { name: "@utilitycss/vite", cwd: "packages/utilitycss-vite", api: "dist/index.js" },
-  { name: "@utilitycss/wasm", cwd: "packages/utilitycss-wasm", api: "dist/index.d.ts" },
-  { name: "@utilitycss/napi-darwin-arm64", cwd: "packages/utilitycss-napi/npm/darwin-arm64" },
-  { name: "@utilitycss/napi-darwin-x64", cwd: "packages/utilitycss-napi/npm/darwin-x64" },
-  { name: "@utilitycss/napi-linux-x64-gnu", cwd: "packages/utilitycss-napi/npm/linux-x64-gnu" },
-  { name: "@utilitycss/napi-win32-x64-msvc", cwd: "packages/utilitycss-napi/npm/win32-x64-msvc" }
+  { name: "@windrust/napi", cwd: "packages/windrust-napi", api: "index.d.ts" },
+  { name: "@windrust/node", cwd: "packages/windrust-node", api: "dist/index.d.ts" },
+  { name: "@windrust/bun", cwd: "packages/windrust-bun", api: "dist/index.js" },
+  { name: "@windrust/vite", cwd: "packages/windrust-vite", api: "dist/index.js" },
+  { name: "@windrust/wasm", cwd: "packages/windrust-wasm", api: "dist/index.d.ts" },
+  { name: "@windrust/napi-darwin-arm64", cwd: "packages/windrust-napi/npm/darwin-arm64" },
+  { name: "@windrust/napi-darwin-x64", cwd: "packages/windrust-napi/npm/darwin-x64" },
+  { name: "@windrust/napi-linux-x64-gnu", cwd: "packages/windrust-napi/npm/linux-x64-gnu" },
+  { name: "@windrust/napi-win32-x64-msvc", cwd: "packages/windrust-napi/npm/win32-x64-msvc" }
 ];
 const forbidden = /(^|\/)(?:test|tests|fixtures|node_modules|\.git)(\/|$)|(?:\.log|\.map)$/;
 

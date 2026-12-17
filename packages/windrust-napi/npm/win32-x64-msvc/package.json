@@ -1,0 +1,17 @@
+{
+  "name": "@windrust/napi-win32-x64-msvc",
+  "version": "0.1.0",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/RemakeLive/windrust",
+  "cpu": [
+    "x64"
+  ],
+  "main": "windrust-napi.win32-x64-msvc.node",
+  "files": [
+    "windrust-napi.win32-x64-msvc.node"
+  ],
+  "description": "Native N-API artifact for windrust; produced from the windrust-napi Rust crate.",
+  "os": [
+    "win32"
+  ]
+}

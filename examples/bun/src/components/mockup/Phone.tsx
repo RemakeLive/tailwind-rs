@@ -6,7 +6,7 @@ export function PhoneMockupDemo() {
       <div className="mockup-phone-screen">
         <p className="mockup-phone-title">Deploys</p>
         <ul className="mockup-phone-rows">
-          <li><strong>utilitycss-site</strong><span className="mockup-pill mockup-pill-ready">Ready</span></li>
+          <li><strong>windrust-site</strong><span className="mockup-pill mockup-pill-ready">Ready</span></li>
           <li><strong>docs-preview</strong><span className="mockup-pill mockup-pill-building">Building</span></li>
           <li><strong>component-kit</strong><span className="mockup-pill mockup-pill-failed">Failed</span></li>
         </ul>

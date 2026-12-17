@@ -40,7 +40,7 @@ export function MegaMenuDemo() {
   return (
     <div className="megamenu-frame">
       <nav className="megamenu-bar" aria-label="Site">
-        <a className="megamenu-brand" href="#/actions/button"><span className="brand-mark h-8 w-8 text-sm">u</span>utilitycss</a>
+        <a className="megamenu-brand" href="#/actions/button"><span className="brand-mark h-8 w-8 text-sm">u</span>windrust</a>
         <button
           type="button"
           aria-expanded={open}

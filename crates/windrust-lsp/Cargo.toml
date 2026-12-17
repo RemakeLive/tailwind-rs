@@ -1,0 +1,29 @@
+[package]
+name = "windrust-lsp"
+description = "Language Server Protocol adapter for WindRust diagnostics and completions."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[[bin]]
+name = "windrust-lsp"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "=1.53.3", features = ["io-std", "macros", "rt-multi-thread"] }
+tower-lsp = "=0.20.0"
+serde_json = "1.0.157"
+windrust-config = { version = "0.1.0", path = "../windrust-config" }
+windrust-compiler = { version = "0.1.0", path = "../windrust-compiler" }
+windrust-diagnostics = { version = "0.1.0", path = "../windrust-diagnostics" }
+windrust-extractor = { version = "0.1.0", path = "../windrust-extractor" }
+windrust-span = { version = "0.1.0", path = "../windrust-span" }
+windrust-scanner = { version = "0.1.0", path = "../windrust-scanner" }
+windrust-swc = { version = "0.1.0", path = "../windrust-swc" }
+
+[lints]
+workspace = true

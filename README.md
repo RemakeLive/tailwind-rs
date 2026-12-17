@@ -1,6 +1,6 @@
-# utilitycss
+# WindRust
 
-`utilitycss` is a utility CSS compiler written in Rust. It turns supported class names into
+WindRust is a utility CSS compiler written in Rust. It turns supported class names into
 deterministic CSS through a native CLI and runtime adapters. The project is pre-1.0.
 
 ## Quickstart
@@ -8,7 +8,7 @@ deterministic CSS through a native CLI and runtime adapters. The project is pre-
 From the checkout, compile the included HTML fixture.
 
 ```bash
-cargo run -p utilitycss-cli -- build --pretty crates/utilitycss-cli/tests/fixtures/basic.html
+cargo run -p windrust-cli -- build --pretty crates/windrust-cli/tests/fixtures/basic.html
 ```
 
 The fixture contains `flex`, `gap-4`, `p-4`, a hover color, and a responsive grid variant.
@@ -21,14 +21,13 @@ The adapters support **Node.js** 20+. The Bun adapter uses **Bun** 1.4+.
 - [JavaScript setup](./docs/JAVASCRIPT_SETUP.md) for building the native binding and workspace packages.
 - [Vite integration](./docs/VITE.md) for generating CSS from Vue and other supported sources.
 - [Bun example](./examples/bun/README.md) for the live Preact component gallery.
-- [GitHub releases](https://github.com/RemakeLive/tailwind-rs/releases) for prebuilt tarballs.
+- [GitHub releases](https://github.com/RemakeLive/windrust/releases) for prebuilt tarballs.
 
 ## Documentation
 
-The [documentation index](./docs/README.md) links the guides, compiler references, and project
-processes. Use the [architecture guide](./docs/ARCHITECTURE.md) for crate boundaries, the
-[compatibility policy](./docs/COMPATIBILITY.md) for supported behavior, and the
-[roadmap](./docs/ROADMAP.md) for release milestones.
+Upgrading from v0.1.0? See the [WindRust migration guide](./docs/MIGRATION_WINDRUST.md).
 
-See [contributing](./docs/CONTRIBUTING.md) and the [test matrix](./docs/PRODUCTION_TEST_MATRIX.md)
-before opening a change.
+- [Documentation index](./docs/README.md) for user guides, technical reference, and release work.
+- [Architecture](./docs/ARCHITECTURE.md) and [compatibility](./docs/COMPATIBILITY.md) for compiler behavior.
+- [Contributing](./docs/CONTRIBUTING.md) and the [test matrix](./docs/PRODUCTION_TEST_MATRIX.md) for changes.
+- [Roadmap](./docs/ROADMAP.md) for release milestones.

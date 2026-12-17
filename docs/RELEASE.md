@@ -22,8 +22,8 @@ Version separately or in a coordinated workspace:
 - WASM/Deno package,
 - Vite plugin.
 
-The Bun bundler integration is published as `@utilitycss/bun`; it depends on the generic
-`@utilitycss/node` lifecycle adapter and does not publish a second native compiler.
+The Bun bundler integration uses the package name `@windrust/bun`; it depends on the generic
+`@windrust/node` lifecycle adapter and does not publish a second native compiler.
 
 Prefer synchronized core semantic versions to reduce compatibility confusion.
 
@@ -48,11 +48,11 @@ Bindings/adapters that communicate through serialized data should expose a proto
 The native package uses N-API's platform-package layout. Each advertised target
 MUST be built in its native CI job. The CI workflow uploads those artifacts and
 assembles them in a separate packaging job. With all four native artifacts in
-`packages/utilitycss-napi`, run the same assembly locally:
+`packages/windrust-napi`, run the same assembly locally:
 
 ```sh
-npm exec --offline -- napi artifacts --cwd packages/utilitycss-napi --output-dir .
-npm run prepare:release --workspace=@utilitycss/napi
+npm exec --offline -- napi artifacts --cwd packages/windrust-napi --output-dir .
+npm run prepare:release --workspace=@windrust/napi
 ```
 
 The first command copies the binaries into the platform packages. The second
@@ -63,8 +63,8 @@ Publish the verified packages from the same immutable GitHub tag.
 Before publishing, run `cargo package --allow-dirty --workspace`,
 `npm run validate:packages`, `npm run smoke:packed-node`, and `npm run smoke:packed-bun` in a clean
 checkout that contains a native artifact. The smoke tests MUST install packed tarballs in separate
-temporary projects and compile CSS without workspace symlinks. `@utilitycss/bun` MUST be packed and
-installed together with `@utilitycss/node`, `@utilitycss/napi`, and the current platform package.
+temporary projects and compile CSS without workspace symlinks. `@windrust/bun` MUST be packed and
+installed together with `@windrust/node`, `@windrust/napi`, and the current platform package.
 
 ## Local release sequence
 

@@ -114,7 +114,7 @@ Delivered in the current production-readiness increment:
 - declarative utility/variant plugin descriptions,
 - IDE/LSP diagnostics, completion, hover, and workspace-aware configuration services,
 - explicitly scoped compatibility presets,
-- conservative semantic class-list conflict merging through `utilitycss-merge` and `utilitycss merge`.
+- conservative semantic class-list conflict merging through `windrust-merge` and `windrust merge`.
 
 Remaining release work is broader compatibility coverage and platform/package release
 verification. These MUST be accompanied by conformance fixtures before
@@ -146,14 +146,14 @@ that registry rather than maintain parallel capability lists.
 
 | Release | Gate | Workspace evidence |
 | --- | --- | --- |
-| `0.7` | Versioned candidate grammar, typed AST, arbitrary-property safety, and scanner reachability | `utilitycss-syntax`, `utilitycss-scanner`, `docs/CLASS_DSL.ebnf` |
-| `0.8` | Declarative utility/variant metadata, typed values, dependencies, and validation | `utilitycss-utilities`, `utilitycss-variants`, `utilitycss-theme` |
+| `0.7` | Versioned candidate grammar, typed AST, arbitrary-property safety, and scanner reachability | `windrust-syntax`, `windrust-scanner`, `docs/CLASS_DSL.ebnf` |
+| `0.8` | Declarative utility/variant metadata, typed values, dependencies, and validation | `windrust-utilities`, `windrust-variants`, `windrust-theme` |
 | `0.9` | Core layout, spacing, typography, color, effects, grid/flex, SVG, and composable variants | semantic registries and CSS IR |
-| `0.10` | CSS-first configuration, declarative JSON extensions, presets, and config fingerprints | `utilitycss-config` |
-| `0.11` | Explain/validate/completion/hover, diagnostics, provenance, generated reference, schema, and LLM artifacts | `utilitycss-compiler`, `utilitycss-introspect`, CLI/LSP |
-| `0.12` | Text/static/AST/hybrid extraction and executable compatibility fixtures | `utilitycss-extractor`, `utilitycss-protocol`, `utilitycss-compat` |
-| `0.13` | Composite utilities, custom-property dependencies, arbitrary typed values, and modern CSS families | `utilitycss-utilities`, `utilitycss-css-ir` |
-| `0.14` | Browser-target feature analysis and deterministic adapter transport | `utilitycss-css-ir`, compiler/browser diagnostics, N-API/WASM/protocol |
+| `0.10` | CSS-first configuration, declarative JSON extensions, presets, and config fingerprints | `windrust-config` |
+| `0.11` | Explain/validate/completion/hover, diagnostics, provenance, generated reference, schema, and LLM artifacts | `windrust-compiler`, `windrust-introspect`, CLI/LSP |
+| `0.12` | Text/static/AST/hybrid extraction and executable compatibility fixtures | `windrust-extractor`, `windrust-protocol`, `windrust-compat` |
+| `0.13` | Composite utilities, custom-property dependencies, arbitrary typed values, and modern CSS families | `windrust-utilities`, `windrust-css-ir` |
+| `0.14` | Browser-target feature analysis and deterministic adapter transport | `windrust-css-ir`, compiler/browser diagnostics, N-API/WASM/protocol |
 | `0.15` | Ecosystem hardening, reproducibility, benchmark coverage, and documentation freeze review | workspace checks and conformance fixtures |
 
 These labels describe implementation gates, not compatibility promises. A Tailwind-like profile is

@@ -2,7 +2,7 @@ import { useState } from "preact/hooks";
 import { Icon } from "../ui/Icon.tsx";
 
 const slides = [
-  { bg: "bg-brand-600", label: "Slide 1 — utilitycss" },
+  { bg: "bg-brand-600", label: "Slide 1 — windrust" },
   { bg: "bg-gray-800", label: "Slide 2 — deterministic CSS" },
   { bg: "bg-blue-600", label: "Slide 3 — Bun HMR" }
 ];

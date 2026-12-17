@@ -22,7 +22,7 @@ test("MANIFEST.json matches git-tracked files", () => {
 });
 
 test("N-API generated loader files are pinned to LF line endings", () => {
-  for (const path of ["packages/utilitycss-napi/index.js", "packages/utilitycss-napi/index.d.ts"]) {
+  for (const path of ["packages/windrust-napi/index.js", "packages/windrust-napi/index.d.ts"]) {
     const attrs = execFileSync("git", ["check-attr", "eol", "--", path], { cwd: root, encoding: "utf8" });
     assert.match(attrs, /eol: lf/, `${path} must keep LF endings so native builds do not dirty Windows checkouts`);
   }
@@ -31,11 +31,11 @@ test("N-API generated loader files are pinned to LF line endings", () => {
 test("adapter packages declare runtime engines matching the README", () => {
   const readme = readFileSync(join(root, "README.md"), "utf8");
   for (const name of ["node", "vite", "wasm", "napi"]) {
-    const pkg = readJson(`packages/utilitycss-${name}/package.json`);
-    assert.equal(pkg.engines?.node, ">=20.0.0", `@utilitycss/${name} declares Node 20+`);
+    const pkg = readJson(`packages/windrust-${name}/package.json`);
+    assert.equal(pkg.engines?.node, ">=20.0.0", `@windrust/${name} declares Node 20+`);
   }
-  const bun = readJson("packages/utilitycss-bun/package.json");
-  assert.equal(bun.engines?.bun, ">=1.4.0", "@utilitycss/bun declares Bun 1.4+");
+  const bun = readJson("packages/windrust-bun/package.json");
+  assert.equal(bun.engines?.bun, ">=1.4.0", "@windrust/bun declares Bun 1.4+");
   assert.match(readme, /Node\.js\*\* 20\+/, "README declares the Node floor");
   assert.match(readme, /Bun\*\* 1\.4\+/, "README declares the Bun floor");
 });

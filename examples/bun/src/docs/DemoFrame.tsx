@@ -34,7 +34,7 @@ export function DemoFrame({ title, description, code, css = ".component { @apply
           <h2 id={`${frameId}-demo-title`}>{title}</h2>
           {description ? <p>{description}</p> : null}
         </div>
-        <span className="demo-frame-label">utilitycss</span>
+        <span className="demo-frame-label">windrust</span>
       </div>
       <Tabs idPrefix={`${frameId}-frame`} value={active} onChange={setActive} items={frameTabs} variant="line" size="sm" ariaLabel={`${title} views`} />
       <div className="demo-frame-body">

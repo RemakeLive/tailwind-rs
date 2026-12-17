@@ -1,0 +1,19 @@
+[package]
+name = "windrust-scanner"
+description = "Fast, runtime-independent utility candidate scanner for WindRust."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+
+[dependencies]
+windrust-span = { version = "0.1.0", path = "../windrust-span" }
+
+[dev-dependencies]
+proptest = "=1.11.0"
+
+[lints]
+workspace = true

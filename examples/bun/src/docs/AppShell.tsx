@@ -25,16 +25,16 @@ export function AppShell({ activeCategory, searchQuery, searchResultCount, onCat
       <button type="button" className="skip-link" onClick={skipToContent}>Skip to content</button>
       <header className="site-header">
         <div className="page-width docs-header">
-          <a className="brand" href="#/actions/button" aria-label="utilitycss component gallery">
+          <a className="brand" href="#/actions/button" aria-label="WindRust component gallery">
             <span className="brand-mark">u</span>
             <span>
-              <strong>utilitycss</strong>
+              <strong>WindRust</strong>
               <small>Component gallery</small>
             </span>
           </a>
           <div className="docs-header-actions">
             <ComponentSearch value={searchQuery} onChange={onSearchChange} resultCount={searchResultCount} />
-            <a className="docs-header-link" href="https://github.com/RemakeLive/tailwind-rs" target="_blank" rel="noreferrer">GitHub</a>
+            <a className="docs-header-link" href="https://github.com/RemakeLive/windrust" target="_blank" rel="noreferrer">GitHub</a>
             <span className="docs-header-count">{catalog.length} components</span>
           </div>
         </div>
@@ -44,7 +44,7 @@ export function AppShell({ activeCategory, searchQuery, searchResultCount, onCat
       </header>
       {children}
       <footer className={cn("site-footer page-width px-4", "xs:tracking-wide 2xl:text-base content-auto")}>
-        <span>utilitycss / bun example</span>
+        <span>WindRust / Bun example</span>
         <span>Deterministic CSS · Bun + Preact</span>
       </footer>
     </div>

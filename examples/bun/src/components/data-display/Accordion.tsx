@@ -4,7 +4,7 @@ import { Icon } from "../ui/Icon.tsx";
 type Item = { title: string; content: string };
 
 const defaultItems: Item[] = [
-  { title: "What is utilitycss?", content: "A Rust utility CSS compiler with deterministic output, incremental builds, and thin Bun/Vite adapters. It owns scanning → parsing → theme → utilities → variants → CSS IR." },
+  { title: "What is windrust?", content: "A Rust utility CSS compiler with deterministic output, incremental builds, and thin Bun/Vite adapters. It owns scanning → parsing → theme → utilities → variants → CSS IR." },
   { title: "How is it different from Tailwind?", content: "It is not drop-in Tailwind-compatible. Compat is explicit via presets with documented grammar, tokens, and ordering. The compiler core is runtime-agnostic." },
   { title: "Can I use @apply?", content: "Yes — @apply is backed by the same Rust registry. Write recipes like .btn { @apply px-4 py-2 rounded bg-brand-600 text-white } and get deterministic CSS." }
 ];

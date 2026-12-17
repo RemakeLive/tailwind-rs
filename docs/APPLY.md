@@ -1,6 +1,6 @@
 # `@apply`-compatible composition
 
-`utilitycss` supports an `@apply`-compatible composition directive backed by its own utility
+`windrust` supports an `@apply`-compatible composition directive backed by its own utility
 grammar and semantic registry. Exact Tailwind CSS compatibility is not guaranteed unless covered by
 an explicit compatibility preset and conformance tests.
 
@@ -39,7 +39,7 @@ ignore unknown candidate-looking text because scanning is intentionally conserva
 
 ## Variants
 
-Variants use the normal `utilitycss-variants` registry:
+Variants use the normal `windrust-variants` registry:
 
 ```css
 .button {
@@ -140,12 +140,12 @@ compiler.transformStylesheet(id, content, path?): {
 }
 ```
 
-`@utilitycss/node` normalizes this native result without implementing CSS or utility semantics.
+`@windrust/node` normalizes this native result without implementing CSS or utility semantics.
 The Bun and Vite adapters call the same method for imported CSS. The CLI accepts authored CSS from
 input directories or explicitly with:
 
 ```bash
-utilitycss build src --stylesheet src/app.css -o dist/app.css
+windrust build src --stylesheet src/app.css -o dist/app.css
 ```
 
 Authored transformed CSS is emitted before independently discovered utility rules. A utility used
@@ -156,7 +156,7 @@ fixtures under `fixtures/apply/` document the cross-adapter semantic contract.
 
 ## Compatibility statement
 
-`utilitycss` supports an `@apply`-compatible composition directive backed by its own utility grammar
+`windrust` supports an `@apply`-compatible composition directive backed by its own utility grammar
 and semantic registry. Exact Tailwind CSS compatibility is not guaranteed unless covered by an
 explicit compatibility preset and conformance tests.
 

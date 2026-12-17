@@ -1,26 +1,26 @@
 # Vite integration
 
 Use the [workspace build](./JAVASCRIPT_SETUP.md) for the Vue integration on `main`. For a
-pinned tarball installation, follow the corresponding [release notes](https://github.com/RemakeLive/tailwind-rs/releases).
+pinned tarball installation, follow the corresponding [release notes](https://github.com/RemakeLive/windrust/releases).
 
 ## Add the plugin
 
-Add `utilitycss()` to the Vite plugin list. In a Vue project, keep the Vue plugin in that list.
+Add `windrust()` to the Vite plugin list. In a Vue project, keep the Vue plugin in that list.
 
 ```ts
 import vue from "@vitejs/plugin-vue";
-import { utilitycss } from "@utilitycss/vite";
+import { windrust } from "@windrust/vite";
 import { defineConfig } from "vite";
 
 export default defineConfig({
-  plugins: [vue(), utilitycss()]
+  plugins: [vue(), windrust()]
 });
 ```
 
 Import the virtual stylesheet once from your entry script.
 
 ```ts
-import "virtual:utilitycss.css";
+import "virtual:windrust.css";
 ```
 
 Use static classes in a Vue template.

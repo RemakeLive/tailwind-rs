@@ -6,17 +6,17 @@ import { tmpdir } from "node:os";
 import { npmCommand } from "./lib/npm.mjs";
 
 const npm = npmCommand();
-const root = mkdtempSync(join(tmpdir(), "utilitycss-packed-bun-"));
+const root = mkdtempSync(join(tmpdir(), "windrust-packed-bun-"));
 
 try {
-  const napiTarball = pack("@utilitycss/napi");
-  const nodeTarball = pack("@utilitycss/node");
-  const bunTarball = pack("@utilitycss/bun");
+  const napiTarball = pack("@windrust/napi");
+  const nodeTarball = pack("@windrust/node");
+  const bunTarball = pack("@windrust/bun");
   const platformTarballs = [
-    ["@utilitycss/napi-darwin-arm64", "packages/utilitycss-napi/npm/darwin-arm64", "darwin", "arm64"],
-    ["@utilitycss/napi-darwin-x64", "packages/utilitycss-napi/npm/darwin-x64", "darwin", "x64"],
-    ["@utilitycss/napi-linux-x64-gnu", "packages/utilitycss-napi/npm/linux-x64-gnu", "linux", "x64"],
-    ["@utilitycss/napi-win32-x64-msvc", "packages/utilitycss-napi/npm/win32-x64-msvc", "win32", "x64"]
+    ["@windrust/napi-darwin-arm64", "packages/windrust-napi/npm/darwin-arm64", "darwin", "arm64"],
+    ["@windrust/napi-darwin-x64", "packages/windrust-napi/npm/darwin-x64", "darwin", "x64"],
+    ["@windrust/napi-linux-x64-gnu", "packages/windrust-napi/npm/linux-x64-gnu", "linux", "x64"],
+    ["@windrust/napi-win32-x64-msvc", "packages/windrust-napi/npm/win32-x64-msvc", "win32", "x64"]
   ]
     .filter(([, cwd, platform, arch]) =>
       process.platform === platform && process.arch === arch && readdirSync(cwd).some((entry) => entry.endsWith(".node"))
@@ -30,17 +30,17 @@ try {
     { cwd: root, stdio: "inherit" }
   );
 
-  writeFileSync(join(root, "entry.html"), '<link rel="stylesheet" href="./app.css"><link rel="stylesheet" href="utilitycss"><main class="flex p-4"></main>\n');
+  writeFileSync(join(root, "entry.html"), '<link rel="stylesheet" href="./app.css"><link rel="stylesheet" href="windrust"><main class="flex p-4"></main>\n');
   writeFileSync(join(root, "app.css"), '.button { @apply flex p-4; }\n');
   writeFileSync(
     join(root, "smoke.ts"),
     `import "./app.css";
-import { utilitycss } from "@utilitycss/bun";
+import { windrust } from "@windrust/bun";
 const result = await Bun.build({
   entrypoints: ["entry.html"],
   outdir: "dist",
   target: "browser",
-  plugins: [utilitycss()]
+  plugins: [windrust()]
 });
 if (!result.success) throw new Error(JSON.stringify(result.logs));
 const outputs = await Promise.all(result.outputs.map((output) => output.text()));

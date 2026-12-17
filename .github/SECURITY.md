@@ -1,6 +1,6 @@
 # Security Policy
 
-`utilitycss` is pre-1.0. Security fixes are applied to the latest release line
+`windrust` is pre-1.0. Security fixes are applied to the latest release line
 and, when practical, the current development branch.
 
 ## Reporting a vulnerability

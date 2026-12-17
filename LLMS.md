@@ -6,9 +6,10 @@ Instructions for LLMs and autonomous coding agents working in this repository.
 
 Build a fast, deterministic, runtime-agnostic utility CSS compiler in Rust with thin ecosystem adapters.
 
-The compiler is not "a Rust port of Tailwind." It is its own compiler platform with a class-name DSL, theme system, variant system, incremental build model, and adapter layer.
+WindRust defines its own class-name DSL, theme system, variants, incremental build model, and
+runtime adapters. See the [compatibility policy](docs/COMPATIBILITY.md) for the Tailwind subsets.
 
-The compiler can explain its own language. Prefer `utilitycss-cli explain`, `validate`, and
+The compiler can explain its own language. Prefer `windrust explain`, `validate`, and
 `capabilities --output-dir <dir>` when an agent needs to discover names, values, diagnostics,
 provenance, or generated CSS. Generated `capabilities.json`, `capabilities.schema.json`,
 `REFERENCE.md`, `llms.txt`, and `llms-full.txt` are derived from the active semantic registry.
@@ -54,7 +55,7 @@ Do not trade correctness or deterministic output for micro-optimizations without
 
 Agents MUST preserve these constraints:
 
-- `utilitycss-core` cannot depend on runtime adapters.
+- Compiler and semantic crates cannot depend on runtime adapters.
 - Host adapters cannot define compiler semantics.
 - The default scanner is text/token based.
 - AST-assisted extraction is optional and separate.
@@ -69,23 +70,22 @@ Agents MUST preserve these constraints:
 
 ## Bun integration contract
 
-`@utilitycss/node` is the generic JavaScript lifecycle adapter. `@utilitycss/bun` is the dedicated
+`@windrust/node` is the generic JavaScript lifecycle adapter. `@windrust/bun` is the dedicated
 Bun bundler/fullstack integration and MUST use Bun plugin lifecycle hooks rather than wrapping the
 CLI watcher or starting a second filesystem watcher.
 
 The Bun plugin MUST create a fresh compiler for each bundler build cycle, collect supported source
-modules through Bun's module graph, expose generated CSS through the virtual `utilitycss` specifier,
+modules through Bun's module graph, expose generated CSS through the virtual `windrust` specifier,
 defer CSS generation until source loading completes, preserve structured diagnostics, and reflect
 source deletion by rebuilding from the current graph. Development MUST NOT require writing
-`public/utilitycss.css`.
+`public/windrust.css`.
 
 The repository example at `examples/bun` is the integration reference. Its `bunfig.toml` covers
 `bun --hot src/server.ts`; `src/production-build.ts` covers explicit `Bun.build()` production
 usage; and `bun run verify` covers compiler loading, CSS output, and mock API behavior. The browser
 entry is a typed Preact application in `src/app.tsx`; Preact is example-level UI code and MUST NOT
-become a dependency of the compiler or Bun adapter packages. The example keeps visual design in
-`src/style.css` and repeated static utility combinations in `src/styles.ts`; it MUST NOT claim
-Tailwind `@apply` compatibility without a dedicated CSS-entry implementation and conformance suite.
+become a dependency of the compiler or Bun adapter packages. The example keeps visual design in `src/style.css` and demonstrates project recipes in
+`src/app.css`. See the [apply specification](docs/APPLY.md) for supported syntax and diagnostics.
 
 ## Working method
 

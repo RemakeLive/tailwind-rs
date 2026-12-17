@@ -1,4 +1,4 @@
-# Documentation
+# WindRust documentation
 
 ## Start here
 
@@ -7,10 +7,12 @@
 | Compile a source file or watch a directory | [CLI quickstart](./GETTING_STARTED.md) |
 | Build the Node or Bun bindings locally | [JavaScript setup](./JAVASCRIPT_SETUP.md) |
 | Generate Vue utility CSS in Vite | [Vite integration](./VITE.md) |
+| Upgrade from v0.1.0 | [WindRust migration](./MIGRATION_WINDRUST.md) |
 | Run the component gallery | [Bun and Preact example](../examples/bun/README.md) |
 | Validate or release a change | [Test matrix](./PRODUCTION_TEST_MATRIX.md) and [release guide](./RELEASE.md) |
 
-Start with [`LLMS.md`](../LLMS.md) for agent guidance and [`VISION.md`](./VISION.md) for project goals. [`SPECS.md`](./SPECS.md) defines the requirements.
+Start with a runnable guide, then use the reference sections to look up compiler behavior or
+contribution requirements.
 
 ## Repository guidance
 
@@ -19,7 +21,7 @@ Start with [`LLMS.md`](../LLMS.md) for agent guidance and [`VISION.md`](./VISION
 - [`LLMS.md`](../LLMS.md) — instructions and priorities for autonomous coding agents.
 - [`MANIFEST.json`](../MANIFEST.json) — machine-readable inventory of git-tracked repository files (see its `manifest_scope`; freshness is enforced by `scripts/repo-consistency.test.mjs`).
 
-## Product and compiler design
+## Compiler reference
 
 - [`VISION.md`](./VISION.md) — product vision, principles, goals, and v1 non-goals.
 - [`SPECS.md`](./SPECS.md) — functional and non-functional requirements.
@@ -33,7 +35,7 @@ Start with [`LLMS.md`](../LLMS.md) for agent guidance and [`VISION.md`](./VISION
 - [`CRATE_LAYOUT.md`](./CRATE_LAYOUT.md) — Rust workspace boundaries.
 - [`API_DESIGN.md`](./API_DESIGN.md) — core API and serialized type guidance.
 
-## Integrations and operations
+## Integrations and verification
 
 - [`ADAPTERS.md`](./ADAPTERS.md) — Node.js, Bun, Deno, Vite, and SWC adapter plans.
 - [`APPLY.md`](./APPLY.md) — `@apply` composition.
@@ -41,11 +43,12 @@ Start with [`LLMS.md`](../LLMS.md) for agent guidance and [`VISION.md`](./VISION
 - [`OBSERVABILITY.md`](./OBSERVABILITY.md) — optional statistics, tracing, and privacy rules.
 - [`PERFORMANCE.md`](./PERFORMANCE.md) — performance targets and benchmark guidance.
 - [`TESTING.md`](./TESTING.md) — unit, integration, snapshot, fuzz, and conformance strategy.
+- [`PRODUCTION_CONTRACT.md`](./PRODUCTION_CONTRACT.md) — compiler and adapter release requirements.
 - [`PRODUCTION_TEST_MATRIX.md`](./PRODUCTION_TEST_MATRIX.md) — executable local and CI test gates.
 - [`SECURITY.md`](./SECURITY.md) — threat model and safe handling of untrusted input.
 - [`CODE_STYLE.md`](./CODE_STYLE.md) — Rust, TypeScript, and JavaScript conventions.
 
-## Project process and reference
+## Project maintenance
 
 - [`ROADMAP.md`](./ROADMAP.md) — phases, exit criteria, and release milestones.
 - [`CONTRIBUTING.md`](./CONTRIBUTING.md) — change, review, and RFC/ADR expectations.

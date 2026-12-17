@@ -85,7 +85,7 @@ test("npmCommand honours npm-cli.js and never runs Bun as npm", () => {
 });
 
 test("expandArg expands a directory glob without a shell", () => {
-  const dir = join(tmpdir(), `utilitycss-glob-${process.pid}`);
+  const dir = join(tmpdir(), `windrust-glob-${process.pid}`);
   mkdirSync(join(dir, "test"), { recursive: true });
   writeFileSync(join(dir, "test", "index.test.mjs"), "");
   writeFileSync(join(dir, "test", "native.test.mjs"), "");
