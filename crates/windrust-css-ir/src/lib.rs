@@ -980,6 +980,10 @@ fn scope_complex_selector(scope: &str, selector: &str) -> String {
     }
 }
 
+fn is_css_whitespace(character: char) -> bool {
+    matches!(character, ' ' | '\t' | '\n' | '\r' | '\u{000c}')
+}
+
 /// Checks balance and rejects tokens that cannot safely be embedded in a CSS fragment.
 /// Callers still validate the grammar of the specific CSS context.
 #[must_use]
@@ -991,7 +995,7 @@ pub fn is_safe_css_fragment(value: &str) -> bool {
     let mut quote = None;
     let mut escaped = false;
     for (offset, character) in value.char_indices() {
-        if character.is_control() && !(quote.is_none() && matches!(character, '\t' | '\r' | '\n')) {
+        if character.is_control() && !(quote.is_none() && is_css_whitespace(character)) {
             return false;
         }
         if escaped {
@@ -1134,7 +1138,7 @@ pub fn is_attribute_selector_body(value: &str) -> bool {
 /// Returns whether `value` is exactly one CSS attribute name.
 #[must_use]
 pub fn is_attribute_name(value: &str) -> bool {
-    if value.trim() != value || !is_safe_css_fragment(value) {
+    if value.trim_matches(is_css_whitespace) != value || !is_safe_css_fragment(value) {
         return false;
     }
     let mut input = cssparser::ParserInput::new(value);
@@ -1685,9 +1689,11 @@ mod tests {
     #[test]
     fn safe_fragments_allow_only_unquoted_horizontal_whitespace_controls() {
         assert!(super::is_safe_css_fragment("calc(1px\t+\n2px)"));
+        assert!(super::is_safe_css_fragment("calc(1px\u{000c}+\u{000c}2px)"));
         assert!(!super::is_safe_css_fragment("calc(1px\u{8}+2px)"));
         assert!(!super::is_safe_css_fragment("\"one\ntwo\""));
         assert!(!super::is_safe_css_fragment("'one\rtwo'"));
+        assert!(!super::is_safe_css_fragment("'one\u{000c}two'"));
     }
 
     #[test]
@@ -1709,10 +1715,13 @@ mod tests {
         assert!(super::is_attribute_name("data-count"));
         assert!(super::is_attribute_name("--data-count"));
         assert!(super::is_attribute_name("data-"));
+        assert!(super::is_attribute_name("\u{1680}data"));
+        assert!(super::is_attribute_name("data\u{1680}"));
         assert!(!super::is_attribute_name("data-a=b"));
         assert!(!super::is_attribute_name("data-a b"));
         assert!(!super::is_attribute_name(" data-a"));
         assert!(!super::is_attribute_name("data-a "));
+        assert!(!super::is_attribute_name("\u{000c}data-a"));
     }
 
     #[test]

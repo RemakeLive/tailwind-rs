@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 
 import { createCompiler, validateCompilerOptions } from "../dist/index.js";
 
@@ -288,6 +289,57 @@ test("validates options before constructing the native compiler", () => {
   } finally {
     globalThis.WebAssembly = wasm;
   }
+});
+
+test("accepts genuine cross-realm builtins and rejects forged prototypes", () => {
+  const foreign = runInNewContext(`({
+    buffer: new ArrayBuffer(4),
+    module: new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0])),
+    pattern: /\\.html$/
+  })`);
+  validateCompilerOptions({ moduleSource: foreign.buffer }, "wasm");
+  validateCompilerOptions({ moduleSource: foreign.module }, "wasm");
+  validateCompilerOptions({ include: [foreign.pattern] }, "vite");
+  for (const moduleSource of [Object.create(ArrayBuffer.prototype), Object.create(WebAssembly.Module.prototype)]) {
+    assert.throws(() => validateCompilerOptions({ moduleSource }, "wasm"), /moduleSource/);
+  }
+  assert.throws(() => validateCompilerOptions({ include: [Object.create(RegExp.prototype)] }, "vite"), /include/);
+  assert.throws(() => validateCompilerOptions({ include: [RegExp.prototype] }, "vite"), /include/);
+  assert.throws(() => validateCompilerOptions({ include: [runInNewContext("RegExp.prototype")] }, "vite"), /include/);
+});
+
+test("standalone extraction permits large results while updates remain bounded", () => {
+  const candidates = Array(100_001).fill({ raw: "x", start: 0, end: 1 });
+  class FakeNativeCompiler {
+    extractCandidates() { return candidates; }
+    updateSource() { assert.fail("oversized update reached native"); }
+  }
+  const compiler = createCompiler({ native: FakeNativeCompiler });
+  assert.equal(compiler.extractCandidates("x").length, 100_001);
+  assert.throws(() => compiler.updateSource("x", "x"), /exceeds 100000/);
+  assert.throws(() => compiler.updateSource("x", "x", undefined, candidates), /exceeds 100000/);
+});
+
+test("matches Rust's replacement of lone UTF-16 surrogates in candidate echoes", () => {
+  const explanation = candidate => ({
+    candidate, grammar_version: 2, parsed: null, normalized: candidate, status: "InvalidSyntax",
+    css: null, diagnostics: [], alternatives: [], provenance: [], compatibility: "native", browser_target: "modern"
+  });
+  const validation = candidate => ({ candidate, valid: false, status: "InvalidSyntax", diagnostics: [], alternatives: [] });
+  class FakeNativeCompiler {
+    explain(value) { return explanation(value.replace(/[\uD800-\uDFFF]/gu, "\uFFFD")); }
+    validate(value) { return validation(value.replace(/[\uD800-\uDFFF]/gu, "\uFFFD")); }
+    updateSource() {}
+  }
+  const compiler = createCompiler({ native: FakeNativeCompiler });
+  for (const value of ["p-😀", "p-\uD800", "p-\uDC00"]) {
+    const expected = value.replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
+    assert.equal(compiler.explain(value).candidate, expected);
+    assert.equal(compiler.validate(value).candidate, expected);
+  }
+  compiler.updateSource("unicode", "😀\uD800", undefined, [{ raw: "\uD800", start: 4, end: 7 }]);
+  assert.throws(() => compiler.updateSource("unicode", "😀\uD800", undefined,
+    [{ raw: "\uD800", start: 4, end: 8 }]), /invalid candidate input/);
 });
 
 test("validates explicit and extracted candidate bounds in UTF-8 bytes", () => {

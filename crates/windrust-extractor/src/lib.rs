@@ -229,9 +229,14 @@ fn extract_source(
         for script in &template.scripts {
             let Some(body) = source.get(script.body.clone()) else { continue };
             if script.setup {
-                let setup = windrust_swc::extract_vue_setup(
+                let setup = windrust_swc::extract_vue_setup_with_kind(
                     body,
                     bindings.iter().map(|(_, binding)| *binding),
+                    if script.tsx {
+                        windrust_swc::SourceKind::Tsx
+                    } else {
+                        windrust_swc::SourceKind::TypeScript
+                    },
                 )
                 .map_err(|failure| {
                     let base = match failure.source {
@@ -343,6 +348,7 @@ struct TemplateRegions {
 struct ScriptRegion {
     body: Range<usize>,
     setup: bool,
+    tsx: bool,
 }
 
 fn template_regions(
@@ -419,6 +425,7 @@ fn template_regions(
                     regions.scripts.push(ScriptRegion {
                         body: cursor..body_end,
                         setup: framework == Framework::Vue && script.setup,
+                        tsx: script.tsx,
                     });
                 }
                 cursor = closing.map_or(bytes.len(), |closing| closing.end());
@@ -449,6 +456,7 @@ fn astro_template_start(source: &str) -> usize {
 struct ScriptAttributes {
     executable: bool,
     setup: bool,
+    tsx: bool,
 }
 
 fn read_attributes(
@@ -460,7 +468,7 @@ fn read_attributes(
 ) -> (usize, bool, ScriptAttributes) {
     let bytes = source.as_bytes();
     let mut cursor = start;
-    let mut script = ScriptAttributes { executable: true, setup: false };
+    let mut script = ScriptAttributes { executable: true, setup: false, tsx: false };
     while cursor < bytes.len() {
         cursor = skip_while(bytes, cursor, |byte| byte.is_ascii_whitespace());
         match bytes.get(cursor) {
@@ -494,12 +502,16 @@ fn read_attributes(
         } else {
             attribute_value(bytes, value_start)
         };
-        if name.eq_ignore_ascii_case(b"type") {
+        if name.eq_ignore_ascii_case(b"type") || name.eq_ignore_ascii_case(b"lang") {
             let value = match &value {
                 AttributeValue::Quoted(range) => &source[range.clone()],
                 _ => &source[value_start..next.min(source.len())],
             };
-            script.executable = is_javascript_type(value);
+            if name.eq_ignore_ascii_case(b"type") {
+                script.executable = is_javascript_type(value);
+            } else {
+                script.tsx = value.eq_ignore_ascii_case("jsx") || value.eq_ignore_ascii_case("tsx");
+            }
         }
         if !closing {
             record_attribute(source, cursor..end, name, value, framework, regions);
@@ -1014,6 +1026,36 @@ const helper = cn('flex');
             let span = candidate.span();
             assert_eq!(&source[span.start() as usize..span.end() as usize], candidate.raw());
         }
+    }
+
+    #[cfg(feature = "script-extraction")]
+    #[test]
+    fn vue_setup_respects_declared_jsx_and_tsx_source_kinds() {
+        let attributes = (0..65).map(|index| format!(" prop{index}=\"x\"")).collect::<String>();
+        for lang in ["lang=tsx", "LANG='TSX'", "lang=\"jsx\""] {
+            for binding in ["", r#"<div :class="styles" />"#] {
+                let source = format!(
+                    "<script setup {lang}>const view = <div{attributes} />; \
+                     const styles = ref('flex'); cn('p-4');</script><template>{binding}</template>"
+                );
+                let candidates = extract_for_framework(&source, Framework::Vue).unwrap();
+                let classes =
+                    candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>();
+                assert!(classes.contains(&"p-4"), "{lang}: {classes:?}");
+                assert_eq!(classes.contains(&"flex"), !binding.is_empty());
+            }
+        }
+    }
+
+    #[cfg(feature = "script-extraction")]
+    #[test]
+    fn vue_setup_without_lang_accepts_jsx() {
+        let source = r#"<script setup>const view = <span />; const styles = ref('flex');
+            cn('p-4');</script><template><div :class="styles" /></template>"#;
+        let candidates = extract_for_framework(source, Framework::Vue).unwrap();
+        let classes = candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>();
+        assert!(classes.contains(&"p-4"), "{classes:?}");
+        assert!(classes.contains(&"flex"), "{classes:?}");
     }
 
     #[cfg(feature = "script-extraction")]

@@ -1,5 +1,5 @@
 import {
-  isCapabilities, isExplanation, isValidation, normalizeBuildResult, normalizeStylesheetResult,
+  isArrayBuffer, isCapabilities, isExplanation, isValidation, normalizeBuildResult, normalizeStylesheetResult,
   parseIntrospection, validateCandidateInputs, validateCompilerOptions
 } from "./validation.js";
 
@@ -215,7 +215,7 @@ function sourceIdentity(source: WasmCompilerOptions["moduleSource"]): SourceIden
   if (source === undefined) return new URL("./bindings/windrust_wasm_bg.wasm", import.meta.url).href;
   if (source instanceof URL) return source.href;
   if (typeof source === "string") return source.startsWith("file:") ? new URL(source).href : source;
-  if (source instanceof ArrayBuffer) return new Uint8Array(source);
+  if (isArrayBuffer(source)) return new Uint8Array(source);
   if (ArrayBuffer.isView(source)) return new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
   return source;
 }
@@ -238,7 +238,8 @@ export async function createBundledWasmCompiler(options: WasmCompilerOptions = {
   if (!initializedBindings) {
     const snapshot = identity instanceof Uint8Array ? identity.slice() : identity;
     initializedSource = snapshot;
-    const initialSource = snapshot instanceof Uint8Array ? snapshot : moduleSource;
+    const initialSource = snapshot instanceof Uint8Array ? snapshot
+      : moduleSource instanceof URL ? new URL(moduleSource.href) : moduleSource;
     initializedBindings = import("./bindings/windrust_wasm.js").then(async (bindings) => {
       const source = await runtimeSource(initialSource);
       await bindings.default(source === undefined ? undefined : { module_or_path: source });
@@ -282,7 +283,7 @@ export class WasmCompilerAdapter {
 
   public extractCandidates(content: string, path?: string | null): readonly CandidateInput[] {
     const candidates = this.activeCompiler().extractCandidates(content, path);
-    validateCandidateInputs(candidates, content);
+    validateCandidateInputs(candidates, content, "extract");
     return candidates;
   }
 

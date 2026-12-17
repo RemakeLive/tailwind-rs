@@ -557,8 +557,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null; then
-            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber -- ./*.tgz SHA256SUMS.txt
+          if assets=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); then
+            tmp=$(mktemp -d)
+            trap 'rm -rf -- "$tmp"' EXIT
+            missing=()
+            for file in ./*.tgz SHA256SUMS.txt; do
+              name=${file##*/}
+              if grep -Fxq -- "$name" <<<"$assets"; then
+                gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir "$tmp"
+                cmp -- "$file" "$tmp/$name"
+              else
+                missing+=("$file")
+              fi
+            done
+            if ((${#missing[@]})); then
+              gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" -- "${missing[@]}"
+            fi
           else
             gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
               --title "WindRust $GITHUB_REF_NAME" --generate-notes -- ./*.tgz SHA256SUMS.txt

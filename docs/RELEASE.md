@@ -103,9 +103,10 @@ publishing job validates the uploaded digests, attests the verified npm tarballs
 attaches them with `SHA256SUMS.txt` to the GitHub release.
 
 Release publishing is retryable. If the tag already has a GitHub release, the job
-uploads the verified tarballs with `--clobber`; otherwise it creates the release with
-those artifacts. Re-running the workflow therefore repairs a missing or partial asset
-upload without replacing release notes or creating a duplicate release.
+downloads and compares every existing matching asset before uploading any missing
+artifacts. A mismatch or download failure stops the job without replacing assets.
+Otherwise it creates the release with the verified artifacts. Re-running the workflow
+therefore repairs a partial upload without replacing release notes or existing assets.
 
 Verify an individual download with the GitHub CLI.
 

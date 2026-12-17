@@ -59,6 +59,13 @@ struct WorkspaceState {
     config_path: PathBuf,
     reload_revision: u64,
     config_stamp: Option<ConfigStamp>,
+    lifetime: Arc<()>,
+}
+
+impl WorkspaceState {
+    fn matches_reload(&self, lifetime: &Arc<()>, revision: u64) -> bool {
+        Arc::ptr_eq(&self.lifetime, lifetime) && self.reload_revision == revision
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -83,6 +90,7 @@ impl Default for WorkspaceState {
             config_path: PathBuf::new(),
             reload_revision: 0,
             config_stamp: None,
+            lifetime: Arc::new(()),
         }
     }
 }
@@ -95,6 +103,7 @@ struct DocumentState {
     version: i32,
     compiling: bool,
     recovery: bool,
+    preparing: bool,
     cached: Option<CachedCompiler>,
 }
 
@@ -142,6 +151,7 @@ impl ServerState {
                     version,
                     compiling: false,
                     recovery: false,
+                    preparing: false,
                     cached: None,
                 },
             );
@@ -156,10 +166,41 @@ impl ServerState {
         true
     }
 
+    fn begin_open(&mut self, uri: Url, text: String, version: i32) -> Arc<()> {
+        self.update_document(uri.clone(), text, version, true);
+        let document = self.documents.get_mut(&uri).expect("document was inserted");
+        document.preparing = true;
+        Arc::clone(&document.lifetime)
+    }
+
+    fn finish_open(
+        &mut self,
+        uri: &Url,
+        lifetime: &Arc<()>,
+        implicit: Option<(PathBuf, WorkspaceState)>,
+    ) -> bool {
+        let Some(document) = self.documents.get_mut(uri) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&document.lifetime, lifetime) {
+            return false;
+        }
+        if let Some((root, workspace)) = implicit {
+            if self.workspaces.len() == self.implicit_roots.len()
+                && !self.workspaces.contains_key(&root)
+            {
+                self.implicit_roots.insert(root.clone());
+                self.workspaces.insert(root, workspace);
+            }
+        }
+        document.preparing = false;
+        true
+    }
+
     fn diagnostic_job(&mut self, uri: &Url) -> Option<CompileJob> {
         let semantics = Arc::clone(compiler_for_uri(self, uri));
         let document = self.documents.get_mut(uri)?;
-        if document.compiling {
+        if document.compiling || document.preparing {
             return None;
         }
         document.compiling = true;
@@ -323,6 +364,7 @@ impl Backend {
                 config_path,
                 config_stamp,
                 reload_revision: 0,
+                lifetime: Arc::new(()),
             }
         })
         .await
@@ -331,19 +373,18 @@ impl Backend {
     }
 
     async fn update_document(&self, uri: Url, content: String, version: i32, opened: bool) {
-        let implicit = if opened { self.prepare_implicit_workspace(&uri).await } else { None };
-        let updated = {
+        let updated = if opened {
+            let lifetime = {
+                let _publication = self.publication.lock().await;
+                self.lock_state().begin_open(uri.clone(), content, version)
+            };
+            self.refresh_unwatched_configs().await;
+            let implicit = self.prepare_implicit_workspace(&uri).await;
             let _publication = self.publication.lock().await;
-            let mut state = self.lock_state();
-            if let Some((root, workspace)) = implicit {
-                if state.workspaces.len() == state.implicit_roots.len()
-                    && !state.workspaces.contains_key(&root)
-                {
-                    state.implicit_roots.insert(root.clone());
-                    state.workspaces.insert(root, workspace);
-                }
-            }
-            state.update_document(uri.clone(), content, version, opened)
+            self.lock_state().finish_open(&uri, &lifetime, implicit)
+        } else {
+            let _publication = self.publication.lock().await;
+            self.lock_state().update_document(uri.clone(), content, version, false)
         };
         if updated {
             self.compile_and_publish(&uri).await;
@@ -503,11 +544,11 @@ impl LanguageServer for Backend {
             }) {
                 continue;
             }
-            let revision = {
+            let (revision, lifetime) = {
                 let mut state = self.lock_state();
                 let Some(workspace) = state.workspaces.get_mut(&root) else { continue };
                 workspace.reload_revision = workspace.reload_revision.wrapping_add(1);
-                workspace.reload_revision
+                (workspace.reload_revision, Arc::clone(&workspace.lifetime))
             };
             let Ok((stamp, result)) = tokio::task::spawn_blocking(move || {
                 let stamp = ConfigStamp::read(&config_path);
@@ -520,7 +561,7 @@ impl LanguageServer for Backend {
             let report = {
                 let mut state = self.lock_state();
                 let Some(workspace) = state.workspaces.get_mut(&root) else { continue };
-                if workspace.reload_revision != revision {
+                if !workspace.matches_reload(&lifetime, revision) {
                     continue;
                 }
                 workspace.config_stamp = stamp;
@@ -546,7 +587,6 @@ impl LanguageServer for Backend {
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
-        self.refresh_unwatched_configs().await;
         let document = params.text_document;
         self.update_document(document.uri, document.text, document.version, true).await;
     }
@@ -1266,6 +1306,7 @@ mod tests {
     };
     use std::{
         future::{poll_fn, Future},
+        path::PathBuf,
         pin::pin,
         sync::Arc,
         task::Poll,
@@ -1516,6 +1557,42 @@ p-4`} />;"#,
         assert_eq!(&*latest.text, "two");
         assert!(latest.compiler.is_some(), "reuses incremental cache");
         assert_eq!(state.accept_diagnostics(latest, Compiler::default()), JobResult::Applied);
+    }
+
+    #[test]
+    fn opening_preparation_preserves_edits_and_rejects_closed_lifetimes() {
+        let uri = Url::parse("file:///src/index.html").unwrap();
+        let root = PathBuf::from("/src");
+        let mut state = ServerState::default();
+        let first = state.begin_open(uri.clone(), "old".into(), 1);
+        assert!(state.update_document(uri.clone(), "new".into(), 2, false));
+        assert!(state.diagnostic_job(&uri).is_none());
+        assert!(state.finish_open(&uri, &first, Some((root.clone(), WorkspaceState::default()))));
+        let job = state.diagnostic_job(&uri).unwrap();
+        assert_eq!(job.version, 2);
+        assert_eq!(&*job.text, "new");
+        state.documents.remove(&uri);
+        state.implicit_roots.remove(&root);
+        state.workspaces.remove(&root);
+
+        let closed = state.begin_open(uri.clone(), "closed".into(), 1);
+        state.documents.remove(&uri);
+        let reopened = state.begin_open(uri.clone(), "reopened".into(), 1);
+        assert!(!state.finish_open(&uri, &closed, Some((root.clone(), WorkspaceState::default()))));
+        assert!(state.workspaces.is_empty());
+        assert!(state.diagnostic_job(&uri).is_none());
+        assert!(state.finish_open(&uri, &reopened, Some((root, WorkspaceState::default()))));
+        assert_eq!(&*state.diagnostic_job(&uri).unwrap().text, "reopened");
+    }
+
+    #[test]
+    fn replaced_workspace_rejects_old_reload_even_at_same_revision() {
+        let old = WorkspaceState::default();
+        let old_lifetime = Arc::clone(&old.lifetime);
+        let replacement = WorkspaceState::default();
+        assert_eq!(old.reload_revision, replacement.reload_revision);
+        assert!(old.matches_reload(&old_lifetime, old.reload_revision));
+        assert!(!replacement.matches_reload(&old_lifetime, old.reload_revision));
     }
 
     #[test]

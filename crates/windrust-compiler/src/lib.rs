@@ -4467,6 +4467,28 @@ mod tests {
     }
 
     #[test]
+    fn compact_boolean_properties_do_not_hide_explicit_invalid_candidates() {
+        let source = "{loaded:!0,ok:!1} flex";
+        let id = SourceId::new("src/app.js");
+        let mut compiler = Compiler::new(CompilerConfig::new());
+        compiler.update_source(SourceInput::new(id.clone(), source)).unwrap();
+        let output = compiler.build();
+        assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+        assert!(output.css().contains(".flex{"));
+
+        compiler
+            .update_source_with_candidates(
+                SourceInput::new(id, source),
+                [CandidateInput::new("loaded:!0", Span::new(1, 10).unwrap())],
+            )
+            .unwrap();
+        let output = compiler.build();
+        assert!(output.diagnostics().iter().any(|diagnostic| {
+            diagnostic.code().as_str() == "syntax.unexpected-trailing-characters"
+        }));
+    }
+
+    #[test]
     fn host_extractors_cannot_invent_candidate_spans() {
         let mut compiler = Compiler::new(CompilerConfig::new());
         let result = compiler.update_source_with_candidates(

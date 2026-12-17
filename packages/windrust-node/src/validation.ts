@@ -39,12 +39,19 @@ function nullableText(value: unknown): boolean {
 }
 
 export function validateCandidateInputs(
-  candidates: unknown, content: string
+  candidates: unknown, content: string, operation: "update" | "extract" = "update"
 ): asserts candidates is readonly CandidateInput[] {
   if (!Array.isArray(candidates)) throw new TypeError("candidate inputs must be an array");
-  if (candidates.length > 100_000) throw new RangeError("source update exceeds 100000 candidates");
+  if (operation === "update" && candidates.length > 100_000) {
+    throw new RangeError("source update exceeds 100000 candidates");
+  }
   if (candidates.length === 0) return;
-  const byteLength = new TextEncoder().encode(content).length;
+  let byteLength = 0;
+  for (let index = 0; index < content.length; index++) {
+    const codePoint = content.codePointAt(index)!;
+    byteLength += codePoint <= 127 ? 1 : codePoint <= 2047 ? 2 : codePoint <= 65535 ? 3 : 4;
+    if (codePoint > 65535) index++;
+  }
   for (const candidate of candidates) {
     if (!isRecord(candidate)) throw new TypeError("invalid candidate input");
     const unexpectedKey = Object.keys(candidate).find(key => !CANDIDATE_KEYS.has(key));
@@ -61,13 +68,46 @@ export function validateCandidateInputs(
   }
 }
 
+export function isArrayBuffer(value: unknown): value is ArrayBuffer {
+  if (typeof ArrayBuffer === "undefined") return false;
+  const getter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")?.get;
+  try {
+    if (!getter) return false;
+    Reflect.apply(getter, value, []);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isWasmModule(value: unknown): boolean {
+  try {
+    if (typeof WebAssembly === "undefined" || typeof WebAssembly.Module?.exports !== "function") return false;
+    WebAssembly.Module.exports(value as WebAssembly.Module);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isRegExp(value: unknown): boolean {
+  if (value === RegExp.prototype) return false;
+  const getter = Object.getOwnPropertyDescriptor(RegExp.prototype, "source")?.get;
+  try {
+    if (!getter) return false;
+    Reflect.apply(getter, value, []);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function validModuleSource(value: unknown): boolean {
   return typeof value === "string"
     || (typeof URL !== "undefined" && value instanceof URL)
     || (typeof ArrayBuffer !== "undefined"
-      && (value instanceof ArrayBuffer || ArrayBuffer.isView(value)))
-    || (typeof WebAssembly !== "undefined" && typeof WebAssembly.Module === "function"
-      && value instanceof WebAssembly.Module)
+      && (isArrayBuffer(value) || ArrayBuffer.isView(value)))
+    || isWasmModule(value)
     || (typeof Request !== "undefined" && value instanceof Request)
     || (typeof Response !== "undefined" && value instanceof Response);
 }
@@ -107,7 +147,7 @@ export function validateCompilerOptions(
   if (options.virtualModuleId !== undefined && typeof options.virtualModuleId !== "string") {
     throw new TypeError("Vite virtualModuleId must be a string");
   }
-  if (options.include !== undefined && !arrayOf(options.include, item => item instanceof RegExp)) {
+  if (options.include !== undefined && !arrayOf(options.include, isRegExp)) {
     throw new TypeError("Vite include must be an array of regular expressions");
   }
   if (options.specifier !== undefined && typeof options.specifier !== "string") {
@@ -206,7 +246,7 @@ export function parseIntrospection<T>(
     catch (error) { throw new SyntaxError("native compiler returned invalid introspection JSON", { cause: error }); }
   }
   if (!validShape(result) || (expectedCandidate !== undefined
-    && (!isRecord(result) || result.candidate !== expectedCandidate))) {
+    && (!isRecord(result) || result.candidate !== expectedCandidate.replace(/[\uD800-\uDFFF]/gu, "\uFFFD")))) {
     throw new TypeError("native compiler returned an invalid introspection result");
   }
   return result;

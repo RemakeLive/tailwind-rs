@@ -213,7 +213,7 @@ export class Compiler {
       throw new Error("native compiler does not expose candidate extraction");
     }
     const candidates = native.extractCandidates(content, path);
-    validateCandidateInputs(candidates, content);
+    validateCandidateInputs(candidates, content, "extract");
     return candidates.map(candidate => ({
       raw: candidate.raw,
       start: candidate.start,

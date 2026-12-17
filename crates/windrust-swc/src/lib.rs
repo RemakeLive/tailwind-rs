@@ -10,8 +10,8 @@
 mod vue;
 
 pub use vue::{
-    extract_vue_setup, vue_class_literal_ranges, VueClassExtractionError, VueClassSource,
-    VueSetupExtraction,
+    extract_vue_setup, extract_vue_setup_with_kind, vue_class_literal_ranges,
+    VueClassExtractionError, VueClassSource, VueSetupExtraction,
 };
 
 use std::{
@@ -269,13 +269,21 @@ fn preflight<'a>(
     {
         return Ok(());
     }
-    let mut stack: Vec<(u8, usize)> = Vec::new();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DelimiterContext {
+        Expression,
+        ControlHeader,
+        ControlBlock,
+    }
+    let mut stack: Vec<(u8, usize, DelimiterContext)> = Vec::new();
     let mut jsx_parents: Vec<usize> = Vec::new();
     let mut jsx_tags: Vec<(bool, usize)> = Vec::new();
     let jsx = matches!(source_kind, SourceKind::Jsx | SourceKind::Tsx);
     let mut operators = 0usize;
     let mut expression_end = false;
     let mut member_name = false;
+    let mut control_header_pending = false;
+    let mut control_block_depth = None;
     while let Some(token) = lexer.next() {
         let Some(start) = token.span.lo.0.checked_sub(base.0).map(|value| value as usize) else {
             continue;
@@ -324,6 +332,23 @@ fn preflight<'a>(
             }
             continue;
         }
+        if token.had_line_break
+            && expression_end
+            && !after_member
+            && starts_independent_statement(text)
+        {
+            operators = 0;
+            expression_end = false;
+        }
+        let awaiting_control_header = std::mem::take(&mut control_header_pending);
+        if awaiting_control_header && text == "await" {
+            control_header_pending = true;
+            expression_end = false;
+            continue;
+        }
+        let control_header = awaiting_control_header && text == "(";
+        let control_block =
+            control_block_depth.take().is_some_and(|depth| text == "{" && depth == stack.len());
         let opener = match text {
             "(" => Some(b')'),
             "[" => Some(b']'),
@@ -341,17 +366,27 @@ fn preflight<'a>(
             if stack.len() >= LIMIT {
                 return Err(ExtractionError::nesting_limit(start));
             }
-            stack.push((close, operators));
+            let context = if control_header {
+                DelimiterContext::ControlHeader
+            } else if control_block {
+                DelimiterContext::ControlBlock
+            } else {
+                DelimiterContext::Expression
+            };
+            stack.push((close, operators, context));
             operators = 0;
             expression_end = false;
             continue;
         }
         if matches!(text, ")" | "]" | "}") {
-            if let Some((close, outer)) = stack.last().copied() {
+            if let Some((close, outer, context)) = stack.last().copied() {
                 if text.as_bytes()[0] == close || (text == "}" && close == b'`') {
                     stack.pop();
-                    operators = outer;
-                    expression_end = true;
+                    operators = if context == DelimiterContext::ControlBlock { 0 } else { outer };
+                    expression_end = context != DelimiterContext::ControlBlock;
+                    if context == DelimiterContext::ControlHeader {
+                        control_block_depth = Some(stack.len());
+                    }
                     if close == b'`' {
                         let mut cursor = end;
                         let bytes = source.as_bytes();
@@ -364,7 +399,7 @@ fn preflight<'a>(
                                 }
                                 b'$' if bytes.get(cursor + 1) == Some(&b'{') => {
                                     cursor += 2;
-                                    stack.push((b'`', operators));
+                                    stack.push((b'`', operators, DelimiterContext::Expression));
                                     operators = 0;
                                     expression_end = false;
                                     break;
@@ -392,51 +427,55 @@ fn preflight<'a>(
         {
             operators = 0;
             expression_end = false;
-        } else if matches!(
-            text,
-            "." | "?."
-                | "!"
-                | "~"
-                | "+"
-                | "-"
-                | "++"
-                | "--"
-                | "*"
-                | "/"
-                | "%"
-                | "**"
-                | "&&"
-                | "||"
-                | "??"
-                | "&"
-                | "|"
-                | "^"
-                | "=="
-                | "==="
-                | "!="
-                | "!=="
-                | "<"
-                | ">"
-                | "<="
-                | ">="
-                | "<<"
-                | ">>"
-                | ">>>"
-                | "="
-                | "+="
-                | "-="
-                | "*="
-                | "/="
-                | "?"
-                | "=>"
-                | "in"
-                | "instanceof"
-                | "typeof"
-                | "void"
-                | "delete"
-                | "new"
-                | "await"
-        ) {
+        } else if !after_member
+            && matches!(
+                text,
+                "." | "?."
+                    | "!"
+                    | "~"
+                    | "+"
+                    | "-"
+                    | "++"
+                    | "--"
+                    | "*"
+                    | "/"
+                    | "%"
+                    | "**"
+                    | "&&"
+                    | "||"
+                    | "??"
+                    | "&"
+                    | "|"
+                    | "^"
+                    | "=="
+                    | "==="
+                    | "!="
+                    | "!=="
+                    | "<"
+                    | ">"
+                    | "<="
+                    | ">="
+                    | "<<"
+                    | ">>"
+                    | ">>>"
+                    | "="
+                    | "+="
+                    | "-="
+                    | "*="
+                    | "/="
+                    | "?"
+                    | "=>"
+                    | "in"
+                    | "instanceof"
+                    | "as"
+                    | "satisfies"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "new"
+                    | "await"
+            )
+        {
             operators += 1;
             if operators > LIMIT {
                 return Err(ExtractionError::nesting_limit(start));
@@ -444,11 +483,20 @@ fn preflight<'a>(
             member_name = matches!(text, "." | "?.");
             expression_end = matches!(text, "++" | "--") && expression_end;
         } else {
-            expression_end =
-                !matches!(text, "const" | "let" | "var" | "return" | "throw" | "case" | "else");
+            control_header_pending = !after_member
+                && matches!(text, "if" | "while" | "for" | "switch" | "catch" | "with");
+            expression_end = !control_header_pending
+                && !matches!(text, "const" | "let" | "var" | "return" | "throw" | "case" | "else");
         }
     }
     Ok(())
+}
+
+fn starts_independent_statement(text: &str) -> bool {
+    !matches!(text, "in" | "instanceof" | "as" | "satisfies")
+        && text.chars().next().is_some_and(|character| {
+            character.is_alphanumeric() || matches!(character, '_' | '$' | '\\' | '\'' | '"')
+        })
 }
 
 fn lexer_from(source: &str, source_kind: SourceKind, base: BytePos, offset: usize) -> Lexer<'_> {
@@ -1305,6 +1353,51 @@ mod tests {
             <><span className="flex" /></>
         </main>;"#;
         assert_eq!(raws(mixed, SourceKind::Tsx), ["p-4", "p-2", "flex"]);
+    }
+
+    #[test]
+    fn preflight_resets_at_semicolonless_statements_and_control_blocks() {
+        let assignments = format!("let n = 0\n{}cn('p-4')", "n += 1\n".repeat(65));
+        assert_eq!(raws(&assignments, SourceKind::JavaScript), ["p-4"]);
+
+        let controls = format!("{}cn('p-4')", "if(flag){}".repeat(66));
+        assert_eq!(raws(&controls, SourceKind::JavaScript), ["p-4"]);
+        for keyword in ["while", "for", "switch", "catch", "with"] {
+            let source = match keyword {
+                "for" => format!("{}cn('p-4')", "for(;flag;){}".repeat(66)),
+                "catch" => format!("{}cn('p-4')", "try{}catch(error){}".repeat(66)),
+                _ => format!("{}cn('p-4')", format!("{keyword}(flag){{}}").repeat(66)),
+            };
+            assert_eq!(raws(&source, SourceKind::JavaScript), ["p-4"], "{keyword}");
+        }
+        let asynchronous = format!(
+            "async function f() {{{}cn('p-4')}}",
+            "for await (const x of xs) {}".repeat(66)
+        );
+        assert_eq!(raws(&asynchronous, SourceKind::JavaScript), ["p-4"]);
+    }
+
+    #[test]
+    fn preflight_preserves_limits_across_expression_continuations() {
+        for source in [
+            format!("const x = object{};", "\n.value".repeat(80)),
+            format!("const x = functionCall{};", "\n()".repeat(80)),
+            format!("const x = value{};", "\nin value".repeat(80)),
+            format!("if (value{}) {{}}", "+value".repeat(80)),
+            format!("const x = object{}\n`tag`{};", ".value".repeat(40), ".value".repeat(40)),
+        ] {
+            assert_eq!(
+                extract(&source, SourceKind::JavaScript).unwrap_err().kind(),
+                &super::ExtractionErrorKind::NestingLimit
+            );
+        }
+        for operator in ["as", "satisfies"] {
+            let source = format!("const x = value{};", format!("\n{operator}\nnumber").repeat(80));
+            assert_eq!(
+                extract(&source, SourceKind::TypeScript).unwrap_err().kind(),
+                &super::ExtractionErrorKind::NestingLimit
+            );
+        }
     }
 
     #[test]

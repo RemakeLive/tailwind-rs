@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { runInNewContext } from "node:vm";
 
 import { createBundledWasmCompiler, createWasmCompiler, createWasmCompilerAdapter } from "../dist/index.js";
 
@@ -61,6 +62,34 @@ test("bundled initialization snapshots byte views and compares their contents", 
   one.free();
   two.free();
   equal.free();
+});
+
+test("initialization snapshots foreign buffers and mutable URLs", async (t) => {
+  const root = isolatedPackage(t);
+  const bindingPath = join(root, "dist", "bindings", "windrust_wasm.js");
+  writeFileSync(bindingPath, stubBindings);
+  const api = await import(pathToFileURL(join(root, "dist", "index.js")).href);
+  const bindings = await import(pathToFileURL(bindingPath).href);
+  const foreign = runInNewContext("new Uint8Array([1,2,3]).buffer");
+  const pending = api.createBundledWasmCompiler({ moduleSource: foreign });
+  new Uint8Array(foreign).fill(9);
+  const compiler = await pending;
+  assert.deepEqual([...bindings.calls[0].module_or_path], [1, 2, 3]);
+  compiler.free();
+
+  const secondRoot = isolatedPackage(t);
+  const secondBinding = join(secondRoot, "dist", "bindings", "windrust_wasm.js");
+  writeFileSync(secondBinding, stubBindings);
+  const otherWasm = join(secondRoot, "dist", "bindings", "other.wasm");
+  writeFileSync(otherWasm, new Uint8Array([9, 9]));
+  const secondApi = await import(pathToFileURL(join(secondRoot, "dist", "index.js")).href);
+  const secondBindings = await import(pathToFileURL(secondBinding).href);
+  const url = pathToFileURL(join(secondRoot, "dist", "bindings", "windrust_wasm_bg.wasm"));
+  const secondPending = secondApi.createBundledWasmCompiler({ moduleSource: url });
+  url.pathname = pathToFileURL(otherWasm).pathname;
+  const secondCompiler = await secondPending;
+  assert.deepEqual([...secondBindings.calls[0].module_or_path], [0, 97, 115, 109, 1, 0, 0, 0]);
+  secondCompiler.free();
 });
 
 test("implicit and explicit default URLs share initialization and failures reset identity", async (t) => {
@@ -387,6 +416,42 @@ test("WASM facade validates explicit and extracted candidates before updates", (
   assert.throws(() => compiler.updateSource("x", "é flex", "x"), /invalid candidate/);
   assert.throws(() => compiler.extractCandidates("é flex"), /invalid candidate/);
   assert.equal(updates, 2);
+});
+
+test("WASM standalone extraction accepts large results but updates reject them", () => {
+  const candidates = Array(100_001).fill({ raw: "x", start: 0, end: 1 });
+  class FakeCompiler {
+    extractCandidates() { return candidates; }
+    updateSourceWithCandidates() { assert.fail("oversized update reached WASM"); }
+  }
+  const compiler = createWasmCompilerAdapter({ WasmCompiler: FakeCompiler });
+  assert.equal(compiler.extractCandidates("x").length, 100_001);
+  assert.throws(() => compiler.updateSource("x", "x"), /exceeds 100000/);
+  assert.throws(() => compiler.updateSource("x", "x", undefined, candidates), /exceeds 100000/);
+});
+
+test("WASM introspection accepts normalized lone surrogate echoes", () => {
+  class FakeCompiler {
+    updateSourceWithCandidates() {}
+    explain(value) {
+      const candidate = value.replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
+      return { candidate, grammar_version: 2, parsed: null, normalized: candidate, status: "InvalidSyntax",
+        css: null, diagnostics: [], alternatives: [], provenance: [], compatibility: "native", browser_target: "modern" };
+    }
+    validate(value) {
+      return { candidate: value.replace(/[\uD800-\uDFFF]/gu, "\uFFFD"), valid: false,
+        status: "InvalidSyntax", diagnostics: [], alternatives: [] };
+    }
+  }
+  const compiler = createWasmCompilerAdapter({ WasmCompiler: FakeCompiler });
+  for (const value of ["p-😀", "p-\uD800", "p-\uDC00"]) {
+    const expected = value.replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
+    assert.equal(compiler.explain(value).candidate, expected);
+    assert.equal(compiler.validate(value).candidate, expected);
+  }
+  compiler.updateSource("unicode", "😀\uD800", undefined, [{ raw: "\uD800", start: 4, end: 7 }]);
+  assert.throws(() => compiler.updateSource("unicode", "😀\uD800", undefined,
+    [{ raw: "\uD800", start: 4, end: 8 }]), /invalid candidate input/);
 });
 
 test("WASM facade rejects invalid build, stylesheet and introspection output", () => {

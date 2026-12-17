@@ -336,24 +336,48 @@ test("embedded release version check accepts matching manifests and reports stal
   assert.match(staleNpmDependency.stderr, /dependencies\.@windrust\/node is '9\.9\.8', expected '9\.9\.9'/);
 });
 
-test("GitHub release publishing retries asset upload or creates a missing release", (t) => {
+test("GitHub release publishing compares existing assets before uploading missing files", (t) => {
   if (process.platform === "win32") return t.skip("the bash harness uses POSIX paths");
   const bash = spawnSync("bash", ["--version"], { encoding: "utf8" });
   if (bash.error || bash.status !== 0) return t.skip("bash is unavailable");
   const script = workflowRunBlock("Publish verified GitHub release");
   assert.match(script, /^set -euo pipefail$/m);
-  assert.match(script, /gh release upload .*--clobber/);
+  assert.doesNotMatch(script, /--clobber/);
 
-  for (const exists of [true, false]) {
+  for (const scenario of [
+    { name: "new", exists: false, assets: [], status: 0, create: true },
+    { name: "complete", exists: true, assets: ["a.tgz", "b.tgz", "SHA256SUMS.txt"], status: 0 },
+    { name: "partial", exists: true, assets: ["a.tgz"], status: 0, upload: true },
+    { name: "conflict after missing", exists: true, assets: ["b.tgz"], status: 1, conflict: true },
+    { name: "download failure after missing", exists: true, assets: ["b.tgz"], status: 1, fail: true }
+  ]) {
     const directory = commandFixture(t);
     writeFileSync(join(directory, "a.tgz"), "artifact");
+    writeFileSync(join(directory, "b.tgz"), "second artifact");
     writeFileSync(join(directory, "SHA256SUMS.txt"), "checksums");
+    const remote = join(directory, "remote");
+    mkdirSync(remote);
+    writeFileSync(join(remote, "a.tgz"), "artifact");
+    writeFileSync(join(remote, "b.tgz"), scenario.conflict ? "different" : "second artifact");
+    writeFileSync(join(remote, "SHA256SUMS.txt"), "checksums");
     const log = join(directory, "gh.log");
     const harness = `
 gh() {
   printf '%s\\n' "$*" >> "$TEST_GH_LOG"
   if [[ "$1" == release && "$2" == view ]]; then
-    [[ "$TEST_RELEASE_EXISTS" == 1 ]]
+    [[ "$TEST_RELEASE_EXISTS" == 1 ]] || return 1
+    printf '%s\\n' "$TEST_ASSETS"
+  elif [[ "$1" == release && "$2" == download ]]; then
+    [[ "$TEST_DOWNLOAD_FAIL" == 0 ]] || return 1
+    local pattern="" dir=""
+    while (($#)); do
+      case "$1" in
+        --pattern) pattern="$2"; shift 2 ;;
+        --dir) dir="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    cp -- "$TEST_REMOTE/$pattern" "$dir/$pattern"
   fi
 }
 ${script}
@@ -366,15 +390,18 @@ ${script}
         GITHUB_REF_NAME: "v9.9.9",
         GITHUB_REPOSITORY: "owner/windrust",
         TEST_GH_LOG: log,
-        TEST_RELEASE_EXISTS: exists ? "1" : "0"
+        TEST_RELEASE_EXISTS: scenario.exists ? "1" : "0",
+        TEST_ASSETS: scenario.assets.join("\n"),
+        TEST_REMOTE: remote,
+        TEST_DOWNLOAD_FAIL: scenario.fail ? "1" : "0"
       }
     });
-    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.status, scenario.status, `${scenario.name}: ${result.stderr}`);
     const calls = readFileSync(log, "utf8");
     assert.match(calls, /release view v9\.9\.9 --repo owner\/windrust/);
-    assert.equal(calls.includes("release upload v9.9.9"), exists, calls);
-    assert.equal(calls.includes("release create v9.9.9"), !exists, calls);
-    if (exists) assert.match(calls, /--clobber -- \.\/a\.tgz SHA256SUMS\.txt/);
+    assert.equal(calls.includes("release upload v9.9.9"), !!scenario.upload, calls);
+    assert.equal(calls.includes("release create v9.9.9"), !!scenario.create, calls);
+    if (scenario.upload) assert.match(calls, /release upload .* -- \.\/b\.tgz SHA256SUMS\.txt/);
   }
 });
 

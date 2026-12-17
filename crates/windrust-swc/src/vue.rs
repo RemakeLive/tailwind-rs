@@ -69,9 +69,20 @@ pub fn extract_vue_setup<'s, 'b>(
     script: &'s str,
     template_bindings: impl IntoIterator<Item = &'b str>,
 ) -> Result<VueSetupExtraction<'s>, VueClassExtractionError> {
-    let (program, base) = parse_program(script, SourceKind::TypeScript)
+    extract_vue_setup_with_kind(script, template_bindings, SourceKind::TypeScript)
+}
+
+/// Parses a Vue setup script using its declared source kind.
+/// TypeScript falls back to TSX on parse errors.
+pub fn extract_vue_setup_with_kind<'s, 'b>(
+    script: &'s str,
+    template_bindings: impl IntoIterator<Item = &'b str>,
+    kind: SourceKind,
+) -> Result<VueSetupExtraction<'s>, VueClassExtractionError> {
+    let (program, base) = parse_program(script, kind)
         .or_else(|error| {
-            if error.kind() == &crate::ExtractionErrorKind::Parse {
+            if kind == SourceKind::TypeScript && error.kind() == &crate::ExtractionErrorKind::Parse
+            {
                 parse_program(script, SourceKind::Tsx)
             } else {
                 Err(error)
@@ -156,6 +167,9 @@ struct VueImports {
 impl VueImports {
     fn collect(program: &Program) -> Self {
         let mut imports = Self::default();
+        for statement in top_level_statements(program) {
+            collect_local_declarations(std::slice::from_ref(statement), &mut imports.blocked);
+        }
         let Program::Module(module) = program else { return imports };
         for item in &module.body {
             let ModuleItem::ModuleDecl(ModuleDecl::Import(import)) = item else { continue };
@@ -211,7 +225,7 @@ fn is_vue_helper(name: &str) -> bool {
     )
 }
 
-impl Resolver<'_> {
+impl<'s> Resolver<'s> {
     fn vue_helper<'a>(&'a self, call: &'a CallExpr) -> Option<&'a str> {
         let Callee::Expr(callee) = &call.callee else { return None };
         match callee.as_ref() {
@@ -353,6 +367,7 @@ impl Resolver<'_> {
             return;
         }
         *best_depth = depth;
+        let caller = std::mem::take(&mut self.local_scopes);
         match (binding, usage) {
             (Binding::Value(value), Usage::Value) => self.visit(value, depth, true),
             (Binding::Value(value), Usage::Call) => self.visit_callable(value, depth, true),
@@ -364,6 +379,7 @@ impl Resolver<'_> {
             }
             _ => {}
         }
+        self.local_scopes = caller;
     }
 
     fn visit_property(&mut self, value: &Expr, name: &str, depth: usize, from_script: bool) {
@@ -400,9 +416,16 @@ impl Resolver<'_> {
                     Some("ref" | "shallowRef") if name == "value" => {
                         self.visit(&argument.expr, depth + 1, from_script)
                     }
-                    Some(
-                        "reactive" | "shallowReactive" | "readonly" | "shallowReadonly" | "unref",
-                    ) => self.visit_property(&argument.expr, name, depth + 1, from_script),
+                    Some("unref") => {
+                        if let Some(inner) = self.ref_inner(&argument.expr, depth + 1) {
+                            self.visit_property(inner, name, depth + 1, from_script);
+                        } else {
+                            self.visit_property(&argument.expr, name, depth + 1, from_script);
+                        }
+                    }
+                    Some("reactive" | "shallowReactive" | "readonly" | "shallowReadonly") => {
+                        self.visit_property(&argument.expr, name, depth + 1, from_script)
+                    }
                     _ => {}
                 }
             }
@@ -425,13 +448,39 @@ impl Resolver<'_> {
         }
     }
 
+    fn ref_inner<'a>(&self, value: &'a Expr, depth: usize) -> Option<&'a Expr>
+    where
+        's: 'a,
+    {
+        if depth >= MAX_STATIC_DEPTH {
+            return None;
+        }
+        match value {
+            Expr::Ident(identifier) if !self.is_local(identifier.sym.as_ref()) => {
+                match self.declarations.get(identifier.sym.as_ref()).copied()? {
+                    Binding::Value(value) => self.ref_inner(value, depth + 1),
+                    Binding::Function(_) => None,
+                }
+            }
+            Expr::Paren(value) => self.ref_inner(&value.expr, depth + 1),
+            Expr::TsAs(value) => self.ref_inner(&value.expr, depth + 1),
+            Expr::TsNonNull(value) => self.ref_inner(&value.expr, depth + 1),
+            Expr::TsSatisfies(value) => self.ref_inner(&value.expr, depth + 1),
+            Expr::TsConstAssertion(value) => self.ref_inner(&value.expr, depth + 1),
+            Expr::Call(call) if matches!(self.vue_helper(call), Some("ref" | "shallowRef")) => {
+                call.args.first().filter(|arg| arg.spread.is_none()).map(|arg| arg.expr.as_ref())
+            }
+            _ => None,
+        }
+    }
+
     fn visit_to_ref(&mut self, call: &CallExpr, depth: usize, from_script: bool) {
         if depth >= MAX_STATIC_DEPTH {
             return;
         }
         let Some(argument) = call.args.first().filter(|arg| arg.spread.is_none()) else { return };
         if call.args.len() == 1 {
-            self.visit(&argument.expr, depth + 1, from_script);
+            self.visit_to_ref_value(&argument.expr, depth + 1, from_script);
         } else if let Some(key) =
             call.args.get(1).filter(|arg| arg.spread.is_none()).and_then(|arg| {
                 match arg.expr.as_ref() {
@@ -441,6 +490,29 @@ impl Resolver<'_> {
             })
         {
             self.visit_property(&argument.expr, key, depth + 1, from_script);
+        }
+    }
+
+    fn visit_to_ref_value(&mut self, value: &Expr, depth: usize, from_script: bool) {
+        if depth >= MAX_STATIC_DEPTH {
+            return;
+        }
+        match value {
+            Expr::Paren(value) => self.visit_to_ref_value(&value.expr, depth + 1, from_script),
+            Expr::TsAs(value) => self.visit_to_ref_value(&value.expr, depth + 1, from_script),
+            Expr::TsNonNull(value) => self.visit_to_ref_value(&value.expr, depth + 1, from_script),
+            Expr::TsSatisfies(value) => {
+                self.visit_to_ref_value(&value.expr, depth + 1, from_script)
+            }
+            Expr::TsConstAssertion(value) => {
+                self.visit_to_ref_value(&value.expr, depth + 1, from_script)
+            }
+            Expr::Arrow(_) | Expr::Fn(_) => self.visit_callable(value, depth + 1, from_script),
+            Expr::Ident(identifier) => {
+                self.resolve(identifier.sym.as_ref(), Usage::Call, depth + 1);
+                self.resolve(identifier.sym.as_ref(), Usage::Value, depth + 1);
+            }
+            _ => self.visit(value, depth + 1, from_script),
         }
     }
 
@@ -493,6 +565,9 @@ impl Resolver<'_> {
                     Prop::Getter(property) if property_name(&property.key) == Some("get") => {
                         self.visit_function(&property.function, depth + 1, from_script);
                     }
+                    Prop::Shorthand(identifier) if identifier.sym.as_ref() == "get" => {
+                        self.resolve("get", Usage::Call, depth + 1);
+                    }
                     _ => {}
                 }
             }
@@ -525,7 +600,6 @@ impl Resolver<'_> {
         if depth >= MAX_STATIC_DEPTH {
             return;
         }
-        let mut visit = |statement: &Stmt| self.visit_return(statement, depth + 1, from_script);
         match statement {
             Stmt::Return(statement) => {
                 if let Some(value) = &statement.arg {
@@ -533,26 +607,63 @@ impl Resolver<'_> {
                 }
             }
             Stmt::If(statement) => {
-                visit(&statement.cons);
+                self.visit_return(&statement.cons, depth + 1, from_script);
                 if let Some(alternative) = &statement.alt {
-                    visit(alternative);
+                    self.visit_return(alternative, depth + 1, from_script);
                 }
             }
-            Stmt::Block(block) => block.stmts.iter().for_each(visit),
+            Stmt::Block(block) => self.visit_block(&block.stmts, None, depth + 1, from_script),
             Stmt::Switch(statement) => {
-                statement.cases.iter().flat_map(|case| case.cons.iter()).for_each(visit);
+                let mut locals = BTreeSet::new();
+                for case in &statement.cases {
+                    collect_local_declarations(&case.cons, &mut locals);
+                }
+                self.local_scopes.push(locals);
+                for case in &statement.cases {
+                    for statement in &case.cons {
+                        self.visit_return(statement, depth + 1, from_script);
+                    }
+                }
+                self.local_scopes.pop();
             }
             Stmt::Try(statement) => {
-                statement.block.stmts.iter().for_each(&mut visit);
+                self.visit_block(&statement.block.stmts, None, depth + 1, from_script);
                 if let Some(handler) = &statement.handler {
-                    handler.body.stmts.iter().for_each(&mut visit);
+                    self.visit_block(
+                        &handler.body.stmts,
+                        handler.param.as_ref(),
+                        depth + 1,
+                        from_script,
+                    );
                 }
                 if let Some(finalizer) = &statement.finalizer {
-                    finalizer.stmts.iter().for_each(visit);
+                    self.visit_block(&finalizer.stmts, None, depth + 1, from_script);
                 }
             }
             _ => {}
         }
+    }
+
+    fn visit_block(
+        &mut self,
+        statements: &[Stmt],
+        parameter: Option<&Pat>,
+        depth: usize,
+        from_script: bool,
+    ) {
+        if depth >= MAX_STATIC_DEPTH {
+            return;
+        }
+        let mut locals = BTreeSet::new();
+        if let Some(parameter) = parameter {
+            collect_pattern_names(parameter, &mut locals);
+        }
+        collect_local_declarations(statements, &mut locals);
+        self.local_scopes.push(locals);
+        for statement in statements {
+            self.visit_return(statement, depth + 1, from_script);
+        }
+        self.local_scopes.pop();
     }
 
     fn record(&mut self, span: Span, quoted: bool) {
@@ -784,5 +895,56 @@ mod tests {
         .unwrap();
         let values = ranges.iter().map(|range| &script[range.clone()]).collect::<Vec<_>>();
         assert_eq!(values, ["p-4", "grid", "flex", "m-2"]);
+    }
+
+    #[test]
+    fn lexical_scopes_do_not_leak_into_global_initializers() {
+        let script = r#"
+            const styles = ref('p-4');
+            function selected(ref) { return styles; }
+            function blocked() {
+                if (flag) { const ref = other; return ref('p-99'); }
+                try { throw error; } catch ({ref}) { return ref('m-99'); }
+                switch (value) { case 1: const ref = other; return ref('gap-99'); }
+                return styles;
+            }
+        "#;
+        let ranges = vue_class_literal_ranges(script, ["[selected(), blocked()]"]).unwrap();
+        let values = ranges.iter().map(|range| &script[range.clone()]).collect::<Vec<_>>();
+        assert_eq!(values, ["p-4"]);
+        let script = "const {ref} = other; const x = ref('p-99');";
+        assert!(vue_class_literal_ranges(script, ["x"]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unref_properties_and_getter_forms_are_resolved_selectively() {
+        let script = r#"
+            import { ref, shallowRef, unref, toRef, computed } from 'vue';
+            const original = ref({selected: 'p-4', unrelated: 'p-99'});
+            const alias = original;
+            const state = unref(alias);
+            const plain = unref({selected: 'text-sm', unrelated: 'text-lg'});
+            const shallow = shallowRef({selected: 'm-3', unrelated: 'm-99'});
+            const shallowState = unref(shallow);
+            const cycleA = cycleB;
+            const cycleB = cycleA;
+            const cyclicState = unref(cycleA);
+            const get = () => 'grid';
+            const getAlias = get;
+            const classes = computed({get, set: () => 'm-99'});
+            const getter = toRef(() => 'flex');
+            const named = toRef(getAlias);
+            const literal = toRef('gap-2');
+            const wrapped = toRef((() => 'm-2'));
+            const functionGetter = toRef(function() { return 'p-2'; });
+        "#;
+        let ranges = vue_class_literal_ranges(
+            script,
+            ["[state.selected, plain.selected, shallowState.selected, cyclicState.selected, \
+               classes, getter.value, named, literal, wrapped, functionGetter]"],
+        )
+        .unwrap();
+        let values = ranges.iter().map(|range| &script[range.clone()]).collect::<Vec<_>>();
+        assert_eq!(values, ["p-4", "text-sm", "m-3", "grid", "flex", "gap-2", "m-2", "p-2"]);
     }
 }

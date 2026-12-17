@@ -400,14 +400,20 @@ fn extract_keyframes_blocks(css: &str) -> Vec<(String, String)> {
             cursor += 1;
             continue;
         }
-        if depth == 0 && bytes[cursor..].starts_with(b"@keyframes") {
-            let after = cursor + "@keyframes".len();
-            let boundary = bytes.get(after);
-            let is_boundary = boundary.is_none_or(|next| {
-                !(next.is_ascii_alphanumeric() || *next == b'-' || *next == b'_' || *next >= 0x80)
-            });
-            if !is_boundary {
-                cursor += 1;
+        if depth == 0 && byte == b'@' {
+            let after = cursor
+                + 1
+                + bytes[cursor + 1..]
+                    .iter()
+                    .take_while(|next| {
+                        next.is_ascii_alphanumeric()
+                            || **next == b'-'
+                            || **next == b'_'
+                            || **next >= 0x80
+                    })
+                    .count();
+            if !is_keyframes_name(&css[cursor + 1..after]) {
+                cursor = after;
                 continue;
             }
             let name_start = after + css[after..].len() - css[after..].trim_start().len();
@@ -461,15 +467,14 @@ fn extract_keyframes_blocks(css: &str) -> Vec<(String, String)> {
     blocks
 }
 
-/// Collects top-level `@keyframes` blocks from serialized CSS, keeping the first occurrence
-/// of each name.
+/// Collects the last top-level keyframes definition for each rule kind and name.
 fn collect_keyframes(serialized: &str, keyframes: &mut Vec<(String, String)>) {
     for (name, text) in extract_keyframes_blocks(serialized) {
-        // Cascading semantics: a later definition of the same name wins, whether it is an
-        // authored redefinition inside one reference or a later reference in the chain.
-        if let Some((_, existing_text)) =
-            keyframes.iter_mut().find(|(existing, _)| existing == &name)
-        {
+        if let Some((_, existing_text)) = keyframes.iter_mut().find(|(existing, existing_text)| {
+            existing == &name
+                && keyframes_rule_name(existing_text)
+                    .eq_ignore_ascii_case(keyframes_rule_name(&text))
+        }) {
             *existing_text = text;
         } else {
             keyframes.push((name, text));
@@ -477,9 +482,16 @@ fn collect_keyframes(serialized: &str, keyframes: &mut Vec<(String, String)>) {
     }
 }
 
-/// Reports whether serialized CSS already contains a `@keyframes` with this name.
-fn defines_keyframes(css: &str, name: &str) -> bool {
-    extract_keyframes_blocks(css).iter().any(|(existing, _)| existing == name)
+fn keyframes_rule_name(block: &str) -> &str {
+    block.trim_start_matches('@').split(char::is_whitespace).next().unwrap_or_default()
+}
+
+/// Reports whether serialized CSS already contains this kind of keyframes with this name.
+fn defines_keyframes(css: &str, name: &str, text: &str) -> bool {
+    extract_keyframes_blocks(css).iter().any(|(existing, existing_text)| {
+        existing == name
+            && keyframes_rule_name(existing_text).eq_ignore_ascii_case(keyframes_rule_name(text))
+    })
 }
 
 /// Transforms explicit `@apply` directives using the active compiler configuration.
@@ -760,7 +772,7 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
         };
     }
     for (name, keyframes_text) in reference_keyframes {
-        if !defines_keyframes(&css, &name) {
+        if !defines_keyframes(&css, &name, &keyframes_text) {
             let separator = if mode == CssSerializationMode::Pretty { "\n" } else { "" };
             css.push_str(separator);
             css.push_str(&keyframes_text);
@@ -1480,9 +1492,14 @@ fn is_keyframes_at_rule(prelude: &str) -> bool {
         .trim_start_matches('@')
         .split(|character: char| character.is_whitespace() || character == '(')
         .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    matches!(name.as_str(), "keyframes" | "-webkit-keyframes" | "-moz-keyframes")
+        .unwrap_or_default();
+    is_keyframes_name(name)
+}
+
+fn is_keyframes_name(name: &str) -> bool {
+    ["keyframes", "-webkit-keyframes", "-moz-keyframes"]
+        .iter()
+        .any(|expected| name.eq_ignore_ascii_case(expected))
 }
 
 fn validate_css_tokens(content: &str) -> Result<(), ParseFailure> {
@@ -1813,11 +1830,7 @@ fn valid_declaration_property(property: &str) -> bool {
 fn count_rule_declarations(rules: &[CssRule]) -> usize {
     rules
         .iter()
-        .filter(|rule| {
-            !rule
-                .at_rule_name()
-                .is_some_and(|name| name.to_ascii_lowercase().ends_with("keyframes"))
-        })
+        .filter(|rule| !rule.at_rule_name().is_some_and(is_keyframes_name))
         .map(|rule| {
             rule.declarations().map_or(0, <[_]>::len)
                 + rule.children().map_or(0, count_rule_declarations)
@@ -2004,7 +2017,7 @@ fn push_rules_dropping_keyframes(
 /// only duplicate output. At-rule children are rebuilt without their keyframes descendants,
 /// mirroring the keyframes exclusion in expansion-size accounting.
 fn drop_keyframes_rule(rule: CssRule) -> Option<CssRule> {
-    if rule.at_rule_name().is_some_and(|name| name.to_ascii_lowercase().ends_with("keyframes")) {
+    if rule.at_rule_name().is_some_and(is_keyframes_name) {
         return None;
     }
     Some(rule.filter_map_children(drop_keyframes_rule))
@@ -2642,6 +2655,43 @@ mod tests {
         assert_eq!(output.diagnostics().len(), 0, "{:?}", output.diagnostics());
         let css = output.css();
         assert!(css.contains("@keyframes spin"), "{css}");
+    }
+
+    #[test]
+    fn keyframes_matching_is_exact_case_insensitive_and_vendor_aware() {
+        use windrust_css_ir::{CssDeclaration, CssRule, OrderKey};
+
+        let css = "@KEYFRAMES a{to{opacity:1}}@-WEBKIT-KEYFRAMES b{to{opacity:1}}\
+                   @-moz-keyframes c{to{opacity:1}}@notkeyframes d{to{opacity:1}}";
+        let blocks = super::extract_keyframes_blocks(css);
+        assert_eq!(
+            blocks.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+        let style =
+            CssRule::style(OrderKey::default(), ".x", vec![CssDeclaration::new("color", "red")]);
+        for name in ["KEYFRAMES", "-WEBKIT-keyframes", "-Moz-Keyframes"] {
+            let rule = CssRule::at_rule(OrderKey::default(), name, "x", vec![style.clone()]);
+            assert_eq!(super::count_rule_declarations(std::slice::from_ref(&rule)), 0);
+            assert!(super::drop_keyframes_rule(rule).is_none());
+        }
+        let rule = CssRule::at_rule(OrderKey::default(), "notkeyframes", "x", vec![style]);
+        assert_eq!(super::count_rule_declarations(std::slice::from_ref(&rule)), 1);
+        assert!(super::drop_keyframes_rule(rule).is_some());
+    }
+
+    #[test]
+    fn references_preserve_uppercase_and_vendor_keyframes() {
+        let output = transform_with_references(
+            ".x { @apply spinner; }",
+            &[".spinner { @apply animate-spin; } @KEYFRAMES spin { to { opacity: 1; } } \
+               @-WEBKIT-keyframes spin { to { opacity: 0; } } \
+               @-moz-keyframes spin { to { opacity: 0; } }"],
+        );
+        let css = output.css().to_ascii_lowercase();
+        assert!(css.contains("@keyframes spin"), "{css}");
+        assert!(css.contains("@-webkit-keyframes spin"), "{css}");
+        assert!(css.contains("@-moz-keyframes spin"), "{css}");
     }
 
     #[test]
