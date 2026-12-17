@@ -11,7 +11,8 @@ use std::{error::Error, fmt};
 
 use cssparser::{Parser, ParserInput};
 use windrust_compiler::{
-    composable_custom_property_reset_rule_with_contain, ApplyCandidate, Compiler, CompositionInput,
+    composable_custom_property_reset_rule_with_contain, composable_custom_property_reset_style,
+    ApplyCandidate, Compiler, CompositionInput,
 };
 use windrust_css_ir::{CssDeclaration, CssDocument, CssRule, CssSerializationMode, OrderKey};
 use windrust_diagnostics::{Diagnostic, DiagnosticCode};
@@ -709,7 +710,13 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
         || transformer.uses_contain_custom_properties
         || transformer.uses_reverse_custom_properties
     {
-        let reset_rule = composable_custom_property_reset_rule_with_contain(
+        let layerless = transformer.compiler.config().layerless_reset();
+        let reset = if layerless {
+            composable_custom_property_reset_style
+        } else {
+            composable_custom_property_reset_rule_with_contain
+        };
+        let reset_rule = reset(
             transformer.uses_filter_custom_properties,
             transformer.uses_transform_custom_properties,
             transformer.uses_ring_custom_properties,
@@ -723,12 +730,27 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
         let mut reset_document = CssDocument::new();
         reset_document.push(reset_rule);
         let separator = if mode == CssSerializationMode::Pretty { "\n" } else { "" };
-        let prefix_len = leading_charset_prefix_len(&css);
-        let (charset_prefix, stylesheet_body) = css.split_at(prefix_len);
-        css = format!(
-            "{charset_prefix}@layer utilitycss-reset;{separator}{stylesheet_body}{separator}{}",
-            reset_document.to_css(mode)
-        );
+        if let Some(scope) = &scope {
+            reset_document = reset_document.scoped(scope);
+        }
+        let reset = reset_document.to_css(mode);
+        if layerless {
+            // Keep leading statements (including imports and namespaces) before the first rule.
+            let prefix_len = document
+                .iter()
+                .take_while(|node| matches!(node, Node::Statement(_)))
+                .filter_map(|node| match node {
+                    Node::Statement(raw) => Some(canonical_statement(raw, mode, 0)),
+                    _ => None,
+                })
+                .filter(|text| !text.is_empty())
+                .map(|text| text.len() + separator.len())
+                .sum::<usize>();
+            css.insert_str(prefix_len.min(css.len()), &format!("{reset}{separator}"));
+        } else {
+            let (charset_prefix, stylesheet_body) = css.split_at(leading_charset_prefix_len(&css));
+            css = format!("{charset_prefix}@layer utilitycss-reset;{separator}{stylesheet_body}{separator}{reset}");
+        }
     }
     if had_bom {
         css = if let Some(rest) = css.strip_prefix("   ") {
@@ -3364,6 +3386,46 @@ mod tests {
         assert!(output.uses_composable_reset());
         assert!(output.css().contains("--tw-space-x-reverse:0;"));
         assert!(output.css().contains("--tw-divide-y-reverse:0;"));
+    }
+
+    #[test]
+    fn scoped_apply_resets_stay_inside_the_host_without_a_global_layer() {
+        let mut compiler = Compiler::new(CompilerConfig::new().with_layerless_scope(".host"));
+        let output = transform_stylesheet(
+            &mut compiler,
+            StylesheetInput::new(
+                SourceId::new("styles.css"),
+                ".item { @apply space-x-4 divide-y-2; }",
+            ),
+        );
+        let css = output.css();
+        assert!(output.uses_composable_reset());
+        assert!(css.starts_with(".host *"), "{css}");
+        assert!(css.contains(".host ::before"), "{css}");
+        assert!(css.contains(".host ::after"), "{css}");
+        assert!(css.contains(".host .item"), "{css}");
+        assert!(!css.contains("@layer"), "{css}");
+    }
+
+    #[test]
+    fn scoped_resets_preserve_imports_and_default_layer_precedence() {
+        for config in [
+            CompilerConfig::new().with_scope(".host"),
+            CompilerConfig::new().with_layerless_scope(".host"),
+        ] {
+            let layerless = config.layerless_reset();
+            let mut compiler = Compiler::new(config);
+            let output = transform_stylesheet(
+                &mut compiler,
+                StylesheetInput::new(
+                    SourceId::new("styles.css"),
+                    "@import 'base.css'; .item { @apply translate-x-4; }",
+                ),
+            );
+            let css = output.css();
+            assert!(css.find("@import").unwrap() < css.find(".host *").unwrap(), "{css}");
+            assert_eq!(css.contains("@layer utilitycss-reset"), !layerless, "{css}");
+        }
     }
 
     #[test]

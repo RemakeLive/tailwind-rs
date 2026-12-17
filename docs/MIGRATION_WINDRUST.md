@@ -27,7 +27,7 @@ git remote set-url origin https://github.com/RemakeLive/windrust.git
 git fetch origin
 ```
 
-Update Git dependencies to use the commit containing the package rename. Cargo consumers that
+Pin Git dependencies to the release with `tag = "v0.2.0"`. Cargo consumers that
 use local dependency aliases can keep those aliases while updating the target package names.
 
 ## Rebuild your integration
@@ -44,9 +44,9 @@ native binding and TypeScript packages together. The [Vite guide](./VITE.md) and
 - The language server checks for `windrust.json` first and falls back to `utilitycss.json`.
 - The native preset accepts `utilitycss` as an alias. Compiler metadata reports its canonical
   name, `windrust`.
-- The existing
-  `utilitycss-reset` CSS layer name and capability schema identifier remain stable for consumers
-  that reference generated CSS or parse capability data.
+- The default `utilitycss-reset` layer remains available. Hosts that forbid global layers
+  can use `CompilerConfig::with_layerless_scope` with unlayered stylesheets.
+  The capability schema identifier stays the same.
 
 ## Rust and protocol changes in v0.2.0
 

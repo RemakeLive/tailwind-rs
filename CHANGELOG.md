@@ -46,7 +46,7 @@ versions MAY contain breaking API or grammar changes until 1.0.
 
 - Adopted WindRust as the project name, with the `windrust` CLI and `@windrust/*` packages. See
   the [migration guide](docs/MIGRATION_WINDRUST.md) for the commands and imports to update.
-- Use transport protocol version 2 by default for structured diagnostic severity and help fields.
+- Keep custom-property resets inside scoped stylesheets without creating a global layer.
 
 ### Security
 
