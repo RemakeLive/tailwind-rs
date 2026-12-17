@@ -85,7 +85,9 @@ passed on the command line remain under the caller's control. This policy assume
 under the caller's control while WindRust runs.
 
 The CLI reads at most 64 MiB per source file or authored stylesheet, including referenced stylesheets.
-Each build or watch batch uses the same stylesheet contents for directive discovery and emission.
+Directive discovery and emission share a stylesheet snapshot. Watch mode reuses it for ordinary
+source and config edits, keeps the previous CSS when a stylesheet or its dependencies fail to
+build, and watches newly discovered dependencies so repairing them can trigger a rebuild.
 
 ## Structured configuration
 

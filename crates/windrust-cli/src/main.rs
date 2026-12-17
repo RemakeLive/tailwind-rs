@@ -569,8 +569,9 @@ fn handle_watch_batch(
     options: &Options,
     known: &mut BTreeMap<PathBuf, ()>,
     snapshot: &StylesheetSnapshot,
+    rebuild_stylesheets: bool,
 ) -> Result<bool, CliError> {
-    if events.iter().any(|event| event.paths.iter().any(|path| is_stylesheet(path))) {
+    if rebuild_stylesheets {
         // A stylesheet can change plugins and source directives. Stage a
         // complete replacement and keep the current state through bad edits.
         let rebuilt = (|| {
@@ -634,8 +635,11 @@ fn handle_watch_batch(
     }
 }
 
-fn watch_snapshot(options: &Options) -> Result<Option<StylesheetSnapshot>, CliError> {
-    match StylesheetSnapshot::load(options) {
+fn watch_snapshot(
+    options: &Options,
+    dependencies: &mut BTreeSet<PathBuf>,
+) -> Result<Option<StylesheetSnapshot>, CliError> {
+    match StylesheetSnapshot::load_recording(options, dependencies) {
         Ok(snapshot) => Ok(Some(snapshot)),
         Err(error) if is_recoverable_input_reload(&error) => {
             eprintln!("windrust: stylesheet reload failed: {error}");
@@ -646,21 +650,36 @@ fn watch_snapshot(options: &Options) -> Result<Option<StylesheetSnapshot>, CliEr
 }
 
 fn watch_inputs(options: &Options, snapshot: &StylesheetSnapshot) -> Vec<(PathBuf, bool)> {
-    let mut watch_paths = snapshot.inputs.clone();
-    watch_paths.extend(options.stylesheet_inputs.iter().cloned());
-    watch_paths.extend(snapshot.plugins.iter().cloned());
-    watch_paths.extend(snapshot.referenced.iter().cloned());
-    if let Some(config) = options.config.as_ref() {
-        let config_key = stable_path(config);
-        let already_watched = watch_paths.iter().any(|input| {
-            let input_key = stable_path(input);
-            input_key == config_key || (input.is_dir() && config_key.starts_with(&input_key))
-        });
-        if !already_watched {
-            watch_paths.push(config.clone());
-        }
+    snapshot
+        .inputs
+        .iter()
+        .chain(&options.stylesheet_inputs)
+        .chain(&snapshot.plugins)
+        .chain(&snapshot.referenced)
+        .chain(&options.config)
+        .map(|path| (stable_path(path), path.is_dir()))
+        .collect()
+}
+
+fn matches_watch(key: &Path, watches: &[(PathBuf, bool)]) -> bool {
+    watches.iter().any(|(input, directory)| {
+        key == input
+            || (*directory
+                && key.strip_prefix(input).is_ok_and(|relative| !is_ignored_directory(relative)))
+            // A missing dependency may be created together with its parent tree.
+            || input.starts_with(key)
+    })
+}
+
+fn subscription_root(path: &Path, directory: bool) -> (&Path, RecursiveMode) {
+    if directory && path.is_dir() {
+        return (path, RecursiveMode::Recursive);
     }
-    watch_paths.iter().map(|path| (stable_path(path), path.is_dir())).collect()
+    let parent = path.parent().unwrap_or(path);
+    // A missing dependency can have a high-level ancestor such as the filesystem
+    // root. Follow new directories one level at a time as creation events arrive.
+    let ancestor = parent.ancestors().find(|ancestor| ancestor.is_dir()).unwrap_or(parent);
+    (ancestor, RecursiveMode::NonRecursive)
 }
 
 fn subscribe(
@@ -669,10 +688,8 @@ fn subscribe(
     subscriptions: &mut BTreeMap<PathBuf, RecursiveMode>,
 ) -> Result<(), CliError> {
     for (path, directory) in watches {
-        // Watching a file directly can lose the subscription when an editor
-        // replaces its inode. Watch its parent and filter back to the file.
-        let root = if *directory { path } else { path.parent().unwrap_or(path) };
-        let mode = if *directory { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
+        // Subscribe to a directory that survives removal or replacement of the file.
+        let (root, mode) = subscription_root(path, *directory);
         if subscriptions
             .get(root)
             .is_some_and(|current| *current == mode || *current == RecursiveMode::Recursive)
@@ -716,6 +733,8 @@ fn run_watch(options: Options) -> Result<(), CliError> {
     if sources_valid {
         emit_watch(&mut compiler, &options, &snapshot)?;
     }
+    let mut snapshot = Some(snapshot);
+    let mut rebuild_stylesheets = false;
     loop {
         match receiver.recv_timeout(options.interval) {
             Ok(Ok(event)) => {
@@ -737,36 +756,61 @@ fn run_watch(options: Options) -> Result<(), CliError> {
                             && !path.file_name().is_some_and(|name| {
                                 name.to_string_lossy().starts_with(".windrust-output-")
                             })
-                            && watches.iter().any(|(input, directory)| {
-                                input == &key
-                                    || (*directory
-                                        && key
-                                            .strip_prefix(input)
-                                            .is_ok_and(|relative| !is_ignored_directory(relative)))
-                            })
+                            && matches_watch(&key, &watches)
                     });
                 }
                 events.retain(|event| !event.paths.is_empty());
-                if !events.is_empty() {
-                    let styles_changed = events
-                        .iter()
-                        .flat_map(|event| &event.paths)
-                        .any(|path| is_stylesheet(path));
-                    let Some(snapshot) = watch_snapshot(&options)? else {
-                        continue;
-                    };
-                    let emitted = handle_watch_batch(
-                        &mut compiler,
-                        &events,
-                        &options,
-                        &mut known,
-                        &snapshot,
-                    )?;
-                    if emitted && styles_changed {
-                        let next = watch_inputs(&options, &snapshot);
-                        subscribe(&mut watcher, &next, &mut subscriptions)?;
-                        watches = next;
+                if events.is_empty() {
+                    continue;
+                }
+
+                let styles_changed = events.iter().flat_map(|event| &event.paths).any(|path| {
+                    is_stylesheet(path)
+                        || path.is_dir()
+                        || snapshot.as_ref().is_some_and(|current| {
+                            let key = stable_path(path);
+                            current.referenced.contains(&key)
+                                || current.entries.keys().any(|entry| entry.starts_with(&key))
+                        })
+                });
+                let restricted_paths_changed = snapshot
+                    .as_ref()
+                    .is_some_and(StylesheetSnapshot::resolved_dependencies_changed);
+                if styles_changed || restricted_paths_changed {
+                    snapshot = None;
+                    rebuild_stylesheets = true;
+                }
+                if snapshot.is_none() {
+                    let mut dependencies = BTreeSet::new();
+                    snapshot = watch_snapshot(&options, &mut dependencies)?;
+                    let mut discovered = dependencies
+                        .into_iter()
+                        .map(|path| {
+                            let directory = path.is_dir();
+                            (path, directory)
+                        })
+                        .collect::<Vec<_>>();
+                    if let Some(current) = &snapshot {
+                        discovered.extend(watch_inputs(&options, current));
                     }
+                    subscribe(&mut watcher, &discovered, &mut subscriptions)?;
+                    watches.extend(discovered);
+                    watches.sort_unstable();
+                    watches.dedup();
+                }
+                let Some(current) = &snapshot else { continue };
+                let emitted = handle_watch_batch(
+                    &mut compiler,
+                    &events,
+                    &options,
+                    &mut known,
+                    current,
+                    rebuild_stylesheets,
+                )?;
+                if emitted && rebuild_stylesheets {
+                    rebuild_stylesheets = false;
+                    watches = watch_inputs(&options, current);
+                    subscribe(&mut watcher, &watches, &mut subscriptions)?;
                 }
             }
             Ok(Err(error)) => return Err(CliError::Usage(format!("file watcher error: {error}"))),
@@ -865,10 +909,18 @@ struct StylesheetSnapshot {
     entries: BTreeMap<PathBuf, Vec<PathBuf>>,
     files: BTreeMap<PathBuf, StylesheetFile>,
     referenced: BTreeSet<PathBuf>,
+    restricted_dependencies: BTreeSet<PathBuf>,
 }
 
 impl StylesheetSnapshot {
     fn load(options: &Options) -> Result<Self, CliError> {
+        Self::load_recording(options, &mut BTreeSet::new())
+    }
+
+    fn load_recording(
+        options: &Options,
+        dependencies: &mut BTreeSet<PathBuf>,
+    ) -> Result<Self, CliError> {
         let mut paths = collect_files(&options.inputs, options.output.as_deref())?;
         paths.extend(collect_files(&options.stylesheet_inputs, options.output.as_deref())?);
         paths.sort();
@@ -880,6 +932,7 @@ impl StylesheetSnapshot {
             entries: BTreeMap::new(),
             files: BTreeMap::new(),
             referenced: BTreeSet::new(),
+            restricted_dependencies: BTreeSet::new(),
         };
         for path in paths.into_iter().filter(|path| is_stylesheet(path)) {
             snapshot.load_file(&path)?;
@@ -891,11 +944,18 @@ impl StylesheetSnapshot {
                         &path,
                         "@source",
                         source_path,
+                        dependencies,
                     )?);
                 }
             }
             for plugin in &file.directives.plugins {
-                snapshot.plugins.push(resolve_stylesheet_path(options, &path, "@plugin", plugin)?);
+                snapshot.plugins.push(resolve_stylesheet_path(
+                    options,
+                    &path,
+                    "@plugin",
+                    plugin,
+                    dependencies,
+                )?);
             }
             let mut visited = BTreeSet::new();
             let mut order = Vec::new();
@@ -905,13 +965,23 @@ impl StylesheetSnapshot {
                 &mut vec![path.clone()],
                 &mut visited,
                 &mut order,
+                dependencies,
             )?;
             snapshot.referenced.extend(visited);
             snapshot.entries.insert(path, order);
         }
         snapshot.inputs.sort();
         snapshot.inputs.dedup();
+        if options.project_root.is_some() {
+            snapshot.restricted_dependencies.clone_from(dependencies);
+        }
         Ok(snapshot)
+    }
+
+    fn resolved_dependencies_changed(&self) -> bool {
+        self.restricted_dependencies
+            .iter()
+            .any(|path| fs::canonicalize(path).map_or(true, |resolved| resolved != *path))
     }
 
     fn load_file(&mut self, path: &Path) -> Result<&StylesheetFile, CliError> {
@@ -937,6 +1007,7 @@ impl StylesheetSnapshot {
         visiting: &mut Vec<PathBuf>,
         visited: &mut BTreeSet<PathBuf>,
         order: &mut Vec<PathBuf>,
+        dependencies: &mut BTreeSet<PathBuf>,
     ) -> Result<(), CliError> {
         const MAX_REFERENCE_DEPTH: usize = 32;
         if visiting.len() > MAX_REFERENCE_DEPTH {
@@ -950,7 +1021,8 @@ impl StylesheetSnapshot {
         }
         let references = self.load_file(path)?.directives.references.clone();
         for value in references {
-            let resolved = resolve_stylesheet_path(options, path, "@reference", &value)?;
+            let resolved =
+                resolve_stylesheet_path(options, path, "@reference", &value, dependencies)?;
             let resolved =
                 if options.project_root.is_some() { resolved } else { stable_path(&resolved) };
             if visiting.contains(&resolved) {
@@ -963,7 +1035,7 @@ impl StylesheetSnapshot {
                 continue;
             }
             visiting.push(resolved.clone());
-            self.resolve_references(options, &resolved, visiting, visited, order)?;
+            self.resolve_references(options, &resolved, visiting, visited, order, dependencies)?;
             visiting.pop();
             order.push(resolved);
         }
@@ -988,14 +1060,23 @@ fn resolve_stylesheet_path(
     stylesheet: &Path,
     directive: &str,
     value: &str,
+    dependencies: &mut BTreeSet<PathBuf>,
 ) -> Result<PathBuf, CliError> {
     // Path::join keeps an absolute target absolute.
     let base = stylesheet.parent().unwrap_or_else(|| Path::new("."));
     let path = base.join(value);
     let Some(root) = &options.project_root else {
+        dependencies.insert(stable_path(&path));
         return Ok(path);
     };
     let target = fs::canonicalize(&path).map_err(|source| {
+        if source.kind() == io::ErrorKind::NotFound {
+            let missing = stable_path(&path);
+            if missing.starts_with(root) {
+                // Subscribe to the missing in-root path without allowing it as input.
+                dependencies.insert(missing);
+            }
+        }
         input_error(
             &path,
             io::Error::new(
@@ -1017,6 +1098,7 @@ fn resolve_stylesheet_path(
             ),
         ));
     }
+    dependencies.insert(target.clone());
     Ok(target)
 }
 
@@ -1551,10 +1633,12 @@ mod tests {
         options: &Options,
         known: &mut BTreeMap<PathBuf, ()>,
     ) -> Result<bool, CliError> {
-        let Some(snapshot) = super::watch_snapshot(options)? else {
+        let Some(snapshot) = super::watch_snapshot(options, &mut Default::default())? else {
             return Ok(false);
         };
-        super::handle_watch_batch(compiler, events, options, known, &snapshot)
+        let rebuild_stylesheets =
+            events.iter().flat_map(|event| &event.paths).any(|path| super::is_stylesheet(path));
+        super::handle_watch_batch(compiler, events, options, known, &snapshot, rebuild_stylesheets)
     }
 
     #[test]
@@ -1877,6 +1961,127 @@ mod tests {
         assert_eq!(collect_files(std::slice::from_ref(&root), None).unwrap(), vec![key.clone()]);
         fs::remove_file(&file).unwrap();
         assert_eq!(stable_path(&root.join("target/../page.html")), key);
+    }
+
+    #[test]
+    fn explicit_config_matches_watch_events_inside_an_ignored_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let config = root.join("build/settings.json");
+        fs::create_dir(config.parent().unwrap()).unwrap();
+        fs::write(&config, "{}").unwrap();
+        let mut options = watch_test_options(root, root.join("out.css"));
+        options.config = Some(config.clone());
+
+        let snapshot = StylesheetSnapshot::load(&options).unwrap();
+        let watches = super::watch_inputs(&options, &snapshot);
+        assert!(super::matches_watch(&stable_path(&config), &watches));
+        assert!(!super::matches_watch(&stable_path(&root.join("build/other.json")), &watches));
+    }
+
+    #[test]
+    fn failed_stylesheet_snapshot_tracks_new_dependencies_for_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let project = root.join("project");
+        let entry_dir = project.join("src");
+        fs::create_dir_all(&entry_dir).unwrap();
+        let entry = entry_dir.join("app.css");
+        let output = root.join("out.css");
+        let reference = project.join("shared/recipes.css");
+        let mut options = watch_test_options(root, output.clone());
+        options.inputs.clear();
+        options.stylesheet_inputs.push(entry.clone());
+        options.project_root = Some(stable_path(&project));
+
+        fs::write(&entry, ".button { @apply p-4; }").unwrap();
+        let initial = StylesheetSnapshot::load(&options).unwrap();
+        let mut compiler = super::make_compiler(&options, &initial).unwrap();
+        super::emit_watch(&mut compiler, &options, &initial).unwrap();
+        let last_good = fs::read_to_string(&output).unwrap();
+
+        fs::write(&entry, "@reference \"../shared/recipes.css\"; .button { @apply recipe; }")
+            .unwrap();
+        let mut dependencies = std::collections::BTreeSet::new();
+        assert!(super::watch_snapshot(&options, &mut dependencies).unwrap().is_none());
+        let reference_key = stable_path(&reference);
+        assert!(dependencies.contains(&reference_key));
+        assert_eq!(
+            super::subscription_root(&reference_key, false),
+            (stable_path(&project).as_path(), notify::RecursiveMode::NonRecursive)
+        );
+        assert_eq!(fs::read_to_string(&output).unwrap(), last_good);
+
+        let watches = vec![(reference_key, false)];
+        fs::create_dir(reference.parent().unwrap()).unwrap();
+        assert_eq!(
+            super::subscription_root(&reference, false),
+            (reference.parent().unwrap(), notify::RecursiveMode::NonRecursive)
+        );
+        fs::write(&reference, "@source unquoted;").unwrap();
+        assert!(super::matches_watch(&stable_path(reference.parent().unwrap()), &watches));
+        assert!(super::watch_snapshot(&options, &mut dependencies).unwrap().is_none());
+        assert_eq!(fs::read_to_string(&output).unwrap(), last_good);
+
+        fs::write(&reference, ".recipe { @apply p-8; }").unwrap();
+        assert!(super::matches_watch(&stable_path(&reference), &watches));
+        let repaired = super::watch_snapshot(&options, &mut dependencies).unwrap().unwrap();
+        let event = Event::new(EventKind::Any).add_path(reference);
+        assert!(super::handle_watch_batch(
+            &mut compiler,
+            &[event],
+            &options,
+            &mut BTreeMap::new(),
+            &repaired,
+            true,
+        )
+        .unwrap());
+        assert!(fs::read_to_string(&output).unwrap().contains("padding:2rem"));
+    }
+
+    #[test]
+    fn restricted_watch_does_not_record_a_missing_dependency_outside_the_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let entry = project.join("app.css");
+        fs::write(&entry, r#"@reference "../outside.css";"#).unwrap();
+        let mut options = watch_test_options(temp.path(), temp.path().join("out.css"));
+        options.inputs.clear();
+        options.stylesheet_inputs.push(entry);
+        options.project_root = Some(stable_path(&project));
+
+        let mut dependencies = std::collections::BTreeSet::new();
+        assert!(super::watch_snapshot(&options, &mut dependencies).unwrap().is_none());
+        assert!(dependencies.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restricted_watch_revalidates_a_dependency_replaced_by_a_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let entry = project.join("app.css");
+        let reference = project.join("recipes.css");
+        let outside = temp.path().join("outside.css");
+        fs::write(&entry, r#"@reference "recipes.css";"#).unwrap();
+        fs::write(&reference, ".recipe { @apply flex; }").unwrap();
+        fs::write(&outside, ".recipe { @apply grid; }").unwrap();
+        let mut options = watch_test_options(temp.path(), temp.path().join("out.css"));
+        options.inputs.clear();
+        options.stylesheet_inputs.push(entry);
+        options.project_root = Some(stable_path(&project));
+
+        let snapshot = StylesheetSnapshot::load(&options).unwrap();
+        assert!(!snapshot.resolved_dependencies_changed());
+        fs::remove_file(&reference).unwrap();
+        std::os::unix::fs::symlink(&outside, &reference).unwrap();
+
+        assert!(snapshot.resolved_dependencies_changed());
+        let mut dependencies = std::collections::BTreeSet::new();
+        assert!(super::watch_snapshot(&options, &mut dependencies).unwrap().is_none());
+        assert!(dependencies.is_empty());
     }
 
     #[test]
