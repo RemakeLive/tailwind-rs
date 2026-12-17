@@ -81,6 +81,18 @@ the deterministic extractor. Build directives are compile-time input and are rem
 authored CSS. N-API and WASM stylesheet results expose the parsed plugin/source metadata so host
 adapters can apply the same runtime-independent policy without reimplementing directive parsing.
 
+The CLI trusts stylesheet paths by default, including targets in sibling projects. For a build or
+watch process that consumes a stylesheet from another author, pass `--project-root DIR` to restrict
+`@source`, `@plugin`, and `@reference` targets to existing paths within that directory. The CLI
+checks symlink destinations and nested references against the canonical root. Paths explicitly
+passed on the command line remain under the caller's control. This policy assumes the filesystem is
+under the caller's control while WindRust runs.
+
+The CLI reads at most 64 MiB per source file or authored stylesheet, including referenced stylesheets.
+Directive discovery and emission share a stylesheet snapshot. Watch mode reuses it for ordinary
+source and config edits, keeps the previous CSS when a stylesheet or its dependencies fail to
+build, and watches newly discovered dependencies so repairing them can trigger a rebuild.
+
 ## Structured configuration
 
 A serializable JSON/TOML configuration MAY also exist.

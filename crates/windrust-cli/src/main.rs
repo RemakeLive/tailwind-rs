@@ -3,24 +3,24 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     error::Error,
     fmt, fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::mpsc,
     time::Duration,
 };
 
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use notify::{Config as NotifyConfig, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use walkdir::WalkDir;
 use windrust_compiler::{
-    CompatibilityProfile, Compiler, CompilerConfig, ExplainRequest, SourceInput,
+    CompatibilityProfile, Compiler, CompilerConfig, ExplainRequest, ResolutionStatus, SourceInput,
     COMPOSABLE_RESET_LAYER,
 };
-use windrust_config::ConfigFile;
+use windrust_config::{ConfigError, ConfigFile};
 use windrust_css_ir::CssSerializationMode;
 use windrust_diagnostics::Severity;
 use windrust_extractor::{extract_for_framework, Framework};
@@ -34,6 +34,20 @@ use windrust_swc::{extract as extract_swc, SourceKind as SwcSourceKind};
 
 fn main() {
     if let Err(error) = run(env::args().skip(1)) {
+        if let CliError::Help(help) = &error {
+            match help.print() {
+                Ok(()) => return,
+                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => return,
+                Err(err) => {
+                    eprintln!("windrust: could not write help: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if matches!(&error, CliError::Io { path, source } if path == Path::new("<stdout>") && source.kind() == io::ErrorKind::BrokenPipe)
+        {
+            return;
+        }
         eprintln!("windrust: {error}");
         std::process::exit(1);
     }
@@ -41,6 +55,7 @@ fn main() {
 
 #[derive(Debug)]
 enum CliError {
+    Help(clap::Error),
     Usage(String),
     Io { path: PathBuf, source: io::Error },
     Config(windrust_config::ConfigError),
@@ -52,6 +67,7 @@ enum CliError {
 impl fmt::Display for CliError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Help(error) => error.fmt(formatter),
             Self::Usage(message) => formatter.write_str(message),
             Self::Io { path, source } => write!(formatter, "{}: {source}", path.display()),
             Self::Config(error) => error.fmt(formatter),
@@ -68,6 +84,7 @@ impl Error for CliError {}
 struct Options {
     inputs: Vec<PathBuf>,
     stylesheet_inputs: Vec<PathBuf>,
+    project_root: Option<PathBuf>,
     output: Option<PathBuf>,
     mode: Option<CssSerializationMode>,
     config: Option<PathBuf>,
@@ -107,9 +124,9 @@ struct CandidateArgs {
     /// Read declarative JSON or CSS configuration.
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
-    /// Compatibility profile used for reporting.
-    #[arg(long, default_value = "native")]
-    compatibility: String,
+    /// Report label. Defaults to the active configuration preset. Use custom:<name> for a custom label.
+    #[arg(long, value_parser = CompatibilityProfile::parse)]
+    compatibility: Option<CompatibilityProfile>,
     /// Emit the complete machine-readable result as JSON.
     #[arg(long)]
     json: bool,
@@ -134,7 +151,7 @@ struct CapabilitiesArgs {
     #[arg(long, value_name = "DIR")]
     output_dir: Option<PathBuf>,
     /// Print the expanded LLM reference when no output directory is supplied.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "output_dir")]
     full: bool,
 }
 
@@ -146,6 +163,9 @@ struct CommonArgs {
     /// Add an authored CSS stylesheet to transform with @apply.
     #[arg(long = "stylesheet", value_name = "PATH")]
     stylesheet_flags: Vec<PathBuf>,
+    /// Restrict stylesheet directive targets to this directory.
+    #[arg(long, value_name = "DIR")]
+    project_root: Option<PathBuf>,
     /// Write CSS to a file instead of stdout.
     #[arg(short, long, value_name = "PATH")]
     output: Option<PathBuf>,
@@ -173,8 +193,8 @@ struct WatchArgs {
     /// Run one watch iteration and exit.
     #[arg(long)]
     once: bool,
-    /// Polling interval in milliseconds.
-    #[arg(long, default_value_t = 250, value_name = "N")]
+    /// Polling interval in milliseconds, at least one.
+    #[arg(long, default_value_t = 250, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     interval_ms: u64,
 }
 
@@ -183,100 +203,171 @@ where
     I: IntoIterator,
     I::Item: Into<String>,
 {
-    let mut arguments = arguments.into_iter().map(Into::into).collect::<Vec<_>>();
-    if arguments.first().is_some_and(|argument| argument == "help" || argument == "--help") {
-        print_help();
-        return Ok(());
-    }
-    if matches!(
-        arguments.first().map(String::as_str),
-        Some("explain" | "validate" | "merge" | "capabilities")
-    ) {
-        let cli = Cli::try_parse_from(std::iter::once("windrust".to_owned()).chain(arguments))
-            .map_err(|error| usage(error.to_string()))?;
-        return run_introspection(cli.command);
-    }
-    let watch = arguments.first().is_some_and(|argument| argument == "watch");
-    if watch || arguments.first().is_some_and(|argument| argument == "build") {
-        arguments.remove(0);
-    }
-    let options = parse_options(arguments, watch)?;
-    if options.watch {
-        run_watch(options)
-    } else {
-        run_build(&options)
+    let cli = parse_cli(arguments.into_iter().map(Into::into).collect())?;
+    match cli.command {
+        command @ (Command::Build(_) | Command::Watch(_)) => {
+            let options = parse_options(command)?;
+            if options.watch {
+                run_watch(options)
+            } else {
+                run_build(&options)
+            }
+        }
+        command => run_introspection(command),
     }
 }
 
+// NUL cannot occur in process arguments. Protect single-dash operands without
+// making Clap treat options after the variadic merge class list as values.
+const CLASS_OPERAND_MARKER: char = '\0';
+
+fn parse_cli(mut arguments: Vec<String>) -> Result<Cli, CliError> {
+    match arguments.first().map(String::as_str) {
+        Some("explain" | "validate" | "merge") => {
+            let mut option_value = false;
+            for argument in arguments.iter_mut().skip(1) {
+                if option_value {
+                    option_value = false;
+                    continue;
+                }
+                match argument.as_str() {
+                    "--" => break,
+                    "--config" | "--compatibility" => option_value = true,
+                    "-h" | "-" => {}
+                    value if value.starts_with('-') && !value.starts_with("--") => {
+                        argument.insert(0, CLASS_OPERAND_MARKER);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some("build" | "watch" | "capabilities" | "help" | "--help" | "-h") => {}
+        _ => arguments.insert(0, "build".to_owned()),
+    }
+    Cli::try_parse_from(std::iter::once("windrust".to_owned()).chain(arguments)).map_err(|error| {
+        if error.use_stderr() {
+            usage(error.to_string())
+        } else {
+            CliError::Help(error)
+        }
+    })
+}
+
+fn class_operand(value: &str) -> &str {
+    value.strip_prefix(CLASS_OPERAND_MARKER).unwrap_or(value)
+}
+
+fn stdout_error(source: io::Error) -> CliError {
+    CliError::Io { path: PathBuf::from("<stdout>"), source }
+}
+
 fn run_introspection(command: Command) -> Result<(), CliError> {
+    let mut stdout = io::stdout().lock();
     match command {
         Command::Explain(args) => {
             let compiler = make_introspection_compiler(args.config.as_deref())?;
-            let compatibility = parse_compatibility(&args.compatibility);
-            let result = compiler
-                .explain(ExplainRequest::new(&args.candidate).with_compatibility(compatibility));
+            let compatibility =
+                args.compatibility.unwrap_or_else(|| compiler.config().compatibility_profile());
+            let result = compiler.explain(
+                ExplainRequest::new(class_operand(&args.candidate))
+                    .with_compatibility(compatibility),
+            );
+            let valid = result.status == ResolutionStatus::Valid && result.diagnostics.is_empty();
             if args.json {
-                println!(
+                writeln!(
+                    stdout,
                     "{}",
                     serde_json::to_string_pretty(&result)
                         .map_err(|error| usage(error.to_string()))?
-                );
+                )
+                .map_err(stdout_error)?;
             } else {
-                println!("candidate: {}", result.candidate);
-                println!("status: {:?}", result.status);
-                println!("normalized: {}", result.normalized);
+                writeln!(stdout, "candidate: {}", result.candidate).map_err(stdout_error)?;
+                writeln!(stdout, "status: {:?}", result.status).map_err(stdout_error)?;
+                writeln!(stdout, "normalized: {}", result.normalized).map_err(stdout_error)?;
                 if let Some(css) = result.css {
-                    println!("css: {css}");
+                    writeln!(stdout, "css: {css}").map_err(stdout_error)?;
                 }
                 for diagnostic in result.diagnostics {
-                    println!(
+                    writeln!(
+                        stdout,
                         "{} [{}]: {}",
                         diagnostic.severity, diagnostic.code, diagnostic.message
-                    );
+                    )
+                    .map_err(stdout_error)?;
                     if let Some(help) = diagnostic.help {
-                        println!("  help: {help}");
+                        writeln!(stdout, "  help: {help}").map_err(stdout_error)?;
                     }
                     if let Some(explanation) = diagnostic.explanation {
-                        println!("  explanation: {explanation}");
+                        writeln!(stdout, "  explanation: {explanation}").map_err(stdout_error)?;
                     }
                     for suggestion in diagnostic.suggestions {
-                        println!("  suggestion: {} ({})", suggestion.candidate, suggestion.reason);
+                        writeln!(
+                            stdout,
+                            "  suggestion: {} ({})",
+                            suggestion.candidate, suggestion.reason
+                        )
+                        .map_err(stdout_error)?;
                     }
                 }
                 for provenance in result.provenance {
-                    println!(
+                    writeln!(
+                        stdout,
                         "provenance: {}:{}{}",
                         provenance.kind,
                         provenance.key,
                         provenance.detail.map_or_else(String::new, |detail| format!(" ({detail})"))
-                    );
+                    )
+                    .map_err(stdout_error)?;
                 }
             }
-            Ok(())
+            if valid {
+                Ok(())
+            } else {
+                Err(CliError::Diagnostics)
+            }
         }
         Command::Validate(args) => {
             let compiler = make_introspection_compiler(args.config.as_deref())?;
-            let compatibility = parse_compatibility(&args.compatibility);
-            let result = compiler
-                .validate(ExplainRequest::new(&args.candidate).with_compatibility(compatibility));
+            let compatibility =
+                args.compatibility.unwrap_or_else(|| compiler.config().compatibility_profile());
+            let result = compiler.validate(
+                ExplainRequest::new(class_operand(&args.candidate))
+                    .with_compatibility(compatibility),
+            );
             if args.json {
-                println!(
+                writeln!(
+                    stdout,
                     "{}",
                     serde_json::to_string_pretty(&result)
                         .map_err(|error| usage(error.to_string()))?
-                );
+                )
+                .map_err(stdout_error)?;
             } else {
-                println!("{}: {:?}", if result.valid { "valid" } else { "invalid" }, result.status);
+                writeln!(
+                    stdout,
+                    "{}: {:?}",
+                    if result.valid { "valid" } else { "invalid" },
+                    result.status
+                )
+                .map_err(stdout_error)?;
                 for diagnostic in result.diagnostics {
-                    println!(
+                    writeln!(
+                        stdout,
                         "{} [{}]: {}",
                         diagnostic.severity, diagnostic.code, diagnostic.message
-                    );
+                    )
+                    .map_err(stdout_error)?;
                     if let Some(explanation) = diagnostic.explanation {
-                        println!("  explanation: {explanation}");
+                        writeln!(stdout, "  explanation: {explanation}").map_err(stdout_error)?;
                     }
                     for suggestion in diagnostic.suggestions {
-                        println!("  suggestion: {} ({})", suggestion.candidate, suggestion.reason);
+                        writeln!(
+                            stdout,
+                            "  suggestion: {} ({})",
+                            suggestion.candidate, suggestion.reason
+                        )
+                        .map_err(stdout_error)?;
                     }
                 }
             }
@@ -288,14 +379,14 @@ fn run_introspection(command: Command) -> Result<(), CliError> {
         }
         Command::Merge(args) => {
             let file = load_config_file(args.config.as_deref())?;
-            println!(
+            let classes =
+                args.classes.iter().map(String::as_str).map(class_operand).collect::<Vec<_>>();
+            writeln!(
+                stdout,
                 "{}",
-                windrust_merge::merge_classes(
-                    &args.classes.join(" "),
-                    file.theme(),
-                    file.utilities()
-                )
-            );
+                windrust_merge::merge_classes(&classes.join(" "), file.theme(), file.utilities())
+            )
+            .map_err(stdout_error)?;
             Ok(())
         }
         Command::Capabilities(args) => {
@@ -315,9 +406,9 @@ fn run_introspection(command: Command) -> Result<(), CliError> {
                     &artifacts.compatibility_report_json,
                 )?;
             } else if args.full {
-                print!("{}", artifacts.llms_full_txt);
+                write!(stdout, "{}", artifacts.llms_full_txt).map_err(stdout_error)?;
             } else {
-                println!("{}", artifacts.capabilities_json);
+                writeln!(stdout, "{}", artifacts.capabilities_json).map_err(stdout_error)?;
             }
             Ok(())
         }
@@ -346,31 +437,65 @@ fn make_introspection_compiler(config: Option<&Path>) -> Result<Compiler, CliErr
     ))
 }
 
-fn parse_compatibility(value: &str) -> CompatibilityProfile {
-    match value {
-        "native" => CompatibilityProfile::Native,
-        "tailwind-v4-like" | "tailwind-v4-subset" => CompatibilityProfile::TailwindV4Like,
-        "tailwind-v3-like" | "tailwind-v3-subset" => CompatibilityProfile::TailwindV3Like,
-        value => CompatibilityProfile::Custom(value.to_owned()),
-    }
-}
-
 fn write_artifact(directory: &Path, name: &str, content: &str) -> Result<(), CliError> {
     let path = directory.join(name);
-    fs::write(&path, content.as_bytes()).map_err(|source| CliError::Io { path, source })
+    write_output_file(&path, content.as_bytes())
 }
 
-fn parse_options(arguments: Vec<String>, watch: bool) -> Result<Options, CliError> {
-    let command = if watch { "watch" } else { "build" };
-    let arguments = std::iter::once("windrust".to_owned())
-        .chain(std::iter::once(command.to_owned()))
-        .chain(arguments)
-        .collect::<Vec<_>>();
-    let cli = Cli::try_parse_from(arguments).map_err(|error| usage(error.to_string()))?;
-    let (common, once, interval) = match cli.command {
-        Command::Build(common) => (common, false, Duration::from_millis(250)),
+fn write_output_file(path: &Path, content: &[u8]) -> Result<(), CliError> {
+    replace_output_file(path, content)
+        .map_err(|source| CliError::Io { path: path.to_owned(), source })
+}
+
+fn replace_output_file(path: &Path, content: &[u8]) -> io::Result<()> {
+    let target = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_symlink() => fs::canonicalize(path)?,
+        Ok(_) => path.to_owned(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => path.to_owned(),
+        Err(error) => return Err(error),
+    };
+    let permissions = match fs::metadata(&target) {
+        Ok(metadata) if metadata.is_file() => {
+            // Atomic replacement checks directory permissions. Check write
+            // access to the current file as well, without truncating it.
+            fs::OpenOptions::new().write(true).open(&target)?;
+            Some(metadata.permissions())
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "output path must be a regular file",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound && target == path => None,
+        Err(error) => return Err(error),
+    };
+
+    let directory =
+        target.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".windrust-output-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Match the normal mode and umask for newly created output files.
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut staged = builder.tempfile_in(directory)?;
+    staged.write_all(content)?;
+    if let Some(permissions) = permissions {
+        staged.as_file().set_permissions(permissions)?;
+    }
+    staged.as_file().sync_all()?;
+    staged.persist(&target).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn parse_options(command: Command) -> Result<Options, CliError> {
+    let (common, watch, once, interval) = match command {
+        Command::Build(common) => (common, false, false, Duration::from_millis(250)),
         Command::Watch(watch) => {
-            (watch.common, watch.once, Duration::from_millis(watch.interval_ms.max(1)))
+            (watch.common, true, watch.once, Duration::from_millis(watch.interval_ms))
         }
         Command::Explain(_)
         | Command::Validate(_)
@@ -394,6 +519,7 @@ fn parse_options(arguments: Vec<String>, watch: bool) -> Result<Options, CliErro
     Ok(Options {
         inputs,
         stylesheet_inputs: common.stylesheet_flags,
+        project_root: common.project_root.as_deref().map(canonical_project_root).transpose()?,
         output: common.output,
         mode,
         config: common.config,
@@ -405,31 +531,34 @@ fn parse_options(arguments: Vec<String>, watch: bool) -> Result<Options, CliErro
 }
 
 fn run_build(options: &Options) -> Result<(), CliError> {
-    let mut compiler = make_compiler(options)?;
-    let inputs = effective_inputs(options)?;
-    let files = collect_files(&inputs, options.output.as_deref())?;
+    let snapshot = StylesheetSnapshot::load(options)?;
+    let mut compiler = make_compiler(options, &snapshot)?;
+    let files = collect_files(&snapshot.inputs, options.output.as_deref())?;
     for path in files {
         if !is_stylesheet(&path) {
             update_file(&mut compiler, &path)?;
         }
     }
-    update_inline_sources(&mut compiler, options)?;
-    emit(&mut compiler, options)
+    update_inline_sources(&mut compiler, &snapshot)?;
+    emit(&mut compiler, options, &snapshot)
 }
 
-/// Returns whether a watch failure is source-level (print the failure and keep
-/// watching) rather than environmental (stop the watcher).
-///
-/// Compiler and extraction failures describe the content of one source, as do
-/// undecodable bytes; the watcher prints them and waits for a fix. I/O,
-/// configuration, and watcher failures describe the environment and stop the
-/// watcher so the broken invocation stays visible to the caller.
+/// Distinguishes invalid watched content from environmental failures.
 fn is_recoverable_watch_error(error: &CliError) -> bool {
     match error {
-        CliError::Compiler(_) | CliError::Extraction(_) | CliError::Diagnostics => true,
+        CliError::Config(_)
+        | CliError::Compiler(_)
+        | CliError::Extraction(_)
+        | CliError::Diagnostics => true,
         CliError::Io { source, .. } => source.kind() == io::ErrorKind::InvalidData,
-        CliError::Usage(_) | CliError::Config(_) => false,
+        CliError::Help(_) | CliError::Usage(_) => false,
     }
+}
+
+fn is_recoverable_input_reload(error: &CliError) -> bool {
+    is_recoverable_watch_error(error)
+        || matches!(error, CliError::Io { source, .. } if matches!(source.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::InvalidInput))
 }
 
 /// Applies one batch of watch events without letting source-level failures
@@ -439,47 +568,165 @@ fn handle_watch_batch(
     events: &[Event],
     options: &Options,
     known: &mut BTreeMap<PathBuf, ()>,
+    snapshot: &StylesheetSnapshot,
+    rebuild_stylesheets: bool,
 ) -> Result<bool, CliError> {
-    if events.iter().any(|event| event.paths.iter().any(|path| is_stylesheet(path))) {
-        compiler.reset();
-        known.clear();
-        let inputs = effective_inputs(options)?;
-        refresh_sources(compiler, &inputs, options.output.as_deref(), known)?;
-        update_inline_sources(compiler, options)?;
+    if rebuild_stylesheets {
+        // A stylesheet can change plugins and source directives. Stage a
+        // complete replacement and keep the current state through bad edits.
+        let rebuilt = (|| {
+            let mut replacement = make_compiler(options, snapshot)?;
+            let mut replacement_known = BTreeMap::new();
+            if !refresh_sources(
+                &mut replacement,
+                &snapshot.inputs,
+                options.output.as_deref(),
+                &mut replacement_known,
+            )? {
+                return Ok(None);
+            }
+            update_inline_sources(&mut replacement, snapshot)?;
+            Ok(Some((replacement, replacement_known)))
+        })();
+        let (mut replacement, replacement_known) = match rebuilt {
+            Err(error) if is_recoverable_input_reload(&error) => {
+                eprintln!("windrust: stylesheet reload failed: {error}");
+                return Ok(false);
+            }
+            Ok(None) => return Ok(false),
+            Ok(Some(replacement)) => replacement,
+            Err(error) => return Err(error),
+        };
+        if !emit_watch(&mut replacement, options, snapshot)? {
+            return Ok(false);
+        }
+        *compiler = replacement;
+        *known = replacement_known;
+        return Ok(true);
     }
+
+    let mut source_error = false;
     for event in events {
-        if config_changed(event, options.config.as_deref())
-            || plugin_changed(event, options).unwrap_or(false)
-        {
-            match reload_config(compiler, options) {
+        let plugins_changed =
+            snapshot.plugins.iter().any(|plugin| config_changed(event, Some(plugin)));
+        if config_changed(event, options.config.as_deref()) || plugins_changed {
+            match reload_config(compiler, options, snapshot) {
                 Ok(()) => {}
-                Err(error) => {
+                Err(error) if is_recoverable_input_reload(&error) => {
                     eprintln!("windrust: configuration reload failed: {error}");
+                    source_error = true;
                 }
+                Err(error) => return Err(error),
             }
         }
         match apply_watch_event(compiler, event, options.output.as_deref(), known) {
             Ok(()) => {}
-            Err(error) if is_recoverable_watch_error(&error) => {
+            Err(error) if is_recoverable_input_reload(&error) => {
                 eprintln!("windrust: {error}");
+                source_error = true;
             }
             Err(error) => return Err(error),
         }
     }
-    emit_watch(compiler, options)
+    if source_error {
+        Ok(false)
+    } else {
+        emit_watch(compiler, options, snapshot)
+    }
+}
+
+fn watch_snapshot(
+    options: &Options,
+    dependencies: &mut BTreeSet<PathBuf>,
+) -> Result<Option<StylesheetSnapshot>, CliError> {
+    match StylesheetSnapshot::load_recording(options, dependencies) {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(error) if is_recoverable_input_reload(&error) => {
+            eprintln!("windrust: stylesheet reload failed: {error}");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn watch_inputs(options: &Options, snapshot: &StylesheetSnapshot) -> Vec<(PathBuf, bool)> {
+    snapshot
+        .inputs
+        .iter()
+        .chain(&options.stylesheet_inputs)
+        .chain(&snapshot.plugins)
+        .chain(&snapshot.referenced)
+        .chain(&options.config)
+        .map(|path| (stable_path(path), path.is_dir()))
+        .chain(
+            snapshot
+                .restricted_dependencies
+                .iter()
+                .filter(|(path, target)| path != target)
+                .map(|(path, _)| (path.clone(), false)),
+        )
+        .collect()
+}
+
+fn matches_watch(path: &Path, key: &Path, watches: &[(PathBuf, bool)]) -> bool {
+    watches.iter().any(|(input, directory)| {
+        key == input
+            || path == input
+            || (*directory
+                && key.strip_prefix(input).is_ok_and(|relative| !is_ignored_directory(relative)))
+            // A missing dependency may be created together with its parent tree.
+            || input.starts_with(key)
+    })
+}
+
+fn subscription_root(path: &Path, directory: bool) -> (&Path, RecursiveMode) {
+    if directory && path.is_dir() {
+        return (path, RecursiveMode::Recursive);
+    }
+    let parent = path.parent().unwrap_or(path);
+    // A missing dependency can have a high-level ancestor such as the filesystem
+    // root. Follow new directories one level at a time as creation events arrive.
+    let ancestor = parent.ancestors().find(|ancestor| ancestor.is_dir()).unwrap_or(parent);
+    (ancestor, RecursiveMode::NonRecursive)
+}
+
+fn subscribe(
+    watcher: &mut RecommendedWatcher,
+    watches: &[(PathBuf, bool)],
+    subscriptions: &mut BTreeMap<PathBuf, RecursiveMode>,
+) -> Result<(), CliError> {
+    for (path, directory) in watches {
+        // Subscribe to a directory that survives removal or replacement of the file.
+        let (root, mode) = subscription_root(path, *directory);
+        if subscriptions
+            .get(root)
+            .is_some_and(|current| *current == mode || *current == RecursiveMode::Recursive)
+        {
+            continue;
+        }
+        watcher.watch(root, mode).map_err(|error| CliError::Io {
+            path: root.to_owned(),
+            source: io::Error::other(error.to_string()),
+        })?;
+        subscriptions.insert(root.to_owned(), mode);
+    }
+    Ok(())
 }
 
 fn run_watch(options: Options) -> Result<(), CliError> {
-    let mut compiler = make_compiler(&options)?;
+    let snapshot = StylesheetSnapshot::load(&options)?;
+    let mut compiler = make_compiler(&options, &snapshot)?;
     let mut known = BTreeMap::<PathBuf, ()>::new();
-    let inputs = effective_inputs(&options)?;
-    refresh_sources(&mut compiler, &inputs, options.output.as_deref(), &mut known)?;
-    update_inline_sources(&mut compiler, &options)?;
+    let sources_valid =
+        refresh_sources(&mut compiler, &snapshot.inputs, options.output.as_deref(), &mut known)?;
+    update_inline_sources(&mut compiler, &snapshot)?;
     if options.once {
-        return emit(&mut compiler, &options);
+        return if sources_valid {
+            emit(&mut compiler, &options, &snapshot)
+        } else {
+            Err(CliError::Diagnostics)
+        };
     }
-    emit_watch(&mut compiler, &options)?;
-
     let (sender, receiver) = mpsc::channel();
     let mut watcher = RecommendedWatcher::new(
         move |event| {
@@ -488,31 +735,14 @@ fn run_watch(options: Options) -> Result<(), CliError> {
         NotifyConfig::default().with_poll_interval(options.interval),
     )
     .map_err(|error| CliError::Usage(format!("could not start file watcher: {error}")))?;
-    let mut watch_paths =
-        inputs.iter().chain(options.stylesheet_inputs.iter()).cloned().collect::<Vec<_>>();
-    for (stylesheet, directives) in stylesheet_build_directives(&options)? {
-        for plugin in directives.plugins {
-            watch_paths.push(resolve_stylesheet_path(&stylesheet, &plugin));
-        }
+    let mut subscriptions = BTreeMap::new();
+    let mut watches = watch_inputs(&options, &snapshot);
+    subscribe(&mut watcher, &watches, &mut subscriptions)?;
+    if sources_valid {
+        emit_watch(&mut compiler, &options, &snapshot)?;
     }
-    if let Some(config) = options.config.as_ref() {
-        let config_key = stable_path(config);
-        let already_watched = watch_paths.iter().any(|input| {
-            let input_key = stable_path(input);
-            input_key == config_key || (input.is_dir() && config_key.starts_with(&input_key))
-        });
-        if !already_watched {
-            watch_paths.push(config.clone());
-        }
-    }
-    for input in &watch_paths {
-        let mode =
-            if input.is_dir() { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
-        watcher.watch(input, mode).map_err(|error| CliError::Io {
-            path: input.clone(),
-            source: io::Error::other(error.to_string()),
-        })?;
-    }
+    let mut snapshot = Some(snapshot);
+    let mut rebuild_stylesheets = false;
     loop {
         match receiver.recv_timeout(options.interval) {
             Ok(Ok(event)) => {
@@ -525,7 +755,71 @@ fn run_watch(options: Options) -> Result<(), CliError> {
                         }
                     }
                 }
-                handle_watch_batch(&mut compiler, &events, &options, &mut known)?;
+                let output = options.output.as_deref().map(stable_path);
+                events.retain(|event| !event.kind.is_access());
+                for event in &mut events {
+                    event.paths.retain(|path| {
+                        let key = stable_path(path);
+                        output.as_ref() != Some(&key)
+                            && !path.file_name().is_some_and(|name| {
+                                name.to_string_lossy().starts_with(".windrust-output-")
+                            })
+                            && matches_watch(path, &key, &watches)
+                    });
+                }
+                events.retain(|event| !event.paths.is_empty());
+                if events.is_empty() {
+                    continue;
+                }
+
+                let styles_changed = events.iter().flat_map(|event| &event.paths).any(|path| {
+                    is_stylesheet(path)
+                        || path.is_dir()
+                        || snapshot.as_ref().is_some_and(|current| {
+                            let key = stable_path(path);
+                            current.referenced.contains(&key)
+                                || current.entries.keys().any(|entry| entry.starts_with(&key))
+                        })
+                });
+                let restricted_paths_changed = snapshot
+                    .as_ref()
+                    .is_some_and(StylesheetSnapshot::resolved_dependencies_changed);
+                if styles_changed || restricted_paths_changed {
+                    snapshot = None;
+                    rebuild_stylesheets = true;
+                }
+                if snapshot.is_none() {
+                    let mut dependencies = BTreeSet::new();
+                    snapshot = watch_snapshot(&options, &mut dependencies)?;
+                    let mut discovered = dependencies
+                        .into_iter()
+                        .map(|path| {
+                            let directory = path.is_dir() && stable_path(&path) == path;
+                            (path, directory)
+                        })
+                        .collect::<Vec<_>>();
+                    if let Some(current) = &snapshot {
+                        discovered.extend(watch_inputs(&options, current));
+                    }
+                    subscribe(&mut watcher, &discovered, &mut subscriptions)?;
+                    watches.extend(discovered);
+                    watches.sort_unstable();
+                    watches.dedup();
+                }
+                let Some(current) = &snapshot else { continue };
+                let emitted = handle_watch_batch(
+                    &mut compiler,
+                    &events,
+                    &options,
+                    &mut known,
+                    current,
+                    rebuild_stylesheets,
+                )?;
+                if emitted && rebuild_stylesheets {
+                    rebuild_stylesheets = false;
+                    watches = watch_inputs(&options, current);
+                    subscribe(&mut watcher, &watches, &mut subscriptions)?;
+                }
             }
             Ok(Err(error)) => return Err(CliError::Usage(format!("file watcher error: {error}"))),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -541,8 +835,9 @@ fn refresh_sources(
     inputs: &[PathBuf],
     output: Option<&Path>,
     known: &mut BTreeMap<PathBuf, ()>,
-) -> Result<(), CliError> {
+) -> Result<bool, CliError> {
     let files = collect_files(inputs, output)?;
+    let mut valid = true;
     let mut current = BTreeMap::new();
     for path in &files {
         if is_stylesheet(path) {
@@ -552,8 +847,9 @@ fn refresh_sources(
             Ok(()) => {
                 current.insert(path.clone(), ());
             }
-            Err(error) if is_recoverable_watch_error(&error) => {
+            Err(error) if is_recoverable_input_reload(&error) => {
                 eprintln!("windrust: {error}");
+                valid = false;
             }
             Err(error) => return Err(error),
         }
@@ -564,7 +860,7 @@ fn refresh_sources(
         compiler.remove_source(&SourceId::new(source_id(&path)));
     }
     *known = current;
-    Ok(())
+    Ok(valid)
 }
 
 fn apply_watch_event(
@@ -610,66 +906,242 @@ fn apply_watch_event(
     Ok(())
 }
 
-fn authored_stylesheet_contents(options: &Options) -> Result<Vec<(PathBuf, String)>, CliError> {
-    let mut paths = collect_files(&options.inputs, options.output.as_deref())?;
-    paths.extend(collect_files(&options.stylesheet_inputs, options.output.as_deref())?);
-    paths.sort();
-    paths.dedup();
-    let mut stylesheets = Vec::new();
-    for path in paths.into_iter().filter(|path| is_stylesheet(path)) {
-        let content = fs::read_to_string(&path)
-            .map_err(|source| CliError::Io { path: path.clone(), source })?;
-        stylesheets.push((path, content));
-    }
-    Ok(stylesheets)
+struct StylesheetFile {
+    content: String,
+    directives: BuildDirectives,
 }
 
-fn stylesheet_build_directives(
-    options: &Options,
-) -> Result<Vec<(PathBuf, BuildDirectives)>, CliError> {
-    authored_stylesheet_contents(options)?
-        .into_iter()
-        .map(|(path, content)| {
-            extract_build_directives(&content)
-                .map(|directives| (path, directives))
-                .map_err(|error| CliError::Extraction(error.to_string()))
+struct StylesheetSnapshot {
+    inputs: Vec<PathBuf>,
+    plugins: Vec<PathBuf>,
+    entries: BTreeMap<PathBuf, Vec<PathBuf>>,
+    files: BTreeMap<PathBuf, StylesheetFile>,
+    referenced: BTreeSet<PathBuf>,
+    restricted_dependencies: BTreeMap<PathBuf, PathBuf>,
+}
+
+impl StylesheetSnapshot {
+    fn load(options: &Options) -> Result<Self, CliError> {
+        Self::load_recording(options, &mut BTreeSet::new())
+    }
+
+    fn load_recording(
+        options: &Options,
+        dependencies: &mut BTreeSet<PathBuf>,
+    ) -> Result<Self, CliError> {
+        let mut paths = collect_files(&options.inputs, options.output.as_deref())?;
+        paths.extend(collect_files(&options.stylesheet_inputs, options.output.as_deref())?);
+        paths.sort();
+        paths.dedup();
+
+        let mut snapshot = Self {
+            inputs: options.inputs.clone(),
+            plugins: Vec::new(),
+            entries: BTreeMap::new(),
+            files: BTreeMap::new(),
+            referenced: BTreeSet::new(),
+            restricted_dependencies: BTreeMap::new(),
+        };
+        for path in paths.into_iter().filter(|path| is_stylesheet(path)) {
+            snapshot.load_file(&path)?;
+            let file = &snapshot.files[&path];
+            for source in &file.directives.sources {
+                if let SourceDirective::Path(source_path) = source {
+                    snapshot.inputs.push(resolve_stylesheet_path(
+                        options,
+                        &path,
+                        "@source",
+                        source_path,
+                        dependencies,
+                    )?);
+                }
+            }
+            for plugin in &file.directives.plugins {
+                snapshot.plugins.push(resolve_stylesheet_path(
+                    options,
+                    &path,
+                    "@plugin",
+                    plugin,
+                    dependencies,
+                )?);
+            }
+            let mut visited = BTreeSet::new();
+            let mut order = Vec::new();
+            snapshot.resolve_references(
+                options,
+                &path,
+                &mut vec![path.clone()],
+                &mut visited,
+                &mut order,
+                dependencies,
+            )?;
+            snapshot.referenced.extend(visited);
+            snapshot.entries.insert(path, order);
+        }
+        snapshot.inputs.sort();
+        snapshot.inputs.dedup();
+        if options.project_root.is_some() {
+            snapshot.restricted_dependencies = dependencies
+                .iter()
+                .filter_map(|path| fs::canonicalize(path).ok().map(|target| (path.clone(), target)))
+                .collect();
+        }
+        Ok(snapshot)
+    }
+
+    fn resolved_dependencies_changed(&self) -> bool {
+        self.restricted_dependencies.iter().any(|(path, target)| {
+            fs::canonicalize(path).map_or(true, |resolved| &resolved != target)
         })
-        .collect()
-}
-
-fn resolve_stylesheet_path(stylesheet: &Path, value: &str) -> PathBuf {
-    let path = PathBuf::from(value);
-    if path.is_absolute() {
-        path
-    } else {
-        stylesheet.parent().unwrap_or_else(|| Path::new(".")).join(path)
     }
-}
 
-fn effective_inputs(options: &Options) -> Result<Vec<PathBuf>, CliError> {
-    let mut inputs = options.inputs.clone();
-    for (stylesheet, directives) in stylesheet_build_directives(options)? {
-        for source in directives.sources {
-            if let SourceDirective::Path(path) = source {
-                inputs.push(resolve_stylesheet_path(&stylesheet, &path));
+    fn load_file(&mut self, path: &Path) -> Result<&StylesheetFile, CliError> {
+        use std::collections::btree_map::Entry;
+        match self.files.entry(path.to_owned()) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let content = read_input_text(path, MAX_CLI_FILE_BYTES)?;
+                let directives = extract_build_directives(&content).map_err(|error| {
+                    CliError::Extraction(format!("{}: {error}", path.display()))
+                })?;
+                Ok(entry.insert(StylesheetFile { content, directives }))
             }
         }
     }
-    inputs.sort();
-    inputs.dedup();
-    Ok(inputs)
+
+    // Postorder traversal shares each file's contents across entries while
+    // retaining each entry's own directive order and diamond deduplication.
+    fn resolve_references(
+        &mut self,
+        options: &Options,
+        path: &Path,
+        visiting: &mut Vec<PathBuf>,
+        visited: &mut BTreeSet<PathBuf>,
+        order: &mut Vec<PathBuf>,
+        dependencies: &mut BTreeSet<PathBuf>,
+    ) -> Result<(), CliError> {
+        const MAX_REFERENCE_DEPTH: usize = 32;
+        if visiting.len() > MAX_REFERENCE_DEPTH {
+            return Err(input_error(
+                path,
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "@reference chain exceeds the maximum depth of 32",
+                ),
+            ));
+        }
+        let references = self.load_file(path)?.directives.references.clone();
+        for value in references {
+            let resolved =
+                resolve_stylesheet_path(options, path, "@reference", &value, dependencies)?;
+            let resolved =
+                if options.project_root.is_some() { resolved } else { stable_path(&resolved) };
+            if visiting.contains(&resolved) {
+                return Err(input_error(
+                    &resolved,
+                    io::Error::new(io::ErrorKind::InvalidInput, "circular @reference chain"),
+                ));
+            }
+            if !visited.insert(resolved.clone()) {
+                continue;
+            }
+            visiting.push(resolved.clone());
+            self.resolve_references(options, &resolved, visiting, visited, order, dependencies)?;
+            visiting.pop();
+            order.push(resolved);
+        }
+        Ok(())
+    }
 }
 
-fn update_inline_sources(compiler: &mut Compiler, options: &Options) -> Result<(), CliError> {
-    for (stylesheet, directives) in stylesheet_build_directives(options)? {
+fn input_error(path: &Path, source: io::Error) -> CliError {
+    CliError::Io { path: path.to_owned(), source }
+}
+
+fn canonical_project_root(root: &Path) -> Result<PathBuf, CliError> {
+    let canonical = fs::canonicalize(root).map_err(|source| input_error(root, source))?;
+    if !canonical.is_dir() {
+        return Err(usage(format!("--project-root must be a directory: {}", root.display())));
+    }
+    Ok(canonical)
+}
+
+fn resolve_stylesheet_path(
+    options: &Options,
+    stylesheet: &Path,
+    directive: &str,
+    value: &str,
+    dependencies: &mut BTreeSet<PathBuf>,
+) -> Result<PathBuf, CliError> {
+    // Path::join keeps an absolute target absolute.
+    let base = stylesheet.parent().unwrap_or_else(|| Path::new("."));
+    let path = base.join(value);
+    let Some(root) = &options.project_root else {
+        dependencies.insert(stable_path(&path));
+        return Ok(path);
+    };
+    let target = fs::canonicalize(&path).map_err(|source| {
+        if source.kind() == io::ErrorKind::NotFound {
+            let missing = stable_path(&path);
+            if missing.starts_with(root) {
+                // Subscribe to the missing in-root path without allowing it as input.
+                dependencies.insert(missing);
+            }
+        }
+        input_error(
+            &path,
+            io::Error::new(
+                source.kind(),
+                format!("{directive} in {}: {source}", stylesheet.display()),
+            ),
+        )
+    })?;
+    if !target.starts_with(root) {
+        return Err(input_error(
+            stylesheet,
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{directive} target {} is outside --project-root {}",
+                    target.display(),
+                    root.display()
+                ),
+            ),
+        ));
+    }
+    dependencies.insert(target.clone());
+    // Watch the symlink entries as well as the resolved target, so replacing a
+    // link triggers revalidation even when the old target still exists.
+    for ancestor in path.ancestors() {
+        if !fs::symlink_metadata(ancestor).is_ok_and(|metadata| metadata.is_symlink()) {
+            continue;
+        }
+        if let Some(alias) = ancestor
+            .parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .zip(ancestor.file_name())
+            .map(|(parent, name)| parent.join(name))
+            .filter(|alias| alias.starts_with(root))
+        {
+            dependencies.insert(alias);
+        }
+    }
+    Ok(target)
+}
+
+fn update_inline_sources(
+    compiler: &mut Compiler,
+    snapshot: &StylesheetSnapshot,
+) -> Result<(), CliError> {
+    for stylesheet in snapshot.entries.keys() {
         let mut index = 0_usize;
-        for source in directives.sources {
+        for source in &snapshot.files[stylesheet].directives.sources {
             if let SourceDirective::Inline(content) = source {
                 index += 1;
-                let source_id = format!("{}#windrust-inline-{index}", source_id(&stylesheet));
+                let source_id = format!("{}#windrust-inline-{index}", source_id(stylesheet));
                 compiler
                     .update_source(
-                        SourceInput::new(SourceId::new(source_id.clone()), content)
+                        SourceInput::new(SourceId::new(source_id.clone()), content.as_str())
                             .with_path(source_id),
                     )
                     .map_err(CliError::Compiler)?;
@@ -679,22 +1151,33 @@ fn update_inline_sources(compiler: &mut Compiler, options: &Options) -> Result<(
     Ok(())
 }
 
-fn make_compiler(options: &Options) -> Result<Compiler, CliError> {
-    Ok(Compiler::new(load_compiler_config(options)?))
+fn make_compiler(options: &Options, snapshot: &StylesheetSnapshot) -> Result<Compiler, CliError> {
+    Ok(Compiler::new(load_compiler_config(options, snapshot)?))
 }
 
-fn load_compiler_config(options: &Options) -> Result<CompilerConfig, CliError> {
+fn load_compiler_config(
+    options: &Options,
+    snapshot: &StylesheetSnapshot,
+) -> Result<CompilerConfig, CliError> {
     let mut file = options
         .config
         .as_ref()
         .map_or_else(|| Ok(ConfigFile::default()), windrust_config::load)
         .map_err(CliError::Config)?;
-    for (stylesheet, directives) in stylesheet_build_directives(options)? {
-        for plugin in directives.plugins {
-            let path = resolve_stylesheet_path(&stylesheet, &plugin);
-            let plugin = windrust_config::load(&path).map_err(CliError::Config)?;
-            file.extend_with_plugin(&plugin);
+    for path in &snapshot.plugins {
+        let metadata = fs::metadata(path).map_err(|error| {
+            CliError::Config(ConfigError::Io {
+                path: path.display().to_string(),
+                message: error.to_string(),
+            })
+        })?;
+        if !metadata.is_file() {
+            return Err(CliError::Config(ConfigError::NotRegularFile {
+                path: path.display().to_string(),
+            }));
         }
+        let plugin = windrust_config::load(path).map_err(CliError::Config)?;
+        file.extend_with_plugin(&plugin);
     }
     let mode = options.mode.unwrap_or(file.serialization_mode());
     Ok(CompilerConfig::new()
@@ -706,21 +1189,13 @@ fn load_compiler_config(options: &Options) -> Result<CompilerConfig, CliError> {
         .with_serialization_mode(mode))
 }
 
-fn reload_config(compiler: &mut Compiler, options: &Options) -> Result<(), CliError> {
-    compiler.replace_config(load_compiler_config(options)?);
+fn reload_config(
+    compiler: &mut Compiler,
+    options: &Options,
+    snapshot: &StylesheetSnapshot,
+) -> Result<(), CliError> {
+    compiler.replace_config(load_compiler_config(options, snapshot)?);
     Ok(())
-}
-
-fn plugin_changed(event: &Event, options: &Options) -> Result<bool, CliError> {
-    for (stylesheet, directives) in stylesheet_build_directives(options)? {
-        for plugin in directives.plugins {
-            let plugin = stable_path(&resolve_stylesheet_path(&stylesheet, &plugin));
-            if event.paths.iter().any(|path| stable_path(path) == plugin) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }
 
 fn config_changed(event: &Event, config: Option<&Path>) -> bool {
@@ -731,12 +1206,62 @@ fn config_changed(event: &Event, config: Option<&Path>) -> bool {
     event.paths.iter().any(|path| stable_path(path) == config)
 }
 
+const MAX_CLI_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_input_text(path: &Path, limit: u64) -> Result<String, CliError> {
+    let map_io = |source| input_error(path, source);
+    let not_regular =
+        || map_io(io::Error::new(io::ErrorKind::InvalidInput, "input is not a regular file"));
+    let too_large = || {
+        map_io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("input exceeds the {limit} byte limit"),
+        ))
+    };
+    let metadata = fs::metadata(path).map_err(map_io)?;
+    if !metadata.is_file() {
+        return Err(not_regular());
+    }
+    if metadata.len() > limit {
+        return Err(too_large());
+    }
+    // Nonblocking open prevents a racing FIFO replacement from hanging Unix builds.
+    #[cfg(unix)]
+    let file = fs::File::from(
+        rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|source| map_io(source.into()))?,
+    );
+    #[cfg(not(unix))]
+    let file = fs::File::open(path).map_err(map_io)?;
+    let metadata = file.metadata().map_err(map_io)?;
+    if !metadata.is_file() {
+        return Err(not_regular());
+    }
+    if metadata.len() > limit {
+        return Err(too_large());
+    }
+    let mut content = String::new();
+    file.take(limit.saturating_add(1)).read_to_string(&mut content).map_err(map_io)?;
+    if content.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(content)
+}
+
 fn update_file(compiler: &mut Compiler, path: &Path) -> Result<(), CliError> {
-    let content = fs::read_to_string(path)
-        .map_err(|source| CliError::Io { path: path.to_owned(), source })?;
+    let content = read_input_text(path, MAX_CLI_FILE_BYTES)?;
     let stable_source_id = source_id(path);
     let source_id = SourceId::new(stable_source_id.clone());
-    let candidates = extract_candidates(path, &content)?;
+    let candidates = extract_candidates(path, &content).map_err(|error| match error {
+        CliError::Extraction(message) => {
+            CliError::Extraction(format!("{}: {message}", path.display()))
+        }
+        other => other,
+    })?;
     compiler
         .update_source_with_candidates(
             SourceInput::new(source_id, content).with_path(stable_source_id),
@@ -809,41 +1334,36 @@ fn extract_candidates(
         .collect())
 }
 
-fn emit(compiler: &mut Compiler, options: &Options) -> Result<(), CliError> {
-    emit_inner(compiler, options, false).map(|_| ())
+fn emit(
+    compiler: &mut Compiler,
+    options: &Options,
+    snapshot: &StylesheetSnapshot,
+) -> Result<(), CliError> {
+    emit_inner(compiler, options, snapshot, false).map(|_| ())
 }
 
-/// Emits during watch: diagnostics are printed while the last-known-good
-/// output is left intact, and the watcher keeps running. Returns whether
-/// output was rewritten.
-fn emit_watch(compiler: &mut Compiler, options: &Options) -> Result<bool, CliError> {
-    emit_inner(compiler, options, true)
+/// Emits during watch, preserving output when the snapshot has diagnostics.
+fn emit_watch(
+    compiler: &mut Compiler,
+    options: &Options,
+    snapshot: &StylesheetSnapshot,
+) -> Result<bool, CliError> {
+    emit_inner(compiler, options, snapshot, true)
 }
 
-fn emit_inner(compiler: &mut Compiler, options: &Options, watch: bool) -> Result<bool, CliError> {
+fn emit_inner(
+    compiler: &mut Compiler,
+    options: &Options,
+    snapshot: &StylesheetSnapshot,
+    watch: bool,
+) -> Result<bool, CliError> {
     let result = compiler.build();
-    let stylesheet = transform_authored_stylesheets(compiler, options)?;
-    let mode = compiler.config().serialization_mode();
-    let css =
-        combine_output_css(&stylesheet.css, result.css(), mode, stylesheet.uses_composable_reset);
+    let stylesheet = transform_authored_stylesheets(compiler, snapshot);
     let failed = result
         .diagnostics()
         .iter()
         .chain(stylesheet.diagnostics.iter())
         .any(|diagnostic| diagnostic.severity() == Severity::Error);
-    let keep_last_good = watch && failed;
-    if !keep_last_good {
-        if let Some(path) = &options.output {
-            fs::write(path, css.as_bytes())
-                .map_err(|source| CliError::Io { path: path.clone(), source })?;
-        } else {
-            let mut stdout = io::stdout().lock();
-            stdout
-                .write_all(css.as_bytes())
-                .and_then(|_| stdout.write_all(b"\n"))
-                .map_err(|source| CliError::Io { path: PathBuf::from("<stdout>"), source })?;
-        }
-    }
     for diagnostic in result.diagnostics().iter().chain(stylesheet.diagnostics.iter()) {
         let source = diagnostic.source().map_or_else(|| "<source>".to_owned(), ToString::to_string);
         let span = diagnostic
@@ -868,10 +1388,22 @@ fn emit_inner(compiler: &mut Compiler, options: &Options, watch: bool) -> Result
             stats.rules_removed(),
         );
     }
-    if failed && !watch {
-        return Err(CliError::Diagnostics);
+    if failed {
+        return if watch { Ok(false) } else { Err(CliError::Diagnostics) };
     }
-    Ok(!keep_last_good)
+    let mode = compiler.config().serialization_mode();
+    let css =
+        combine_output_css(&stylesheet.css, result.css(), mode, stylesheet.uses_composable_reset);
+    if let Some(path) = &options.output {
+        write_output_file(path, css.as_bytes())?;
+    } else {
+        let mut stdout = io::stdout().lock();
+        stdout
+            .write_all(css.as_bytes())
+            .and_then(|_| stdout.write_all(b"\n"))
+            .map_err(stdout_error)?;
+    }
+    Ok(true)
 }
 
 struct AuthoredStylesheetOutput {
@@ -926,104 +1458,36 @@ fn leading_charset_prefix_len(css: &str) -> usize {
     bom_len
 }
 
-/// Resolves `@reference` directives of one stylesheet into compile-time inputs, recursively.
-///
-/// Paths resolve relative to the referring file. Cycles and missing files are hard errors:
-/// silently ignoring either would compile a stylesheet missing the composition inputs its
-/// author declared, which is never correct.
-fn resolve_references(
-    path: &Path,
-    content: &str,
-    visiting: &mut Vec<PathBuf>,
-    resolved_globally: &mut std::collections::BTreeSet<PathBuf>,
-) -> Result<Vec<ReferenceStylesheet>, CliError> {
-    const MAX_REFERENCE_DEPTH: usize = 32;
-    if visiting.len() >= MAX_REFERENCE_DEPTH {
-        return Err(CliError::Io {
-            path: path.to_path_buf(),
-            source: std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "@reference chain exceeds the maximum depth of 32",
-            ),
-        });
-    }
-    let mut references = Vec::new();
-    let directives = extract_build_directives(content).unwrap_or_default();
-    let base = path.parent().unwrap_or_else(|| Path::new("."));
-    for reference_path in directives.references {
-        let resolved = stable_path(&base.join(&reference_path));
-        if visiting.contains(&resolved) || resolved == stable_path(path) {
-            return Err(CliError::Io {
-                path: resolved,
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "circular @reference chain",
-                ),
-            });
-        }
-        // Resolve and register every file at most once across the whole reference tree:
-        // re-registering a shared dependency would restore definitions that a sibling
-        // branch already overrode.
-        if !resolved_globally.insert(resolved.clone()) {
-            continue;
-        }
-        let reference_content = fs::read_to_string(&resolved)
-            .map_err(|source| CliError::Io { path: resolved.clone(), source })?;
-        visiting.push(resolved.clone());
-        let nested =
-            resolve_references(&resolved, &reference_content, visiting, resolved_globally)?;
-        visiting.pop();
-        references.extend(nested);
-        references.push(ReferenceStylesheet {
-            source: SourceId::new(source_id(&resolved)),
-            content: reference_content,
-        });
-    }
-    Ok(references)
-}
-
 fn transform_authored_stylesheets(
     compiler: &mut Compiler,
-    options: &Options,
-) -> Result<AuthoredStylesheetOutput, CliError> {
-    let mut paths = collect_files(&options.inputs, options.output.as_deref())?;
-    paths.extend(collect_files(&options.stylesheet_inputs, options.output.as_deref())?);
-    paths.sort();
-    paths.dedup();
-
+    snapshot: &StylesheetSnapshot,
+) -> AuthoredStylesheetOutput {
     let mode = compiler.config().serialization_mode();
     let separator = if mode == CssSerializationMode::Pretty { "\n" } else { "" };
     let mut css = String::new();
     let mut diagnostics = Vec::new();
     let mut uses_composable_reset = false;
-    // First pass: read every entry stylesheet and resolve its reference tree. Files that
-    // only serve as composition inputs are excluded from emission below.
-    let entries = paths.into_iter().filter(|path| is_stylesheet(path));
-    let mut prepared = Vec::new();
-    let mut referenced_paths = std::collections::BTreeSet::new();
-    for path in entries {
-        let content = fs::read_to_string(&path)
-            .map_err(|source| CliError::Io { path: path.clone(), source })?;
-        let mut visiting = vec![stable_path(&path)];
-        let mut resolved_globally = std::collections::BTreeSet::new();
-        let references =
-            resolve_references(&path, &content, &mut visiting, &mut resolved_globally)?;
-        referenced_paths.extend(resolved_globally);
-        prepared.push((path, content, references));
-    }
-
-    for (path, content, references) in prepared {
-        // A stylesheet referenced by another entry composes without emission: emitting it
-        // again as a standalone entry would duplicate its rules into the output.
-        if referenced_paths.contains(&stable_path(&path)) {
+    for (path, references) in &snapshot.entries {
+        // A stylesheet referenced by another entry composes without emission.
+        if snapshot.referenced.contains(path) {
             continue;
         }
-        let source_id = source_id(&path);
+        let references = references
+            .iter()
+            .map(|reference| ReferenceStylesheet {
+                source: SourceId::new(source_id(reference)),
+                content: snapshot.files[reference].content.clone(),
+            })
+            .collect();
+        let source_id = source_id(path);
         let output = transform_stylesheet(
             compiler,
-            StylesheetInput::new(SourceId::new(source_id.clone()), content)
-                .with_path(source_id)
-                .with_references(references),
+            StylesheetInput::new(
+                SourceId::new(source_id.clone()),
+                snapshot.files[path].content.as_str(),
+            )
+            .with_path(source_id)
+            .with_references(references),
         );
         if !css.is_empty() {
             css.push_str(separator);
@@ -1032,7 +1496,7 @@ fn transform_authored_stylesheets(
         css.push_str(output.css());
         diagnostics.extend(output.diagnostics().iter().cloned());
     }
-    Ok(AuthoredStylesheetOutput { css, diagnostics, uses_composable_reset })
+    AuthoredStylesheetOutput { css, diagnostics, uses_composable_reset }
 }
 
 fn collect_files(inputs: &[PathBuf], output: Option<&Path>) -> Result<Vec<PathBuf>, CliError> {
@@ -1053,9 +1517,21 @@ fn collect_path(
     while let Some(entry) = entries.next() {
         let entry = entry.map_err(|error| CliError::Io {
             path: error.path().map_or_else(|| path.to_owned(), Path::to_owned),
-            source: io::Error::other(error.to_string()),
+            source: io::Error::new(
+                error.io_error().map_or(io::ErrorKind::Other, io::Error::kind),
+                error,
+            ),
         })?;
-        if entry.file_type().is_dir() && is_ignored_directory(entry.path()) {
+        if entry.depth() == 0 && entry.file_type().is_file() && !is_supported_source(entry.path()) {
+            return Err(input_error(
+                entry.path(),
+                io::Error::new(io::ErrorKind::InvalidInput, "unsupported source file"),
+            ));
+        }
+        if entry.depth() > 0
+            && entry.file_type().is_dir()
+            && is_ignored_directory(Path::new(entry.file_name()))
+        {
             entries.skip_current_dir();
             continue;
         }
@@ -1121,13 +1597,27 @@ fn is_ignored_directory(path: &Path) -> bool {
 }
 
 fn stable_path(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| {
-        if path.is_absolute() {
-            path.to_owned()
-        } else {
-            env::current_dir().map_or_else(|_| path.to_owned(), |current| current.join(path))
+    if let Ok(path) = fs::canonicalize(path) {
+        return path;
+    }
+    // Deleted leaves no longer canonicalize. Resolve the deepest surviving
+    // ancestor (including symlinks) and normalize only the missing suffix.
+    let absolute = env::current_dir().map_or_else(|_| path.to_owned(), |cwd| cwd.join(path));
+    for parent in absolute.ancestors().skip(1) {
+        if let Ok(mut result) = fs::canonicalize(parent) {
+            for part in absolute.strip_prefix(parent).unwrap_or(&absolute).components() {
+                match part {
+                    std::path::Component::ParentDir => {
+                        result.pop();
+                    }
+                    std::path::Component::Normal(name) => result.push(name),
+                    _ => {}
+                }
+            }
+            return result;
         }
-    })
+    }
+    absolute
 }
 
 fn source_id(path: &Path) -> String {
@@ -1136,10 +1626,6 @@ fn source_id(path: &Path) -> String {
 
 fn usage(message: impl Into<String>) -> CliError {
     CliError::Usage(message.into())
-}
-
-fn print_help() {
-    println!("{}", Cli::command().render_help());
 }
 
 #[cfg(test)]
@@ -1152,15 +1638,38 @@ mod tests {
     };
 
     use super::{
-        collect_files, combine_output_css, config_changed, emit, emit_watch, handle_watch_batch,
-        is_recoverable_watch_error, make_compiler, parse_options, refresh_sources, reload_config,
-        run, stable_path, transform_authored_stylesheets, CliError, Compiler, CompilerConfig,
-        CssSerializationMode, Event, Options,
+        collect_files, combine_output_css, config_changed, is_recoverable_watch_error, parse_cli,
+        parse_options, refresh_sources, run, run_build, stable_path, CliError, Compiler,
+        CompilerConfig, CssSerializationMode, Event, Options, StylesheetSnapshot,
     };
     use notify::EventKind;
     use windrust_compiler::{CompilerError, SourceInput};
     use windrust_config::ConfigError;
     use windrust_span::SourceId;
+
+    fn make_compiler(options: &Options) -> Result<Compiler, CliError> {
+        let snapshot = StylesheetSnapshot::load(options)?;
+        super::make_compiler(options, &snapshot)
+    }
+
+    fn emit_watch(compiler: &mut Compiler, options: &Options) -> Result<bool, CliError> {
+        let snapshot = StylesheetSnapshot::load(options)?;
+        super::emit_watch(compiler, options, &snapshot)
+    }
+
+    fn handle_watch_batch(
+        compiler: &mut Compiler,
+        events: &[Event],
+        options: &Options,
+        known: &mut BTreeMap<PathBuf, ()>,
+    ) -> Result<bool, CliError> {
+        let Some(snapshot) = super::watch_snapshot(options, &mut Default::default())? else {
+            return Ok(false);
+        };
+        let rebuild_stylesheets =
+            events.iter().flat_map(|event| &event.paths).any(|path| super::is_stylesheet(path));
+        super::handle_watch_batch(compiler, events, options, known, &snapshot, rebuild_stylesheets)
+    }
 
     #[test]
     fn build_applies_stylesheet_plugins_and_source_directives() {
@@ -1205,6 +1714,155 @@ mod tests {
         assert!(!css.contains("@plugin"));
         assert!(!css.contains("@source"));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn project_root_rejects_outside_targets_for_each_path_directive() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let entry = project.join("app.css");
+        fs::create_dir(&project).unwrap();
+        fs::write(temp.path().join("outside.css"), ".outside { color: red; }").unwrap();
+        fs::write(temp.path().join("plugin.json"), "{}").unwrap();
+        fs::write(temp.path().join("outside.html"), "<p class=flex></p>").unwrap();
+
+        for (directive, path) in [
+            ("@source", "../outside.html"),
+            ("@plugin", "../plugin.json"),
+            ("@reference", "../outside.css"),
+        ] {
+            fs::write(&entry, format!(r#"{directive} "{path}";"#)).unwrap();
+            let error = run([
+                "build",
+                "--project-root",
+                project.to_str().unwrap(),
+                "--stylesheet",
+                entry.to_str().unwrap(),
+            ])
+            .unwrap_err();
+            assert!(error.to_string().contains(directive), "{error}");
+            assert!(error.to_string().contains("outside --project-root"), "{error}");
+        }
+    }
+
+    #[test]
+    fn build_rejects_nonregular_plugin_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = temp.path().join("app.css");
+        fs::create_dir(temp.path().join("plugin.json")).unwrap();
+        fs::write(&entry, r#"@plugin "plugin.json";"#).unwrap();
+
+        assert!(matches!(
+            run(["build", "--stylesheet", entry.to_str().unwrap()]),
+            Err(CliError::Config(ConfigError::NotRegularFile { .. }))
+        ));
+    }
+
+    #[test]
+    fn project_root_allows_in_root_cross_folder_references_and_rejects_nested_escapes() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let entry = project.join("src/app.css");
+        let reference = project.join("recipes.css");
+        let outside = temp.path().join("outside.css");
+        let output = temp.path().join("out.css");
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(
+            &entry,
+            r#"@reference "../recipes.css";
+.primary { @apply recipe; }"#,
+        )
+        .unwrap();
+        fs::write(&reference, ".recipe { @apply flex; }").unwrap();
+        fs::write(&outside, ".recipe { @apply grid; }").unwrap();
+        let build = ["--stylesheet", entry.to_str().unwrap(), "-o", output.to_str().unwrap()];
+        let restricted = ["build", "--project-root", project.to_str().unwrap()];
+
+        run(restricted.into_iter().chain(build)).unwrap();
+        let previous = fs::read_to_string(&output).unwrap();
+        assert!(previous.contains(".primary{display:flex;}"), "{previous}");
+
+        fs::write(&reference, r#"@reference "../outside.css";"#).unwrap();
+        let error = run(restricted.into_iter().chain(build)).unwrap_err();
+        assert!(error.to_string().contains("outside --project-root"), "{error}");
+        assert_eq!(fs::read_to_string(&output).unwrap(), previous);
+
+        run(["build"].into_iter().chain(build)).unwrap();
+        let css = fs::read_to_string(&output).unwrap();
+        assert!(css.contains(".primary{display:grid;}"), "{css}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_root_checks_symlink_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let entry = project.join("app.css");
+        let outside = temp.path().join("outside.css");
+        fs::create_dir(&project).unwrap();
+        fs::write(&outside, ".recipe { @apply flex; }").unwrap();
+        std::os::unix::fs::symlink(&outside, project.join("alias.css")).unwrap();
+        fs::write(&entry, r#"@reference "alias.css";"#).unwrap();
+
+        let error = run([
+            "watch",
+            "--once",
+            "--project-root",
+            project.to_str().unwrap(),
+            "--stylesheet",
+            entry.to_str().unwrap(),
+        ])
+        .unwrap_err();
+        assert!(error.to_string().contains("outside --project-root"), "{error}");
+    }
+
+    #[test]
+    fn bounded_input_read_accepts_the_limit_and_rejects_larger_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("app.css");
+        fs::write(&input, "12345678").unwrap();
+        assert_eq!(super::read_input_text(&input, 8).unwrap(), "12345678");
+
+        fs::OpenOptions::new().write(true).open(&input).unwrap().set_len(9).unwrap();
+        let error = super::read_input_text(&input, 8).unwrap_err();
+        assert!(matches!(
+            error,
+            CliError::Io { source, .. } if source.kind() == io::ErrorKind::InvalidData
+        ));
+    }
+
+    #[test]
+    fn directive_discovery_and_emission_share_entry_and_reference_snapshots() {
+        let temp = tempfile::tempdir().unwrap();
+        let entry = temp.path().join("app.css");
+        let reference = temp.path().join("recipes.css");
+        fs::write(
+            &entry,
+            r#"@source inline("flex");
+@reference "recipes.css";
+.before { @apply recipe; }"#,
+        )
+        .unwrap();
+        fs::write(&reference, ".recipe { @apply grid; }").unwrap();
+        let mut options = watch_test_options(temp.path(), temp.path().join("out.css"));
+        options.inputs.clear();
+        options.stylesheet_inputs = vec![entry.clone()];
+        let snapshot = StylesheetSnapshot::load(&options).unwrap();
+
+        fs::write(
+            &entry,
+            r#"@source inline("block");
+.after { @apply hidden; }"#,
+        )
+        .unwrap();
+        fs::write(&reference, ".recipe { @apply flex; }").unwrap();
+        let mut compiler = super::make_compiler(&options, &snapshot).unwrap();
+        super::update_inline_sources(&mut compiler, &snapshot).unwrap();
+        let authored = super::transform_authored_stylesheets(&mut compiler, &snapshot);
+
+        assert!(compiler.build().css().contains(".flex{display:flex;}"));
+        assert!(authored.css.contains(".before{display:grid;}"), "{}", authored.css);
+        assert!(!authored.css.contains(".after"), "{}", authored.css);
     }
 
     #[test]
@@ -1311,8 +1969,9 @@ mod tests {
 
     #[test]
     fn parses_build_options_and_positional_inputs() {
-        let options = parse_options(vec!["--pretty".into(), "src".into(), "--stats".into()], false)
-            .expect("options are valid");
+        let cli = parse_cli(vec!["--pretty".into(), "src".into(), "--stats".into()])
+            .expect("arguments are valid");
+        let options = parse_options(cli.command).expect("options are valid");
 
         assert_eq!(options.inputs, vec![PathBuf::from("src")]);
         assert_eq!(options.mode, Some(CssSerializationMode::Pretty));
@@ -1321,8 +1980,207 @@ mod tests {
     }
 
     #[test]
-    fn help_is_available_without_a_workspace() {
-        run(["help".to_owned()]).expect("help does not require inputs");
+    fn explicit_roots_override_ignored_ancestors_and_deleted_paths_use_the_same_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("build/dist");
+        fs::create_dir_all(root.join("target")).unwrap();
+        let file = root.join("page.html");
+        fs::write(&file, "").unwrap();
+        fs::write(root.join("target/generated.html"), "").unwrap();
+        let key = stable_path(&file);
+        assert_eq!(collect_files(std::slice::from_ref(&root), None).unwrap(), vec![key.clone()]);
+        fs::remove_file(&file).unwrap();
+        assert_eq!(stable_path(&root.join("target/../page.html")), key);
+    }
+
+    #[test]
+    fn explicit_config_matches_watch_events_inside_an_ignored_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let config = root.join("build/settings.json");
+        fs::create_dir(config.parent().unwrap()).unwrap();
+        fs::write(&config, "{}").unwrap();
+        let mut options = watch_test_options(root, root.join("out.css"));
+        options.config = Some(config.clone());
+
+        let snapshot = StylesheetSnapshot::load(&options).unwrap();
+        let watches = super::watch_inputs(&options, &snapshot);
+        assert!(super::matches_watch(&config, &stable_path(&config), &watches));
+        let other = root.join("build/other.json");
+        assert!(!super::matches_watch(&other, &stable_path(&other), &watches));
+    }
+
+    #[test]
+    fn failed_stylesheet_snapshot_tracks_new_dependencies_for_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let project = root.join("project");
+        let entry_dir = project.join("src");
+        fs::create_dir_all(&entry_dir).unwrap();
+        let entry = entry_dir.join("app.css");
+        let output = root.join("out.css");
+        let reference = project.join("shared/recipes.css");
+        let mut options = watch_test_options(root, output.clone());
+        options.inputs.clear();
+        options.stylesheet_inputs.push(entry.clone());
+        options.project_root = Some(stable_path(&project));
+
+        fs::write(&entry, ".button { @apply p-4; }").unwrap();
+        let initial = StylesheetSnapshot::load(&options).unwrap();
+        let mut compiler = super::make_compiler(&options, &initial).unwrap();
+        super::emit_watch(&mut compiler, &options, &initial).unwrap();
+        let last_good = fs::read_to_string(&output).unwrap();
+
+        fs::write(&entry, "@reference \"../shared/recipes.css\"; .button { @apply recipe; }")
+            .unwrap();
+        let mut dependencies = std::collections::BTreeSet::new();
+        assert!(super::watch_snapshot(&options, &mut dependencies).unwrap().is_none());
+        let reference_key = stable_path(&reference);
+        assert!(dependencies.contains(&reference_key));
+        assert_eq!(
+            super::subscription_root(&reference_key, false),
+            (stable_path(&project).as_path(), notify::RecursiveMode::NonRecursive)
+        );
+        assert_eq!(fs::read_to_string(&output).unwrap(), last_good);
+
+        let watches = vec![(reference_key, false)];
+        fs::create_dir(reference.parent().unwrap()).unwrap();
+        assert_eq!(
+            super::subscription_root(&reference, false),
+            (reference.parent().unwrap(), notify::RecursiveMode::NonRecursive)
+        );
+        fs::write(&reference, "@source unquoted;").unwrap();
+        assert!(super::matches_watch(
+            reference.parent().unwrap(),
+            &stable_path(reference.parent().unwrap()),
+            &watches,
+        ));
+        assert!(super::watch_snapshot(&options, &mut dependencies).unwrap().is_none());
+        assert_eq!(fs::read_to_string(&output).unwrap(), last_good);
+
+        fs::write(&reference, ".recipe { @apply p-8; }").unwrap();
+        assert!(super::matches_watch(&reference, &stable_path(&reference), &watches));
+        let repaired = super::watch_snapshot(&options, &mut dependencies).unwrap().unwrap();
+        let event = Event::new(EventKind::Any).add_path(reference);
+        assert!(super::handle_watch_batch(
+            &mut compiler,
+            &[event],
+            &options,
+            &mut BTreeMap::new(),
+            &repaired,
+            true,
+        )
+        .unwrap());
+        assert!(fs::read_to_string(&output).unwrap().contains("padding:2rem"));
+    }
+
+    #[test]
+    fn restricted_watch_does_not_record_a_missing_dependency_outside_the_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let entry = project.join("app.css");
+        fs::write(&entry, r#"@reference "../outside.css";"#).unwrap();
+        let mut options = watch_test_options(temp.path(), temp.path().join("out.css"));
+        options.inputs.clear();
+        options.stylesheet_inputs.push(entry);
+        options.project_root = Some(stable_path(&project));
+
+        let mut dependencies = std::collections::BTreeSet::new();
+        assert!(super::watch_snapshot(&options, &mut dependencies).unwrap().is_none());
+        assert!(dependencies.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restricted_watch_revalidates_a_dependency_replaced_by_a_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let entry = project.join("app.css");
+        let reference = project.join("recipes.css");
+        let outside = temp.path().join("outside.css");
+        fs::write(&entry, r#"@reference "recipes.css";"#).unwrap();
+        fs::write(&reference, ".recipe { @apply flex; }").unwrap();
+        fs::write(&outside, ".recipe { @apply grid; }").unwrap();
+        let mut options = watch_test_options(temp.path(), temp.path().join("out.css"));
+        options.inputs.clear();
+        options.stylesheet_inputs.push(entry);
+        options.project_root = Some(stable_path(&project));
+
+        let snapshot = StylesheetSnapshot::load(&options).unwrap();
+        assert!(!snapshot.resolved_dependencies_changed());
+        fs::remove_file(&reference).unwrap();
+        std::os::unix::fs::symlink(&outside, &reference).unwrap();
+
+        assert!(snapshot.resolved_dependencies_changed());
+        let mut dependencies = std::collections::BTreeSet::new();
+        assert!(super::watch_snapshot(&options, &mut dependencies).unwrap().is_none());
+        assert!(dependencies.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restricted_watch_detects_an_existing_dependency_symlink_retargeted_outside_the_project() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = stable_path(temp.path());
+        let project = root.join("project");
+        fs::create_dir_all(project.join("inputs")).unwrap();
+        let entry = project.join("app.css");
+        let original = project.join("valid");
+        fs::create_dir(&original).unwrap();
+        let alias = project.join("inputs/recipes");
+        symlink(&original, &alias).unwrap();
+        fs::write(original.join("base.css"), ".recipe { @apply flex; }").unwrap();
+        fs::write(&entry, r#"@reference "inputs/recipes/base.css";"#).unwrap();
+
+        let mut options = watch_test_options(&root, root.join("out.css"));
+        options.inputs.clear();
+        options.stylesheet_inputs.push(entry);
+        options.project_root = Some(project);
+        let snapshot = StylesheetSnapshot::load(&options).unwrap();
+        assert!(!snapshot.resolved_dependencies_changed());
+        let watches = super::watch_inputs(&options, &snapshot);
+        assert!(watches.contains(&(alias.clone(), false)));
+
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("base.css"), ".recipe { @apply grid; }").unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&outside, &alias).unwrap();
+        assert!(super::matches_watch(&alias, &stable_path(&alias), &watches));
+        assert!(snapshot.resolved_dependencies_changed());
+        assert!(super::watch_snapshot(&options, &mut Default::default()).unwrap().is_none());
+
+        fs::remove_file(&alias).unwrap();
+        symlink(&original, &alias).unwrap();
+        assert!(super::watch_snapshot(&options, &mut Default::default()).unwrap().is_some());
+    }
+
+    #[test]
+    fn watches_referenced_stylesheets_and_reports_bad_nested_directives_with_their_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("src/app.css");
+        let shared = temp.path().join("shared.css");
+        let nested = temp.path().join("nested.css");
+        fs::create_dir_all(app.parent().unwrap()).unwrap();
+        fs::write(&app, r#"@reference "../shared.css";"#).unwrap();
+        fs::write(&shared, r#"@reference "nested.css";"#).unwrap();
+        fs::write(&nested, ".button { @apply flex; }").unwrap();
+        let mut options = watch_test_options(temp.path(), temp.path().join("out.css"));
+        options.inputs.clear();
+        options.stylesheet_inputs = vec![app];
+        let snapshot = StylesheetSnapshot::load(&options).unwrap();
+        let watches = super::watch_inputs(&options, &snapshot);
+        assert!(watches.contains(&(stable_path(&shared), false)));
+        assert!(watches.contains(&(stable_path(&nested), false)));
+        fs::write(&nested, "@source not-a-string;").unwrap();
+        let Err(error) = StylesheetSnapshot::load(&options) else {
+            panic!("invalid directive should fail snapshot discovery");
+        };
+        assert!(error.to_string().contains("nested.css"), "{error}");
     }
 
     #[test]
@@ -1432,6 +2290,7 @@ mod tests {
             output: None,
             mode: Some(CssSerializationMode::Minified),
             config: None,
+            project_root: None,
             stats: false,
             watch: false,
             once: false,
@@ -1439,8 +2298,8 @@ mod tests {
         };
         let mut compiler = Compiler::new(CompilerConfig::new());
 
-        let output = transform_authored_stylesheets(&mut compiler, &options)
-            .expect("stylesheet transformation succeeds");
+        let snapshot = StylesheetSnapshot::load(&options).expect("stylesheet loads");
+        let output = super::transform_authored_stylesheets(&mut compiler, &snapshot);
 
         assert_eq!(output.css, ".button{display:flex;padding:1rem;}");
         assert!(output.diagnostics.is_empty());
@@ -1460,6 +2319,7 @@ mod tests {
             output: Some(output_path.clone()),
             mode: Some(CssSerializationMode::Minified),
             config: None,
+            project_root: None,
             stats: false,
             watch: false,
             once: false,
@@ -1469,7 +2329,9 @@ mod tests {
             CompilerConfig::new().with_browser_target(windrust_compiler::BrowserTarget::Safari15),
         );
 
-        emit(&mut compiler, &options).expect("browser warnings do not fail the build");
+        let snapshot = StylesheetSnapshot::load(&options).expect("stylesheet loads");
+        super::emit(&mut compiler, &options, &snapshot)
+            .expect("browser warnings do not fail the build");
         assert!(output_path.exists());
         fs::remove_dir_all(root).expect("test directory is removed");
     }
@@ -1491,6 +2353,7 @@ mod tests {
             output: None,
             mode: None,
             config: Some(config_path.clone()),
+            project_root: None,
             stats: false,
             watch: true,
             once: false,
@@ -1507,7 +2370,8 @@ mod tests {
         let mut event = Event::new(EventKind::Any);
         event.paths.push(config_path.clone());
         assert!(config_changed(&event, options.config.as_deref()));
-        reload_config(&mut compiler, &options).expect("updated config loads");
+        let snapshot = StylesheetSnapshot::load(&options).expect("snapshot loads");
+        super::reload_config(&mut compiler, &options, &snapshot).expect("updated config loads");
 
         assert!(compiler.build().css().contains("background-color:blue"));
         fs::remove_dir_all(root).expect("test directory is removed");
@@ -1520,6 +2384,7 @@ mod tests {
             output: Some(output),
             mode: Some(CssSerializationMode::Minified),
             config: None,
+            project_root: None,
             stats: false,
             watch: true,
             once: false,
@@ -1573,7 +2438,7 @@ mod tests {
         }));
 
         assert!(!is_recoverable_watch_error(&CliError::Usage("broken".to_owned())));
-        assert!(!is_recoverable_watch_error(&CliError::Config(ConfigError::InvalidJson(
+        assert!(is_recoverable_watch_error(&CliError::Config(ConfigError::InvalidJson(
             "broken".to_owned()
         ))));
         for kind in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
@@ -1653,6 +2518,162 @@ mod tests {
         );
 
         fs::remove_dir_all(root).expect("test directory is removed");
+    }
+
+    #[test]
+    fn build_with_invalid_candidates_keeps_existing_css_and_does_not_create_output() {
+        let directory = tempfile::tempdir().expect("test directory is created");
+        let input = directory.path().join("input.html");
+        let output = directory.path().join("output.css");
+        let options = watch_test_options(directory.path(), output.clone());
+        fs::write(&input, "<div class=\"p-4\"></div>").expect("input is written");
+        run_build(&options).expect("initial build succeeds");
+        let last_good = fs::read(&output).expect("output is written");
+
+        fs::write(&input, "<div class=\"p-[]\"></div>").expect("bad edit is written");
+        assert!(matches!(run_build(&options), Err(CliError::Diagnostics)));
+        assert_eq!(fs::read(&output).expect("output is still readable"), last_good);
+        fs::remove_file(&output).expect("output is removed");
+        assert!(matches!(run_build(&options), Err(CliError::Diagnostics)));
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn watch_rebuilds_after_an_explicit_stylesheet_is_deleted_and_recreated() {
+        let directory = tempfile::tempdir().expect("test directory is created");
+        let stylesheet = directory.path().join("entry.css");
+        let output = directory.path().join("output.css");
+        let mut options = watch_test_options(directory.path(), output.clone());
+        options.inputs.clear();
+        options.stylesheet_inputs.push(stylesheet.clone());
+        fs::write(&stylesheet, ".entry { @apply p-4; }").expect("stylesheet is written");
+        let mut compiler = make_compiler(&options).expect("initial configuration loads");
+        let mut known = BTreeMap::new();
+        emit_watch(&mut compiler, &options).expect("initial emit succeeds");
+        let last_good = fs::read(&output).expect("output is written");
+        assert!(String::from_utf8_lossy(&last_good).contains("padding:1rem"));
+
+        fs::remove_file(&stylesheet).expect("stylesheet is deleted");
+        let event = Event::new(EventKind::Any).add_path(stylesheet.clone());
+        assert!(!handle_watch_batch(
+            &mut compiler,
+            std::slice::from_ref(&event),
+            &options,
+            &mut known
+        )
+        .expect("deleted entry does not stop the watcher"));
+        assert_eq!(fs::read(&output).expect("output is still readable"), last_good);
+
+        fs::write(&stylesheet, [0xff_u8]).expect("bad stylesheet is written");
+        assert!(!handle_watch_batch(
+            &mut compiler,
+            std::slice::from_ref(&event),
+            &options,
+            &mut known
+        )
+        .expect("broken entry does not stop the watcher"));
+        assert_eq!(fs::read(&output).expect("output is still readable"), last_good);
+
+        fs::write(&stylesheet, ".entry { @apply p-8; }").expect("stylesheet is restored");
+        assert!(handle_watch_batch(&mut compiler, &[event], &options, &mut known)
+            .expect("restored entry rebuilds"));
+        assert!(fs::read_to_string(&output).expect("output is rebuilt").contains("padding:2rem"));
+    }
+
+    #[test]
+    fn watch_keeps_last_output_when_an_edited_source_directive_has_an_unsupported_file() {
+        let directory = tempfile::tempdir().expect("test directory is created");
+        let stylesheet = directory.path().join("entry.css");
+        let output = directory.path().join("output.css");
+        let mut options = watch_test_options(directory.path(), output.clone());
+        options.inputs.clear();
+        options.stylesheet_inputs.push(stylesheet.clone());
+        fs::write(directory.path().join("notes.txt"), "notes").unwrap();
+        fs::write(&stylesheet, ".entry { @apply p-4; }").unwrap();
+        let mut compiler = make_compiler(&options).unwrap();
+        let mut known = BTreeMap::new();
+        assert!(emit_watch(&mut compiler, &options).unwrap());
+        let last_good = fs::read(&output).unwrap();
+
+        let event = Event::new(EventKind::Any).add_path(stylesheet.clone());
+        fs::write(&stylesheet, r#"@source "notes.txt"; .entry { @apply p-8; }"#).unwrap();
+        assert!(!handle_watch_batch(
+            &mut compiler,
+            std::slice::from_ref(&event),
+            &options,
+            &mut known,
+        )
+        .unwrap());
+        assert_eq!(fs::read(&output).unwrap(), last_good);
+
+        fs::write(&stylesheet, ".entry { @apply p-8; }").unwrap();
+        assert!(handle_watch_batch(&mut compiler, &[event], &options, &mut known).unwrap());
+        assert!(fs::read_to_string(output).unwrap().contains("padding:2rem"));
+    }
+
+    #[test]
+    fn watch_keeps_the_previous_configuration_until_a_bad_edit_is_fixed() {
+        let directory = tempfile::tempdir().expect("test directory is created");
+        let config = directory.path().join("windrust.json");
+        let input = directory.path().join("input.html");
+        let output = directory.path().join("output.css");
+        let mut options = watch_test_options(directory.path(), output.clone());
+        options.config = Some(config.clone());
+        fs::write(&config, r#"{"theme":{"colors":{"brand":"red"}}}"#).expect("config is written");
+        fs::write(&input, "<div class=\"bg-brand\"></div>").expect("input is written");
+        let mut compiler = make_compiler(&options).expect("initial configuration loads");
+        let mut known = BTreeMap::new();
+        refresh_sources(&mut compiler, &options.inputs, options.output.as_deref(), &mut known)
+            .expect("initial load succeeds");
+        emit_watch(&mut compiler, &options).expect("initial emit succeeds");
+        let last_good = fs::read(&output).expect("output is written");
+
+        fs::write(&config, "{").expect("bad config is written");
+        let event = Event::new(EventKind::Any).add_path(config.clone());
+        assert!(!handle_watch_batch(
+            &mut compiler,
+            std::slice::from_ref(&event),
+            &options,
+            &mut known
+        )
+        .expect("invalid config does not stop the watcher"));
+        assert_eq!(fs::read(&output).expect("output is still readable"), last_good);
+        assert!(compiler.build().css().contains("background-color:red"));
+
+        fs::write(&config, r#"{"theme":{"colors":{"brand":"blue"}}}"#).expect("config is repaired");
+        assert!(handle_watch_batch(&mut compiler, &[event], &options, &mut known)
+            .expect("fixed config rebuilds"));
+        assert!(fs::read_to_string(&output)
+            .expect("output is rebuilt")
+            .contains("background-color:blue"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_replacement_preserves_the_symlink_and_uses_a_new_file_with_the_same_mode() {
+        use std::{
+            io::Read,
+            os::unix::fs::{symlink, PermissionsExt},
+        };
+
+        let directory = tempfile::tempdir().expect("test directory is created");
+        let target = directory.path().join("actual.css");
+        let alias = directory.path().join("output.css");
+        fs::write(&target, "old CSS").expect("output is seeded");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).expect("mode is set");
+        symlink(&target, &alias).expect("alias is created");
+        let mut previous = fs::File::open(&target).expect("old output is opened");
+
+        super::replace_output_file(&alias, b"new CSS").expect("output is replaced");
+        assert_eq!(fs::read_link(&alias).expect("alias is preserved"), target);
+        assert_eq!(fs::read_to_string(&alias).expect("new output is readable"), "new CSS");
+        assert_eq!(
+            fs::metadata(&alias).expect("mode is readable").permissions().mode() & 0o777,
+            0o640
+        );
+        let mut old_contents = String::new();
+        previous.read_to_string(&mut old_contents).expect("previous inode is readable");
+        assert_eq!(old_contents, "old CSS");
     }
 
     #[test]
