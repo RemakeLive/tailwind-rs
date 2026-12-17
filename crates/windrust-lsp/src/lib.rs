@@ -1321,7 +1321,9 @@ p-4`} />;"#,
 
     #[tokio::test]
     async fn reloads_config_without_client_file_watching() {
-        let (service, _socket) = LspService::new(Backend::new);
+        // This test drives the backend directly. Close the client stream because
+        // no transport is running to consume the reload notifications.
+        let (service, _) = LspService::new(Backend::new);
         let backend = service.inner();
         let root = std::env::temp_dir().join(format!("windrust-lsp-poll-{}", std::process::id()));
         std::fs::create_dir_all(&root).expect("workspace exists");

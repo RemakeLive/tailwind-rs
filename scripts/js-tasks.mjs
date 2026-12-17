@@ -24,13 +24,23 @@ function runEach(scriptName, packages) {
   }
 }
 
+function buildNative(args) {
+  const { dir } = packageScript(repositoryRoot, "@windrust/napi", "build:native");
+  const [file, ...prefix] = resolveBin(dir, repositoryRoot, "napi");
+  const separator = args.indexOf("--");
+  const napiArgs = separator < 0 ? args : args.slice(0, separator);
+  const cargoArgs = separator < 0 ? [] : args.slice(separator + 1);
+  runCommand(file, [
+    ...prefix, "build", "--manifest-path", "../../crates/windrust-napi/Cargo.toml",
+    "--output-dir", ".", "--platform", "--release", ...napiArgs, "--", "--locked", ...cargoArgs
+  ], { cwd: dir });
+}
+
 const tasks = {
   build() {
     runEach("build", TS_PACKAGES);
   },
-  "build:native"() {
-    run("@windrust/napi", "build:native");
-  },
+  "build:native": buildNative,
   "prepare:release"() {
     run("@windrust/napi", "prepare:release");
   },
@@ -73,4 +83,4 @@ if (!name || !(name in tasks)) {
   console.error(`usage: node scripts/js-tasks.mjs <${Object.keys(tasks).join("|")}>`);
   process.exit(2);
 }
-tasks[name]();
+tasks[name](process.argv.slice(3));
