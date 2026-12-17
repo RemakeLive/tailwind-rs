@@ -119,6 +119,8 @@ camelCase (`updateSource`, `removeSource`) on both sides.
 
 ## Vite
 
+For installation and a Vue example, see the [Vite integration guide](./VITE.md).
+
 The Vite adapter should:
 
 - initialize one compiler instance,

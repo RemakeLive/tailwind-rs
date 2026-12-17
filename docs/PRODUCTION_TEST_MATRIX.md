@@ -2,6 +2,15 @@
 
 The repository uses layered tests so one failing surface is easy to localize.
 
+## GitHub Actions triggers
+
+CI runs for PRs and pushes to `main` when at least one changed file falls outside the content
+filters. Markdown and the Bun gallery's `src/docs` and `src/components` directories are excluded
+when a change is limited to those paths. Adding or removing tracked files also updates the
+repository manifest, which CI validates. The gallery's build inputs and integration checks can
+trigger the full matrix. To check a presentation change locally, run the [Bun integration gate](#bun-integration-gate).
+For GitHub-hosted coverage, use the workflow's manual dispatch.
+
 ## Fast local loop
 
 ```bash
