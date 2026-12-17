@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -11,6 +12,7 @@ import {
   validateNativeLinks,
   validateNativePrepack
 } from "./validate-package-content.mjs";
+import { requireInstalledNativePlatform } from "./lib/packed-native.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -95,30 +97,165 @@ test("adapter packages declare runtime engines matching the README", () => {
   assert.match(readme, /Bun\*\* 1\.4\+/, "README declares the Bun floor");
 });
 
-test("release check does not fail Bun example smoke when workspace install evidence is unavailable", () => {
-  const source = readFileSync(join(root, "scripts", "release-check.mjs"), "utf8");
-  assert.match(
-    source,
-    /if \(npmReady\) \{[\s\S]*Bun fullstack example verify[\s\S]*\} else \{[\s\S]*skip\("Bun fullstack example verify", "clean npm install failed"\)/,
-    "Bun example smoke checks must be skipped instead of failed when their workspace dependencies were never installed"
-  );
-});
-test("release check runs malformed-input property tests", () => {
-  const source = readFileSync(join(root, "scripts", "release-check.mjs"), "utf8");
-  assert.match(
-    source,
-    /run\("Malformed input property tests", "cargo", \["test", "malformed", "--workspace", "--all-features"\]\)/,
-    "release evidence must include malformed-input property tests"
-  );
+function commandFixture(t) {
+  const directory = mkdtempSync(join(tmpdir(), "windrust-release-test-"));
+  t.after(() => rmSync(directory, { force: true, recursive: true }));
+  return directory;
+}
+
+test("packed smoke requires the installed platform package even with a bundled native addon", (t) => {
+  const project = commandFixture(t);
+  const rootAddon = join(project, "node_modules", nativeRoot.name, nativeBinary);
+  const platformAddon = join(project, "node_modules", linux.name, nativeBinary);
+  const platform = { packageName: linux.name, binary: nativeBinary };
+  mkdirSync(dirname(rootAddon), { recursive: true });
+  writeFileSync(rootAddon, "bundled");
+  assert.throws(() => requireInstalledNativePlatform(project, platform), /did not install/);
+  assert.ok(existsSync(rootAddon));
+
+  mkdirSync(dirname(platformAddon), { recursive: true });
+  writeFileSync(platformAddon, "separate");
+  requireInstalledNativePlatform(project, platform);
+  assert.ok(!existsSync(rootAddon));
+  assert.equal(readFileSync(platformAddon, "utf8"), "separate");
 });
 
-test("release check builds the native artifact before the Vite smoke", () => {
-  const source = readFileSync(join(root, "scripts", "release-check.mjs"), "utf8");
-  const nativeBuild = source.indexOf('runJsTask("Current-platform native build", "build:native")');
-  const viteSmoke = source.indexOf('runReleaseNpm("Vite production smoke", ["run", "smoke:vite"])');
-  assert.notEqual(nativeBuild, -1, "release check includes the native build");
-  assert.notEqual(viteSmoke, -1, "release check includes the Vite smoke");
-  assert.ok(nativeBuild < viteSmoke, "Vite smoke must run after the native artifact is built");
+function runReleaseCheck(t, options = {}) {
+  const directory = commandFixture(t);
+  const preload = join(directory, "commands.cjs");
+  const log = join(directory, "commands.jsonl");
+  writeFileSync(preload, String.raw`
+    const childProcess = require("node:child_process");
+    const { appendFileSync } = require("node:fs");
+    childProcess.spawnSync = (command, args) => {
+      const npm = command === "npm" || args[0]?.endsWith("npm-cli.js");
+      const failedInstall = npm && args.includes("ci") && process.env.TEST_FAILED_INSTALL === "1";
+      appendFileSync(process.env.TEST_COMMAND_LOG, JSON.stringify([command, ...args]) + "\n");
+      const stdout = command === "git" && process.env.TEST_DIRTY === "1"
+        ? " M Cargo.toml\n"
+        : command === "rustup" ? "wasm32-unknown-unknown\n" : "";
+      return { status: failedInstall ? 1 : 0, stdout, stderr: "" };
+    };
+    require("node:module").syncBuiltinESMExports();
+  `);
+  const args = ["--require", preload, join(root, "scripts", "release-check.mjs")];
+  if (options.strict) args.push("--strict");
+  const result = spawnSync(process.execPath, args, {
+    cwd: root,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      TEST_COMMAND_LOG: log,
+      TEST_DIRTY: Number(Boolean(options.dirty)).toString(),
+      TEST_FAILED_INSTALL: Number(Boolean(options.failedInstall)).toString()
+    }
+  });
+  assert.ok(!result.error, result.error?.message);
+  assert.ok(result.stdout.startsWith("windrust local release check"), result.stderr);
+  const commands = readFileSync(log, "utf8").trim().split("\n").map((row) => JSON.parse(row));
+  return { ...result, commands };
+}
+
+test("strict release check verifies clean Cargo packages with the locked dependencies", (t) => {
+  const result = runReleaseCheck(t, { strict: true });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.commands[0], ["git", "status", "--porcelain"]);
+  assert.deepEqual(result.commands.find(([command, task]) => command === "cargo" && task === "package"),
+    ["cargo", "package", "--locked", "--workspace"]);
+  const lockable = new Set(["build", "check", "clippy", "package", "test", "bench"]);
+  const rust = result.commands.filter(([command, task, ...args]) =>
+    command === "cargo" && (lockable.has(task) || lockable.has(args[0])));
+  assert.ok(rust.length >= 10);
+  for (const command of rust) assert.ok(command.includes("--locked"), command.join(" "));
+  assert.ok(rust.some((command) => command.includes("test") && command.includes("malformed")));
+});
+
+test("strict release check rejects a dirty checkout before running build commands", (t) => {
+  const result = runReleaseCheck(t, { strict: true, dirty: true });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /requires a clean Git checkout/);
+  assert.deepEqual(result.commands, [["git", "status", "--porcelain"]]);
+});
+
+test("lenient release check skips Bun example smoke when the workspace install fails", (t) => {
+  const result = runReleaseCheck(t, { failedInstall: true });
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /SKIP Bun fullstack example verify \(clean npm install failed\)/);
+  assert.match(result.stdout, /SKIP Bun fullstack production build \(clean npm install failed\)/);
+  assert.ok(!result.commands.some(([command, ...args]) =>
+    command === "bun" && args.some((arg) => /(?:verify|production-build)\.ts$/.test(arg))));
+  assert.deepEqual(result.commands.find(([command, task]) => command === "cargo" && task === "package"),
+    ["cargo", "package", "--locked", "--workspace", "--allow-dirty", "--no-verify"]);
+});
+
+test("release check builds the native artifact before the Vite smoke", (t) => {
+  const supportedTargets = ["win32:x64", "linux:x64", "darwin:arm64", "darwin:x64"];
+  if (!supportedTargets.includes(`${process.platform}:${process.arch}`)) {
+    return t.skip("Vite's local native smoke requires an advertised native target");
+  }
+  const result = runReleaseCheck(t);
+  assert.equal(result.status, 0, result.stderr);
+  const nativeBuild = result.commands.findIndex((args) => args.includes("build:native"));
+  const viteSmoke = result.commands.findIndex((args) => args.includes("smoke:vite"));
+  assert.ok(nativeBuild >= 0 && viteSmoke > nativeBuild);
+});
+
+test("wasm-bindgen crate, lockfile, and build tool versions agree", () => {
+  const manifest = readFileSync(join(root, "crates/windrust-wasm/Cargo.toml"), "utf8");
+  const lock = readFileSync(join(root, "Cargo.lock"), "utf8");
+  const installer = readFileSync(join(root, ".github/actions/linux-rust-tool/action.yml"), "utf8");
+  const version = manifest.match(/wasm-bindgen = "=([\d.]+)"/)?.[1];
+  assert.ok(version, "the crate requires an exact wasm-bindgen pin");
+  assert.equal(lock.match(/name = "wasm-bindgen"\nversion = "([\d.]+)"/)?.[1], version);
+  assert.equal(installer.match(/wasm-bindgen\)\s+repository=wasm-bindgen\/wasm-bindgen\s+tag=([\d.]+)/)?.[1],
+    version);
+});
+
+test("scoped packages declare public access and npm publishing stays outside GitHub", () => {
+  const packages = readdirSync(join(root, "packages")).map((name) => `packages/${name}/package.json`);
+  const platformDir = "packages/windrust-napi/npm";
+  packages.push(...readdirSync(join(root, platformDir)).map((name) => `${platformDir}/${name}/package.json`));
+  for (const file of packages) {
+    const pkg = readJson(file);
+    assert.equal(pkg.publishConfig?.access, "public", pkg.name);
+  }
+  const { scripts } = readJson("packages/windrust-napi/package.json");
+  assert.equal(scripts.prepublishOnly, scripts["prepare:release"]);
+  assert.match(scripts.prepublishOnly, /--no-gh-release --skip-optional-publish$/);
+});
+
+test("hosted benchmark comparison tolerates noise and gates significant regressions", (t) => {
+  const directory = commandFixture(t);
+  const baseline = join(directory, "baseline.tsv");
+  const current = join(directory, "current.tsv");
+  const header = "case\titerations\tsamples\tmedian_ns\tvariance_ns2\n";
+  writeFileSync(baseline, `${header}compile\t7\t9\t100\t1\n`);
+  const check = (row, ...flags) => {
+    writeFileSync(current, header + row + "\n");
+    return spawnSync(process.execPath,
+      [join(root, "scripts/check-benchmark-regression.mjs"), baseline, current, ...flags],
+      { encoding: "utf8" });
+  };
+  assert.equal(check("compile\t7\t9\t125\t1").status, 0);
+  assert.equal(check("compile\t7\t9\t130\t1600").status, 0);
+  const regression = check("compile\t7\t9\t130\t1");
+  assert.equal(regression.status, 1);
+  assert.match(regression.stdout, /compile increased 30\.0%/);
+  assert.equal(check("compile\t7\t9\t130\t1", "--acknowledged").status, 0);
+  assert.match(check("compile\t8\t9\t130\t1").stderr, /no comparable workloads/);
+  assert.match(check("compile\t7\t9\t130\tinvalid").stderr, /Invalid benchmark summary row/);
+});
+
+test("Bun docs and demo components have no dead hash links", () => {
+  for (const segment of ["docs", "components"]) {
+    const directory = join(root, "examples/bun/src", segment);
+    const files = readdirSync(directory, { recursive: true })
+      .filter((file) => /\.tsx?$/.test(file));
+    assert.ok(files.length > 0);
+    for (const file of files) {
+      assert.doesNotMatch(readFileSync(join(directory, file), "utf8"), /href=["']#["']/, file);
+    }
+  }
 });
 
 test("direct adapter tests build generated entrypoints and native coverage is explicit", () => {

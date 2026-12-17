@@ -3,6 +3,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createCompiler,
+  formatDiagnostic as formatCompilerDiagnostic,
   type BuildResult,
   type Compiler,
   type CompilerOptions,
@@ -29,9 +30,8 @@ export interface WindRustBunOptions extends CompilerOptions {
  * Creates a Bun plugin that extracts the current build's source graph and
  * exposes the generated stylesheet as a virtual CSS module.
  *
- * The compiler is recreated for each Bun build cycle and rehydrated from the latest source
- * snapshot. Bun may omit unchanged modules during incremental rebuilds, so source contents are
- * retained independently of callback order.
+ * The compiler retains its state across Bun rebuilds, applying only changed source contents
+ * and dropping unreachable sources when the module graph is complete.
  */
 export function windrust(options: WindRustBunOptions = {}): BunPlugin {
   const specifiers = options.specifier === undefined ? [DEFAULT_SPECIFIER, "utilitycss"] : [options.specifier];
@@ -44,42 +44,13 @@ export function windrust(options: WindRustBunOptions = {}): BunPlugin {
   const moduleImports = new Map<string, readonly string[] | undefined>();
   const observedThisBuild = new Set<string>();
 
-  const createBuildCompiler = (): void => {
-    buildNumber += 1;
-    const previous = compiler;
-    compiler = undefined;
-    previous?.dispose();
-    const next = createCompiler({
+  const requireCompiler = (): Compiler => {
+    return compiler ??= createCompiler({
       pretty: options.pretty,
       config: options.config,
       browserTarget: options.browserTarget,
       native: options.native
     });
-    try {
-      for (const [id, source] of moduleSources) {
-        next.updateSource(id, source, id);
-      }
-    } catch (error) {
-      next.dispose();
-      throw error;
-    }
-    compiler = next;
-    if (options.debug) {
-      const moduleCount = moduleSources.size;
-      const moduleLabel = moduleCount === 1 ? "source module" : "source modules";
-      console.info(`[windrust] build #${buildNumber} started (${moduleCount} retained ${moduleLabel})`);
-    }
-  };
-
-  const requireCompiler = (): Compiler => {
-    if (!compiler) {
-      createBuildCompiler();
-    }
-    const current = compiler;
-    if (!current) {
-      throw new Error("windrust Bun plugin failed to create a compiler");
-    }
-    return current;
   };
 
   const pruneSourceGraph = (entrypoints: readonly string[] | undefined): void => {
@@ -120,7 +91,13 @@ export function windrust(options: WindRustBunOptions = {}): BunPlugin {
     setup(build): void {
       build.onStart(() => {
         observedThisBuild.clear();
-        createBuildCompiler();
+        buildNumber += 1;
+        requireCompiler();
+        if (options.debug) {
+          const moduleCount = moduleSources.size;
+          const moduleLabel = moduleCount === 1 ? "source module" : "source modules";
+          console.info(`[windrust] build #${buildNumber} started (${moduleCount} retained ${moduleLabel})`);
+        }
       });
 
       build.onResolve({ filter: specifierFilter }, () => ({
@@ -134,11 +111,11 @@ export function windrust(options: WindRustBunOptions = {}): BunPlugin {
         if (moduleSources.get(sourceId) !== source) {
           // Bun reports parser errors. An incomplete scan prevents unsafe pruning.
           const imports = await moduleSpecifiers(sourceId, source).catch(() => undefined);
+          requireCompiler().updateSource(sourceId, source, sourceId);
           moduleImports.set(sourceId, imports);
+          moduleSources.set(sourceId, source);
         }
-        moduleSources.set(sourceId, source);
         observedThisBuild.add(sourceId);
-        requireCompiler().updateSource(sourceId, source, sourceId);
 
         // Returning undefined preserves Bun's native loader and parser for the
         // module. The adapter only observes source content for extraction.
@@ -230,12 +207,7 @@ function formatDiagnostic(diagnostic: Diagnostic, sourceText?: string): string {
   const location = sourceText !== undefined && diagnostic.start !== undefined
     ? formatSourceLocation(sourceText, diagnostic.start, diagnostic.end)
     : "";
-  const help = diagnostic.help ? `\n  help: ${diagnostic.help}` : "";
-  const explanation = diagnostic.explanation ? `\n  explanation: ${diagnostic.explanation}` : "";
-  const suggestions = diagnostic.suggestions && diagnostic.suggestions.length > 0
-    ? `\n  suggestions: ${diagnostic.suggestions.join(", ")}`
-    : "";
-  return `${source}${span}${location}: ${diagnostic.message} [${diagnostic.code}]${help}${explanation}${suggestions}`;
+  return formatCompilerDiagnostic(diagnostic, source + span + location);
 }
 
 function formatSourceLocation(source: string, start: number, end?: number): string {

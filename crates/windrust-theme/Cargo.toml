@@ -11,6 +11,7 @@ readme.workspace = true
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+windrust-css-ir = { version = "0.2.0", path = "../windrust-css-ir" }
 
 [lints]
 workspace = true

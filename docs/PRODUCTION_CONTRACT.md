@@ -40,4 +40,5 @@ Every release MUST pass:
 - JavaScript lint, typecheck, and tests
 - release builds for every declared N-API target and a WASM smoke test
 - dependency, license, and package-content audits
-- scanner/extractor benchmarks and fuzzing or property-based malformed-input tests
+- scanner/extractor benchmarks under the [CI regression policy](PERFORMANCE.md) and fuzzing or
+  property-based malformed-input tests

@@ -75,8 +75,8 @@ HTML references the virtual stylesheet without a generated development file:
 
 The plugin MUST:
 
-- rebuild compiler state from a persistent normalized-module source snapshot for each Bun build
-  cycle, because Bun may omit unchanged modules during incremental rebuilds;
+- retain a compiler across build cycles and update its normalized source entries only when file
+  contents change, because Bun may omit unchanged modules during incremental rebuilds;
 - collect `.html`, `.htm`, JavaScript, TypeScript, JSX/TSX, Vue, Svelte, and Astro modules through
   Bun `onLoad` hooks;
 - defer the virtual CSS load until source modules have been loaded;
@@ -124,7 +124,10 @@ and `capabilities` return typed objects that retain the compiler's existing
 introspection field names, such as `grammar_version`. `build()` returns
 `{ css, diagnostics, stats }` with camelCase counters.
 
-Use `createWasmCompilerAdapter(module, ...)` with a module you initialize.
+The bundled factory uses one WASM module per loaded adapter. Call it with the same
+`moduleSource` for subsequent instances. Use `createWasmCompilerAdapter(module, ...)` to wrap a
+separately initialized module. Native and WASM calls accept up to 100,000 explicit candidates per
+source update.
 Existing raw factories return `WasmCompiler`, whose introspection methods
 return JSON strings and whose explicit candidate method is
 `updateSourceWithCandidates`.
@@ -139,8 +142,9 @@ The Vite adapter should:
 - translate file changes into incremental updates,
 - remove source state from watcher delete notifications,
 - invalidate virtual CSS modules as needed,
-- preserve source errors,
-- keep dev and build semantics aligned.
+- preserve diagnostic severity, explanations, and suggestions,
+- keep dev and build semantics aligned,
+- dispose the compiler when a one-off build or the watch session closes.
 
 The virtual module is:
 

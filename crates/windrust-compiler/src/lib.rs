@@ -18,7 +18,9 @@ use windrust_diagnostics::{Diagnostic, DiagnosticBag, DiagnosticCode, Severity};
 use windrust_scanner::{scan_checked, ExtractionMode};
 use windrust_span::{validate_source_len, SourceSizeError};
 use windrust_span::{SourceId, Span};
-use windrust_syntax::{parse, selector_subject_end, CandidateAstOwned, GRAMMAR_VERSION};
+use windrust_syntax::{
+    parse, selector_subject_end, CandidateAstOwned, ParseError, GRAMMAR_VERSION,
+};
 use windrust_theme::Theme;
 use windrust_utilities::{resolve, ResolvedUtility, UtilityErrorKind, UtilityRegistry};
 use windrust_variants::{
@@ -27,6 +29,9 @@ use windrust_variants::{
 };
 
 pub use windrust_css_ir::{BrowserSupportReport, BrowserTarget, CssFeature};
+
+/// Maximum explicitly supplied candidates accepted in one adapter source update.
+pub const MAX_ADAPTER_CANDIDATES: usize = 100_000;
 
 /// Compatibility label attached to candidate reports.
 ///
@@ -797,10 +802,11 @@ impl CompileStats {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct CandidateCacheEntry {
     rules: Vec<windrust_css_ir::CssRule>,
     diagnostics: Vec<Diagnostic>,
+    syntax_error: Option<ParseError>,
 }
 
 /// A compiler instance with deterministic source identity storage.
@@ -993,7 +999,7 @@ impl Compiler {
                 collect_animation_names(rule, &mut animation_names);
                 rules.push(rule);
             }
-            for diagnostic in &entry.diagnostics {
+            if entry.syntax_error.is_some() || !entry.diagnostics.is_empty() {
                 for source_id in source_ids {
                     if let Some(spans) = self
                         .source_candidates
@@ -1001,9 +1007,17 @@ impl Compiler {
                         .and_then(|candidates| candidates.get(raw))
                     {
                         for span in spans {
-                            diagnostics.push(
-                                diagnostic.clone().with_source(source_id.clone()).with_span(*span),
-                            );
+                            if let Some(error) = &entry.syntax_error {
+                                diagnostics.push(error.to_diagnostic(source_id.clone(), *span));
+                            }
+                            for diagnostic in &entry.diagnostics {
+                                diagnostics.push(
+                                    diagnostic
+                                        .clone()
+                                        .with_source(source_id.clone())
+                                        .with_span(*span),
+                                );
+                            }
                         }
                     }
                 }
@@ -1140,7 +1154,31 @@ impl Compiler {
         })
     }
 
+    /// Applies a parsed candidate's variants to authored declarations in an `@apply` batch.
+    #[allow(clippy::result_large_err)]
+    pub fn compose_authored_declarations(
+        &self,
+        candidate: &windrust_syntax::CandidateAst<'_>,
+        selector: &str,
+        declarations: Vec<CssDeclaration>,
+        source: SourceId,
+        span: Span,
+    ) -> Result<CssRule, Diagnostic> {
+        let theme = self.config.theme();
+        let variants = self.config.variants();
+        let order = OrderKey::new(0, variants.order(candidate, theme), 0, 0)
+            .with_width_order(windrust_variants::width_variant_ordering(candidate, theme, variants))
+            .with_container_width_order(windrust_variants::container_width_constraint_ordering(
+                candidate, theme,
+            ));
+        let rule = CssRule::style(order, selector, declarations);
+        windrust_variants::apply(candidate, rule, theme, variants)
+            .map_err(|error| error.to_diagnostic(source, span))
+    }
+
     /// Compiles all candidates in one explicit composition batch.
+    ///
+    /// Candidates within the same layer and variant context retain their authored sequence.
     #[must_use]
     pub fn compose(&mut self, input: CompositionInput<'_>) -> CompositionOutput {
         let mut rules = Vec::new();
@@ -1168,7 +1206,7 @@ impl Compiler {
             collect_animation_names(rule, &mut animation_names);
         }
         rules.extend(animation_keyframe_rules(&animation_names));
-        rules.sort_by(CssRule::compare_order);
+        rules.sort_by(CssRule::compare_variant_order);
         CompositionOutput {
             rules,
             diagnostics,
@@ -2449,15 +2487,15 @@ fn compile_candidate(raw: &str, config: &CompilerConfig) -> CandidateCacheEntry 
         Ok(candidate) => candidate,
         Err(error) => {
             return CandidateCacheEntry {
-                rules: Vec::new(),
-                diagnostics: vec![error.to_diagnostic(diagnostic_source, diagnostic_span)],
+                syntax_error: Some(error),
+                ..CandidateCacheEntry::default()
             };
         }
     };
     let utility = match resolve(&candidate, config.theme(), config.utilities()) {
         Ok(utility) => utility,
         Err(error) if error.kind() == UtilityErrorKind::UnknownUtility => {
-            return CandidateCacheEntry { rules: Vec::new(), diagnostics: Vec::new() };
+            return CandidateCacheEntry::default();
         }
         // Bare dynamic families can be author-owned classes rather than mistyped utilities.
         Err(error)
@@ -2468,12 +2506,12 @@ fn compile_candidate(raw: &str, config: &CompilerConfig) -> CandidateCacheEntry 
                 && candidate.utility().modifier().is_none()
                 && !candidate.utility().is_negative() =>
         {
-            return CandidateCacheEntry { rules: Vec::new(), diagnostics: Vec::new() };
+            return CandidateCacheEntry::default();
         }
         Err(error) => {
             return CandidateCacheEntry {
-                rules: Vec::new(),
                 diagnostics: vec![error.to_diagnostic(diagnostic_source, diagnostic_span)],
+                ..CandidateCacheEntry::default()
             };
         }
     };
@@ -2488,8 +2526,8 @@ fn compile_candidate(raw: &str, config: &CompilerConfig) -> CandidateCacheEntry 
         Ok(rules) => rules,
         Err(error) => {
             return CandidateCacheEntry {
-                rules: Vec::new(),
                 diagnostics: vec![error.to_diagnostic(diagnostic_source, diagnostic_span)],
+                ..CandidateCacheEntry::default()
             };
         }
     };
@@ -2500,7 +2538,7 @@ fn compile_candidate(raw: &str, config: &CompilerConfig) -> CandidateCacheEntry 
             &rule.browser_support(config.browser_target()),
         );
     }
-    CandidateCacheEntry { rules, diagnostics }
+    CandidateCacheEntry { rules, diagnostics, ..CandidateCacheEntry::default() }
 }
 
 fn extend_browser_diagnostics(diagnostics: &mut Vec<Diagnostic>, report: &BrowserSupportReport) {

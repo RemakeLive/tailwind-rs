@@ -147,16 +147,24 @@ test("rebuilds from the current graph without stale replacement or deleted-sourc
     "source.ts": 'export const classes = "p-4";'
   });
   let constructors = 0;
+  let updates = 0;
   class CountingNativeCompiler extends FakeNativeCompiler {
     public constructor(pretty = false) {
       super(pretty);
       constructors += 1;
+    }
+    public override updateSource(id: string, content: string): void {
+      updates += 1;
+      super.updateSource(id, content);
     }
   }
   const plugin = windrust({ native: CountingNativeCompiler });
   try {
     const first = await build(root, plugin, "entry.ts");
     assert.match(first.css, /\.p-4\s*\{\s*padding:\s*1rem;/);
+    const initialUpdates = updates;
+    await build(root, plugin, "entry.ts");
+    assert.equal(updates, initialUpdates);
 
     await writeFile(join(root, "source.ts"), 'export const classes = "p-8";');
     const second = await build(root, plugin, "entry.ts");
@@ -166,7 +174,7 @@ test("rebuilds from the current graph without stale replacement or deleted-sourc
     await writeFile(join(root, "entry.ts"), 'import "windrust";');
     const third = await build(root, plugin, "entry.ts");
     assert.doesNotMatch(third.css, /\.p-(?:4|8)\s*\{/);
-    assert.equal(constructors, 3);
+    assert.equal(constructors, 1);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -608,22 +616,22 @@ test("re-resolves imports whose unchanged importer was not replayed", async () =
   }
 });
 
-test("retries a failed compiler replacement from the next loader", async () => {
+test("retries initial compiler creation from the next loader", async () => {
   let attempts = 0;
   class IntermittentNativeCompiler extends FakeNativeCompiler {
     public constructor(pretty = false) {
       super(pretty);
-      if (++attempts === 2) {
+      if (++attempts === 1) {
         throw new Error("temporary native loading error");
       }
     }
   }
 
   const hooks = captureHooks(windrust({ native: IntermittentNativeCompiler }));
-  await hooks.start();
   assert.throws(() => hooks.start(), /temporary native loading error/);
   assert.equal(await hooks.css(), "");
-  assert.equal(attempts, 3);
+  await hooks.start();
+  assert.equal(attempts, 2);
 });
 
 function captureHooks(plugin: ReturnType<typeof windrust>, entrypoints?: readonly string[]) {

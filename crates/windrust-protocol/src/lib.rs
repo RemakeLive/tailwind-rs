@@ -6,12 +6,13 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use std::{error::Error, fmt};
+use std::{collections::BTreeMap, error::Error, fmt};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use windrust_compiler::{
     CandidateInput, CapabilityManifest, CompatibilityProfile, CompileOutput, Compiler,
     CompilerConfig, CompilerError, ExplainRequest, ExplainResult, SourceInput, ValidationResult,
+    MAX_ADAPTER_CANDIDATES,
 };
 use windrust_config::{parse_css, parse_json, ConfigError};
 use windrust_css_ir::CssSerializationMode;
@@ -29,7 +30,13 @@ pub const PROTOCOL_VERSION_V3: u16 = 3;
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum explicitly supplied candidates in one source update.
-pub const MAX_REQUEST_CANDIDATES: usize = 100_000;
+pub const MAX_REQUEST_CANDIDATES: usize = MAX_ADAPTER_CANDIDATES;
+
+/// Maximum distinct sources retained by a protocol session.
+pub const MAX_SESSION_SOURCES: usize = 4_096;
+
+/// Maximum combined retained source update payload in bytes.
+pub const MAX_SESSION_BYTES: usize = 128 * 1024 * 1024;
 
 /// A candidate supplied by an AST-assisted host extractor.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -251,6 +258,20 @@ pub enum ProtocolError {
         /// Number of supplied candidates.
         count: usize,
     },
+    /// The selected response schema differs from the initialized session.
+    VersionMismatch {
+        /// Negotiated protocol version.
+        negotiated: u16,
+        /// Schema requested by the entry point.
+        requested: u16,
+    },
+    /// Adding a distinct source would exceed the session source limit.
+    TooManySources,
+    /// Retaining the update would exceed the session byte limit.
+    SessionTooLarge {
+        /// Combined retained bytes after the proposed update.
+        length: usize,
+    },
     /// The compiler rejected a request.
     Compiler(CompilerError),
     /// A candidate used an invalid half-open span.
@@ -283,6 +304,13 @@ impl fmt::Display for ProtocolError {
             Self::TooManyCandidates { count } => write!(
                 formatter,
                 "protocol source update exceeds {MAX_REQUEST_CANDIDATES} candidates ({count} supplied)"
+            ),
+            Self::VersionMismatch { negotiated, requested } => write!(
+                formatter, "protocol session negotiated v{negotiated}, not v{requested}"
+            ),
+            Self::TooManySources => write!(formatter, "protocol session exceeds {MAX_SESSION_SOURCES} sources"),
+            Self::SessionTooLarge { length } => write!(
+                formatter, "protocol session exceeds {MAX_SESSION_BYTES} retained bytes ({length} bytes)"
             ),
             Self::Compiler(error) => error.fmt(formatter),
             Self::InvalidCandidateSpan { start, end } => {
@@ -326,13 +354,20 @@ impl From<CompilerError> for ProtocolError {
 pub struct ProtocolSession {
     compiler: Option<Compiler>,
     protocol_version: Option<u16>,
+    source_lengths: BTreeMap<SourceId, usize>,
+    source_bytes: usize,
 }
 
 impl ProtocolSession {
     /// Creates an uninitialized protocol session.
     #[must_use]
     pub const fn new() -> Self {
-        Self { compiler: None, protocol_version: None }
+        Self {
+            compiler: None,
+            protocol_version: None,
+            source_lengths: BTreeMap::new(),
+            source_bytes: 0,
+        }
     }
 
     /// Handles one typed request using the legacy v2 response schema.
@@ -350,7 +385,17 @@ impl ProtocolSession {
         request: ProtocolRequest,
         schema_version: u16,
     ) -> Result<Response, ProtocolError> {
-        validate_request_size(&request)?;
+        let length = validate_request_size(&request)?;
+        if !matches!(request, ProtocolRequest::Initialize { .. }) {
+            if let Some(negotiated) =
+                self.protocol_version.filter(|version| *version != schema_version)
+            {
+                return Err(ProtocolError::VersionMismatch {
+                    negotiated,
+                    requested: schema_version,
+                });
+            }
+        }
         match request {
             ProtocolRequest::Initialize { protocol_version, pretty, config_source } => {
                 if protocol_version != schema_version {
@@ -382,15 +427,26 @@ impl ProtocolSession {
                 }
                 self.compiler = Some(Compiler::new(config));
                 self.protocol_version = Some(protocol_version);
+                self.source_lengths.clear();
+                self.source_bytes = 0;
                 Ok(Response::Initialized(protocol_version))
             }
             ProtocolRequest::UpdateSource { id, path, content, candidates } => {
                 let compiler = self.compiler.as_mut().ok_or(ProtocolError::NotInitialized)?;
                 let source_id = SourceId::new(id);
-                let source = match path {
-                    Some(path) => SourceInput::new(source_id, content).with_path(path),
-                    None => SourceInput::new(source_id, content),
-                };
+                let previous_length = self.source_lengths.get(&source_id);
+                if previous_length.is_none() && self.source_lengths.len() >= MAX_SESSION_SOURCES {
+                    return Err(ProtocolError::TooManySources);
+                }
+                let source_bytes =
+                    self.source_bytes - previous_length.copied().unwrap_or(0) + length;
+                if source_bytes > MAX_SESSION_BYTES {
+                    return Err(ProtocolError::SessionTooLarge { length: source_bytes });
+                }
+                let mut source = SourceInput::new(source_id.clone(), content);
+                if let Some(path) = path {
+                    source = source.with_path(path);
+                }
                 if let Some(candidates) = candidates {
                     let candidates = candidates
                         .into_iter()
@@ -420,11 +476,17 @@ impl ProtocolSession {
                 } else {
                     compiler.update_source(source)?;
                 }
+                self.source_lengths.insert(source_id, length);
+                self.source_bytes = source_bytes;
                 Ok(Response::Updated)
             }
             ProtocolRequest::RemoveSource { id } => {
                 let compiler = self.compiler.as_mut().ok_or(ProtocolError::NotInitialized)?;
-                let existed = compiler.remove_source(&SourceId::new(id));
+                let source = SourceId::new(id);
+                let existed = compiler.remove_source(&source);
+                if let Some(length) = self.source_lengths.remove(&source) {
+                    self.source_bytes -= length;
+                }
                 Ok(Response::Removed(existed))
             }
             ProtocolRequest::Build => {
@@ -452,6 +514,8 @@ impl ProtocolSession {
             ProtocolRequest::Reset => {
                 let compiler = self.compiler.as_mut().ok_or(ProtocolError::NotInitialized)?;
                 compiler.reset();
+                self.source_lengths.clear();
+                self.source_bytes = 0;
                 Ok(Response::Reset)
             }
         }
@@ -512,7 +576,7 @@ fn validate_request_bytes(length: usize) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-fn validate_request_size(request: &ProtocolRequest) -> Result<(), ProtocolError> {
+fn validate_request_size(request: &ProtocolRequest) -> Result<usize, ProtocolError> {
     let optional_len = |text: &Option<String>| text.as_deref().map_or(0, str::len);
     let length = match request {
         ProtocolRequest::Initialize { config_source, .. } => optional_len(config_source),
@@ -535,7 +599,8 @@ fn validate_request_size(request: &ProtocolRequest) -> Result<(), ProtocolError>
         }
         _ => 0,
     };
-    validate_request_bytes(length)
+    validate_request_bytes(length)?;
+    Ok(length)
 }
 
 fn parse_compatibility(
@@ -1942,6 +2007,100 @@ mod tests {
         receive(&mut session, update);
         receive(&mut session, initialize);
         assert_eq!(receive(&mut session, build)["result"]["css"], "");
+    }
+
+    #[test]
+    fn rejects_typed_requests_through_a_different_schema() {
+        let mut session = ProtocolSession::new();
+        receive(&mut session, json!({"type":"initialize", "protocolVersion":3}));
+        let wrong_schema = ProtocolRequest::UpdateSource {
+            id: "app".into(),
+            content: "p-4".into(),
+            path: None,
+            candidates: None,
+        };
+        assert!(matches!(
+            session.handle(wrong_schema),
+            Err(ProtocolError::VersionMismatch { negotiated: 3, requested: 2 })
+        ));
+        assert_eq!(receive(&mut session, json!({"type":"build"}))["result"]["css"], "");
+        receive(&mut session, json!({"type":"initialize", "protocolVersion":2}));
+        assert!(matches!(
+            session.handle_v3(ProtocolRequest::Build),
+            Err(ProtocolError::VersionMismatch { negotiated: 2, requested: 3 })
+        ));
+    }
+
+    #[test]
+    fn rejected_candidate_update_does_not_replace_source_or_charge_budget() {
+        let mut session = ProtocolSession::new();
+        receive(&mut session, json!({"type":"initialize","protocolVersion":2}));
+        receive(&mut session, json!({"type":"updateSource","id":"app","content":"p-4"}));
+        let used = session.source_bytes;
+        let error = session
+            .handle_json(
+                &json!({
+                    "type":"updateSource", "id":"app", "content":"p-8",
+                    "candidates":[{"raw":"p-7","start":0,"end":3}]
+                })
+                .to_string(),
+            )
+            .expect_err("invalid replacement");
+        assert!(matches!(error, ProtocolError::InvalidCandidateSpan { .. }));
+        assert_eq!(session.source_bytes, used);
+        assert_eq!(
+            receive(&mut session, json!({"type":"build"}))["result"]["css"],
+            ".p-4{padding:1rem;}"
+        );
+        receive(&mut session, json!({"type":"removeSource","id":"app"}));
+        assert_eq!(session.source_bytes, 0);
+    }
+
+    #[test]
+    fn rejects_updates_at_the_session_byte_limit_without_changing_the_graph() {
+        let mut session = ProtocolSession::new();
+        receive(&mut session, json!({"type":"initialize","protocolVersion":2}));
+        // Simulate the bytes of a large existing source without allocating a large fixture.
+        session
+            .source_lengths
+            .insert(windrust_span::SourceId::new("large"), super::MAX_SESSION_BYTES);
+        session.source_bytes = super::MAX_SESSION_BYTES;
+
+        let request = ProtocolRequest::UpdateSource {
+            id: "app".into(),
+            content: "p-4".into(),
+            path: None,
+            candidates: None,
+        };
+        assert!(matches!(session.handle(request), Err(ProtocolError::SessionTooLarge { .. })));
+        assert_eq!(session.source_lengths.len(), 1);
+        assert_eq!(session.source_bytes, super::MAX_SESSION_BYTES);
+        assert_eq!(receive(&mut session, json!({"type":"build"}))["result"]["css"], "");
+    }
+
+    #[test]
+    fn releases_source_slots_on_remove_and_reset() {
+        let mut session = ProtocolSession::new();
+        receive(&mut session, json!({"type":"initialize","protocolVersion":2}));
+        let request = |id: String| ProtocolRequest::UpdateSource {
+            id,
+            content: String::new(),
+            path: None,
+            candidates: None,
+        };
+        for index in 0..super::MAX_SESSION_SOURCES {
+            session.handle(request(index.to_string())).expect("within budget");
+        }
+        assert!(matches!(
+            session.handle(request("extra".into())),
+            Err(ProtocolError::TooManySources)
+        ));
+        session.handle(request("0".into())).expect("replacement needs no new slot");
+        receive(&mut session, json!({"type":"removeSource","id":"0"}));
+        session.handle(request("extra".into())).expect("slot recovered");
+        receive(&mut session, json!({"type":"reset"}));
+        assert_eq!(session.source_bytes, 0);
+        assert!(session.source_lengths.is_empty());
     }
 
     #[test]

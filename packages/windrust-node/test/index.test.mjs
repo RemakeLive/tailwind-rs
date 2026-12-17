@@ -230,3 +230,35 @@ test("requests host extraction when candidates are not supplied", () => {
   compiler.updateSource("src/App.tsx", '<div className="flex" />', "src/App.tsx");
   assert.deepEqual(calls[0][3], [{ raw: "flex", start: 24, end: 28 }]);
 });
+
+test("rejects malformed introspection JSON and unexpected nested values", () => {
+  class FakeNativeCompiler {
+    explain() {
+      return "{";
+    }
+    validate() {
+      return { candidate: "flex", status: "Valid", valid: true, diagnostics: [false], alternatives: [] };
+    }
+  }
+  const compiler = createCompiler({ native: FakeNativeCompiler });
+
+  assert.throws(() => compiler.explain("flex"), { name: "SyntaxError", message: /introspection JSON/ });
+  assert.throws(() => compiler.validate("flex"), { name: "TypeError", message: /introspection result/ });
+});
+
+test("rejects misspelled browser targets and candidate fields before calling native code", () => {
+  class FakeNativeCompiler {
+    updateSource() {
+      assert.fail("unexpected native source update");
+    }
+  }
+  assert.throws(
+    () => createCompiler({ native: FakeNativeCompiler, browserTarget: "legcay" }),
+    /unknown browser target/
+  );
+  const compiler = createCompiler({ native: FakeNativeCompiler });
+  assert.throws(
+    () => compiler.updateSource("app", "flex", undefined, [{ raw: "flex", start: 0, end: 4, extractionmode: "ast" }]),
+    /unknown candidate input field/
+  );
+});

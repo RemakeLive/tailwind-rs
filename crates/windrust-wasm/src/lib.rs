@@ -9,8 +9,10 @@
 #![deny(missing_docs)]
 
 use serde::{Deserialize, Serialize};
-use wasm_bindgen::prelude::*;
-use windrust_compiler::{CandidateInput, Compiler, CompilerConfig, SourceInput};
+use wasm_bindgen::{prelude::*, JsCast};
+use windrust_compiler::{
+    CandidateInput, Compiler, CompilerConfig, SourceInput, MAX_ADAPTER_CANDIDATES,
+};
 use windrust_config::{parse_css, parse_json, ConfigFile};
 use windrust_css_ir::{BrowserTarget, CssSerializationMode};
 use windrust_diagnostics::{Diagnostic, Severity};
@@ -120,6 +122,7 @@ fn wasm_build_result(output: &windrust_compiler::CompileOutput) -> WasmBuildResu
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WasmCandidateInput {
     raw: String,
     start: u32,
@@ -189,10 +192,31 @@ impl WasmCompiler {
         path: Option<String>,
         candidates: JsValue,
     ) -> Result<(), JsValue> {
-        let inputs = serde_wasm_bindgen::from_value::<Vec<WasmCandidateInput>>(candidates)
-            .map_err(|error| js_error(format_args!("invalid candidate list: {error}")))?
-            .into_iter()
-            .map(|candidate| {
+        if !candidates.is_array() {
+            return Err(js_error("candidate list must be an array"));
+        }
+        let candidates: &js_sys::Array = candidates.unchecked_ref();
+        if candidates.length() as usize > MAX_ADAPTER_CANDIDATES {
+            return Err(js_error(format_args!(
+                "source update exceeds {MAX_ADAPTER_CANDIDATES} candidates"
+            )));
+        }
+        let inputs = candidates
+            .iter()
+            .map(|value| {
+                if !value.is_object() || value.is_array() {
+                    return Err("each candidate must be an object".to_owned());
+                }
+                // serde-wasm-bindgen reads known struct fields directly, so unknown keys
+                // must be checked on the object before deserializing it.
+                let object: &js_sys::Object = value.unchecked_ref();
+                for key in js_sys::Object::keys(object).iter().filter_map(|key| key.as_string()) {
+                    if !matches!(key.as_str(), "raw" | "start" | "end" | "extractionMode") {
+                        return Err(format!("unknown field `{key}` in candidate"));
+                    }
+                }
+                let candidate: WasmCandidateInput = serde_wasm_bindgen::from_value(value)
+                    .map_err(|error| format!("invalid candidate: {error}"))?;
                 let span = Span::new(candidate.start, candidate.end)
                     .ok_or_else(|| "candidate start must not exceed candidate end".to_owned())?;
                 let input = CandidateInput::new(candidate.raw, span);
@@ -341,7 +365,7 @@ fn build_compiler(
     let config = config_source.map(parse_config_source).transpose()?;
     let target = match browser_target {
         Some(target) => BrowserTarget::parse(target)
-            .ok_or_else(|| format!("unknown browser target `{target}`"))?,
+            .map_err(|error| format!("unknown browser target `{}`", error.input()))?,
         None => config.as_ref().map(ConfigFile::browser_target).unwrap_or(BrowserTarget::Modern),
     };
     let mode = pretty.map_or_else(

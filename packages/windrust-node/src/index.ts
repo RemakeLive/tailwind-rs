@@ -13,6 +13,21 @@ export interface Diagnostic {
   readonly suggestions?: readonly string[];
 }
 
+/** Formats compiler diagnostics for build tool adapters. */
+export function formatDiagnostic(diagnostic: Diagnostic, location?: string): string {
+  const source = diagnostic.source ?? "<windrust>";
+  const span = diagnostic.start === undefined
+    ? ""
+    : `:${diagnostic.start}-${diagnostic.end ?? diagnostic.start}`;
+  const severity = diagnostic.severity ?? "error";
+  const help = diagnostic.help ? `\n  help: ${diagnostic.help}` : "";
+  const explanation = diagnostic.explanation ? `\n  explanation: ${diagnostic.explanation}` : "";
+  const suggestions = diagnostic.suggestions?.length
+    ? `\n  suggestions: ${diagnostic.suggestions.join(", ")}`
+    : "";
+  return `${location ?? source + span}: ${diagnostic.message} [${diagnostic.code}] (${severity})${help}${explanation}${suggestions}`;
+}
+
 /** Work counters returned by a compiler build. */
 export interface CompileStats {
   readonly sourcesScanned: number;
@@ -137,7 +152,7 @@ export interface CandidateInput {
 export const BROWSER_TARGETS = ["modern", "evergreen", "safari-15", "legacy"] as const;
 
 /** Selects which browser compatibility diagnostics the compiler reports. */
-export type BrowserTarget = typeof BROWSER_TARGETS[number];
+export type BrowserTarget = typeof BROWSER_TARGETS[number] | "safari15";
 
 /** A native compiler constructor, injectable for tests and alternate loaders. */
 export type NativeCompilerFactory = new (
@@ -174,6 +189,9 @@ export class Compiler {
     candidates?: readonly CandidateInput[]
   ): void {
     const native = this.activeNative();
+    if (candidates !== undefined) {
+      validateCandidateInputs(candidates);
+    }
     const extracted = candidates ?? native.extractCandidates?.(content, path);
     native.updateSource(id, content, path, extracted);
   }
@@ -208,7 +226,7 @@ export class Compiler {
     if (!native.explain) {
       throw new Error("native compiler does not expose candidate explanation");
     }
-    return normalizeIntrospectionResult(native.explain(candidate)) as ExplanationResult;
+    return parseIntrospection(native.explain(candidate), isExplanation);
   }
 
   /** Validates one candidate through the native registry-backed introspection API. */
@@ -217,7 +235,7 @@ export class Compiler {
     if (!native.validate) {
       throw new Error("native compiler does not expose candidate validation");
     }
-    return normalizeIntrospectionResult(native.validate(candidate)) as ValidationResult;
+    return parseIntrospection(native.validate(candidate), isValidation);
   }
 
   /** Returns the active machine-readable capability manifest. */
@@ -226,7 +244,7 @@ export class Compiler {
     if (!native.capabilities) {
       throw new Error("native compiler does not expose capability metadata");
     }
-    return normalizeIntrospectionResult(native.capabilities()) as CapabilityResult;
+    return parseIntrospection(native.capabilities(), isCapabilities);
   }
 
   /** Merges conflicting classes through the native semantic registry. */
@@ -267,8 +285,33 @@ export class Compiler {
 
 /** Creates a Node adapter using the installed native binding or an injected factory. */
 export function createCompiler(options: CompilerOptions = {}): Compiler {
+  if (options.browserTarget !== undefined && options.browserTarget !== "safari15"
+    && !BROWSER_TARGETS.includes(options.browserTarget)) {
+    throw new TypeError(`unknown browser target \`${options.browserTarget}\``);
+  }
   const factory = options.native ?? loadNativeFactory();
   return new Compiler(new factory(options.pretty, options.config, options.browserTarget));
+}
+
+const CANDIDATE_KEYS = new Set(["raw", "start", "end", "extractionMode"]);
+const EXTRACTION_MODES = new Set(["text", "static", "ast", "hybrid"]);
+
+function validateCandidateInputs(candidates: readonly CandidateInput[]): void {
+  if (!Array.isArray(candidates)) {
+    throw new TypeError("candidate inputs must be an array");
+  }
+  for (const candidate of candidates) {
+    if (!isRecord(candidate) || typeof candidate.raw !== "string"
+      || !Number.isInteger(candidate.start) || !Number.isInteger(candidate.end)
+      || (candidate.extractionMode !== undefined
+        && (typeof candidate.extractionMode !== "string" || !EXTRACTION_MODES.has(candidate.extractionMode)))) {
+      throw new TypeError("invalid candidate input");
+    }
+    const unexpectedKey = Object.keys(candidate).find(key => !CANDIDATE_KEYS.has(key));
+    if (unexpectedKey !== undefined) {
+      throw new TypeError(`unknown candidate input field \`${unexpectedKey}\``);
+    }
+  }
 }
 
 function loadNativeFactory(): NativeCompilerFactory {
@@ -323,22 +366,6 @@ function normalizeSourceDirectives(value: unknown): readonly SourceDirective[] {
     throw new Error("native compiler returned invalid stylesheet source directives");
   }
   return value as SourceDirective[];
-}
-
-function normalizeIntrospectionResult(value: unknown): IntrospectionResult {
-  const parsed = typeof value === "string" ? parseJson(value) : value;
-  if (!isRecord(parsed)) {
-    throw new Error("native compiler returned an invalid introspection result");
-  }
-  return parsed;
-}
-
-function parseJson(value: string): unknown {
-  try {
-    return JSON.parse(value) as unknown;
-  } catch {
-    throw new Error("native compiler returned invalid introspection JSON");
-  }
 }
 
 function normalizeDiagnostic(value: unknown): Diagnostic {
@@ -426,4 +453,78 @@ function optionalSeverity(value: unknown): Diagnostic["severity"] {
     return value;
   }
   throw new Error("native compiler returned an invalid diagnostic severity");
+}
+
+function parseIntrospection<T>(value: unknown, validShape: (value: unknown) => value is T): T {
+  let result: unknown = value;
+  if (typeof value === "string") {
+    try {
+      result = JSON.parse(value);
+    } catch (error) {
+      throw new SyntaxError("native compiler returned invalid introspection JSON", { cause: error });
+    }
+  }
+  if (!validShape(result)) {
+    throw new TypeError("native compiler returned an invalid introspection result");
+  }
+  return result;
+}
+
+function arrayOf(value: unknown, validItem: (item: unknown) => boolean): boolean {
+  return Array.isArray(value) && value.every(validItem);
+}
+
+function text(value: unknown): value is string {
+  return typeof value === "string";
+}
+
+function number(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function nullableText(value: unknown): boolean {
+  return value === null || text(value);
+}
+
+function rankedSuggestion(value: unknown): boolean {
+  return isRecord(value) && text(value.candidate) && number(value.score) && text(value.reason);
+}
+
+function introspectionDiagnostic(value: unknown): boolean {
+  return isRecord(value)
+    && ["error", "warning", "note", "help"].some(severity => value.severity === severity)
+    && text(value.code) && text(value.message) && nullableText(value.help) && nullableText(value.explanation)
+    && (value.span === null || (isRecord(value.span) && number(value.span.start) && number(value.span.end)))
+    && arrayOf(value.suggestions, rankedSuggestion);
+}
+
+function candidateResult(value: unknown): value is Record<string, unknown> {
+  return isRecord(value) && text(value.candidate)
+    && ["Valid", "InvalidSyntax", "Unresolved", "UnsupportedBrowser", "Deprecated", "CompatibilityOnly"]
+      .some(status => value.status === status)
+    && arrayOf(value.diagnostics, introspectionDiagnostic) && arrayOf(value.alternatives, rankedSuggestion);
+}
+
+function isExplanation(value: unknown): value is ExplanationResult {
+  return candidateResult(value) && number(value.grammar_version)
+    && (value.parsed === null || isRecord(value.parsed)) && text(value.normalized)
+    && nullableText(value.css) && text(value.compatibility) && text(value.browser_target)
+    && arrayOf(value.provenance, entry => isRecord(entry)
+      && text(entry.kind) && text(entry.key) && nullableText(entry.detail));
+}
+
+function isValidation(value: unknown): value is ValidationResult {
+  return candidateResult(value) && typeof value.valid === "boolean";
+}
+
+function isCapabilities(value: unknown): value is CapabilityResult {
+  const hasNames = (item: unknown): boolean => isRecord(item) && text(item.id) && arrayOf(item.names, text);
+  return isRecord(value) && number(value.schema_version) && number(value.grammar_version)
+    && text(value.grammar) && text(value.compiler_version) && text(value.active_preset)
+    && arrayOf(value.utilities, hasNames) && arrayOf(value.variants, hasNames)
+    && arrayOf(value.theme, item => isRecord(item) && text(item.namespace) && text(item.key) && text(item.value))
+    && arrayOf(value.diagnostics, item => isRecord(item)
+      && text(item.code) && text(item.severity) && text(item.explanation))
+    && arrayOf(value.compatibility_profiles, text) && arrayOf(value.extraction_modes, text)
+    && text(value.browser_target);
 }

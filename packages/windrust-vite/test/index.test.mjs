@@ -70,6 +70,33 @@ test("keeps one compiler across transforms and invalidates the virtual module", 
   assert.equal(invalidated, true);
 });
 
+test("releases the source graph when Vite closes and retains it between watch builds", async () => {
+  const updates = [];
+  let instances = 0;
+  class FakeNativeCompiler {
+    constructor() {
+      this.instance = ++instances;
+    }
+    updateSource(id) {
+      updates.push([this.instance, id]);
+    }
+  }
+  const plugin = windrust({ native: FakeNativeCompiler });
+  const source = '<div class="p-4" />';
+  const id = "src/app.tsx";
+
+  await plugin.transform(source, id);
+  plugin.closeBundle.call({ meta: { watchMode: true } });
+  await plugin.transform(source, id);
+  assert.deepEqual(updates, [[1, id]]);
+
+  plugin.closeWatcher();
+  await plugin.transform(source, id);
+  plugin.closeBundle();
+  await plugin.transform(source, id);
+  assert.deepEqual(updates, [[1, id], [2, id], [3, id]]);
+});
+
 test("transforms CSS files without sending them through source extraction", async () => {
   let updated = false;
   class CssNativeCompiler {
@@ -533,7 +560,15 @@ test("builds once per source revision and reports aggregate diagnostics at the C
   const warnings = [];
   const diagnostics = [
     { severity: "error", code: "e.first", message: "first error", source: "src/first.html" },
-    { severity: "warning", code: "w.fixture", message: "warning", source: "src/second.html" },
+    {
+      severity: "warning",
+      code: "w.fixture",
+      message: "warning",
+      source: "src/second.html",
+      help: "try a supported utility",
+      explanation: "the current utility is unavailable",
+      suggestions: ["flex"]
+    },
     { severity: "error", code: "e.second", message: "second error", source: "src/second.html" }
   ];
   class DiagnosticCompiler {
@@ -572,7 +607,12 @@ test("builds once per source revision and reports aggregate diagnostics at the C
       assert.throws(() => plugin.load(cssId), /first error \[e\.first\][\s\S]*second error \[e\.second\]/);
     }
     assert.equal(builds, 1);
-    assert.deepEqual(warnings, ["src/second.html: warning [w.fixture]"]);
+    assert.deepEqual(warnings, [
+      "src/second.html: warning [w.fixture] (warning)\n" +
+      "  help: try a supported utility\n" +
+      "  explanation: the current utility is unavailable\n" +
+      "  suggestions: flex"
+    ]);
     await plugin.transform("<div class='flex' />", "src/second.html");
     assert.throws(() => plugin.load(cssId), /first error/);
     assert.equal(builds, 2);
@@ -600,7 +640,7 @@ for (const loadVirtualCss of [false, true]) {
     assert.equal(builds(), loadVirtualCss ? 1 : 0);
     assert.throws(() => plugin.buildEnd.call(context), /src\/late\.tsx: invalid candidate/);
     assert.equal(builds(), loadVirtualCss ? 2 : 1);
-    assert.deepEqual(warnings, ["src/entry.tsx: candidate warning [w.fixture]"]);
+    assert.deepEqual(warnings, ["src/entry.tsx: candidate warning [w.fixture] (warning)"]);
   });
 }
 
@@ -615,7 +655,7 @@ test("reports development source errors and reuses diagnostics when a transform 
     );
   }
   assert.equal(builds(), 2);
-  assert.deepEqual(warnings, ["src/entry.tsx: candidate warning [w.fixture]"]);
+  assert.deepEqual(warnings, ["src/entry.tsx: candidate warning [w.fixture] (warning)"]);
 });
 
 function diagnosticPlugin(command) {

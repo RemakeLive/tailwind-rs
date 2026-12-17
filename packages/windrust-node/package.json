@@ -4,6 +4,9 @@
   "description": "Thin Node.js adapter for the windrust native compiler binding.",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/RemakeLive/windrust",
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "engines": {
     "node": ">=20.0.0"

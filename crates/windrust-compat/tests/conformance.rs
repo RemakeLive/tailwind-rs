@@ -10,7 +10,7 @@ fn native_fixture_file_matches_the_compiler() {
     let fixtures =
         parse_fixtures_json(include_str!("fixtures/native.json")).expect("fixture JSON is valid");
     let compiler = Compiler::new(CompilerConfig::new());
-    let report = run_fixtures(&compiler, &fixtures);
+    let report = run_fixtures(&compiler, &fixtures).expect("fixture profiles are valid");
 
     assert_eq!(report.failed, 0, "compatibility fixtures failed: {report:?}");
 }
@@ -18,7 +18,7 @@ fn native_fixture_file_matches_the_compiler() {
 fn assert_fixture_file(path: &str, preset: CompatibilityPreset) {
     let fixtures = parse_fixtures_json(path).expect("fixture JSON is valid");
     let compiler = Compiler::new(compiler_config_for_preset(preset));
-    let report = run_fixtures(&compiler, &fixtures);
+    let report = run_fixtures(&compiler, &fixtures).expect("fixture profiles are valid");
 
     assert_eq!(report.failed, 0, "compatibility fixtures failed: {report:?}");
 }

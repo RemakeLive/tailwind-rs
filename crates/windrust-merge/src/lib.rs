@@ -267,6 +267,15 @@ fn declaration_dimension_names(property: &str, coverage: bool) -> Vec<String> {
             .map(str::to_owned)
             .collect(),
         "inset" => ["top", "right", "bottom", "left"].into_iter().map(str::to_owned).collect(),
+        "inset-inline" => ["inset-inline-start", "inset-inline-end"].map(str::to_owned).to_vec(),
+        "inset-block" => ["inset-block-start", "inset-block-end"].map(str::to_owned).to_vec(),
+        "border-width" | "border-style" | "border-color" => {
+            let kind = property.strip_prefix("border-").unwrap_or_default();
+            ["top", "right", "bottom", "left"]
+                .into_iter()
+                .map(|side| format!("border-{side}-{kind}"))
+                .collect()
+        }
         "overflow" => ["overflow-x", "overflow-y"].into_iter().map(str::to_owned).collect(),
         "gap" => ["row-gap", "column-gap"].into_iter().map(str::to_owned).collect(),
         "scroll-margin" => [
@@ -299,6 +308,11 @@ fn declaration_dimension_names(property: &str, coverage: bool) -> Vec<String> {
     };
     if coverage {
         match property {
+            "inset" => dimensions.extend(
+                ["inset-inline-start", "inset-inline-end", "inset-block-start", "inset-block-end"]
+                    .into_iter()
+                    .map(str::to_owned),
+            ),
             "margin" => dimensions.extend(
                 ["margin-inline", "margin-inline-start", "margin-inline-end"]
                     .into_iter()
@@ -344,6 +358,14 @@ mod tests {
             "from-blue-500 outline-dashed"
         );
         assert!(std::ptr::eq(first, std::sync::LazyLock::force(&BUILTIN_REGISTRY)));
+    }
+
+    #[test]
+    fn later_border_or_inset_shorthand_covers_earlier_edges() {
+        assert_eq!(merge("border-t-2 border-4"), "border-4");
+        assert_eq!(merge("border-t-red-500 border-blue-500"), "border-blue-500");
+        assert_eq!(merge("inset-x-2 inset-y-2 inset-4"), "inset-4");
+        assert_eq!(merge("inset-4 inset-x-2"), "inset-4 inset-x-2");
     }
 
     #[test]

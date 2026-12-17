@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 
 import {
   createCompiler,
+  formatDiagnostic,
   type BuildResult,
   type Compiler,
   type CompilerOptions,
@@ -59,6 +60,8 @@ export interface ViteTransformResult {
 export interface WindRustVitePlugin {
   readonly name: "windrust";
   readonly enforce: "pre";
+  closeBundle(this: { meta?: { watchMode?: boolean } }): void;
+  closeWatcher(): void;
   configResolved(config: {
     root: string;
     publicDir: string | false;
@@ -82,7 +85,8 @@ export interface ViteOptions extends CompilerOptions {
 
 /** Creates a Vite lifecycle adapter around one persistent compiler instance. */
 export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
-  const compiler: Compiler = createCompiler(options);
+  let compiler: Compiler | undefined = createCompiler(options);
+  const activeCompiler = (): Compiler => compiler ??= createCompiler(options);
   const virtualModuleId = options.virtualModuleId ?? "virtual:windrust.css";
   const resolvedVirtualId = `\0${virtualModuleId}`;
   const include = options.include ?? [/\.(?:html?|astro|(?:m|c)?jsx?|(?:m|c)?tsx?|vue|svelte)$/i];
@@ -110,20 +114,20 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
     if (sourceContents.get(id) === source) {
       return;
     }
-    compiler.updateSource(id, source, id);
+    activeCompiler().updateSource(id, source, id);
     sourceContents.set(id, source);
     cachedBuild = undefined;
   };
 
   const removeSource = (id: string): void => {
-    if (compiler.removeSource(id)) {
+    if (compiler?.removeSource(id)) {
       cachedBuild = undefined;
     }
     sourceContents.delete(id);
   };
 
   const buildCss = (logger?: { warn(message: string): void; error(message: string): void }): string => {
-    const result = cachedBuild ??= compiler.build();
+    const result = cachedBuild ??= activeCompiler().build();
     const { errors, warnings } = formatDiagnostics(result.diagnostics);
     const currentWarnings = new Set(warnings);
     for (const warning of currentWarnings) {
@@ -144,9 +148,24 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
     return result.css;
   };
 
+  const dispose = (): void => {
+    compiler?.dispose();
+    compiler = undefined;
+    sourceContents.clear();
+    vueSources.clear();
+    cachedBuild = undefined;
+    reportedWarnings.clear();
+  };
+
   return {
     name: "windrust",
     enforce: "pre",
+    closeBundle(): void {
+      if (!this.meta?.watchMode) {
+        dispose();
+      }
+    },
+    closeWatcher: dispose,
     configResolved(config): void {
       root = config.root;
       serving = config.command === "serve";
@@ -196,7 +215,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
     async transform(this: VitePluginContext, code: string, id: string): Promise<ViteTransformResult | null> {
       const normalizedId = normalizeModuleId(id);
       if (isCss(normalizedId)) {
-        const result: StylesheetResult = compiler.transformStylesheet(normalizedId, code, normalizedId);
+        const result: StylesheetResult = activeCompiler().transformStylesheet(normalizedId, code, normalizedId);
         const { errors, warnings } = formatDiagnostics(result.diagnostics);
         for (const warning of warnings) {
           this.warn(warning);
@@ -219,7 +238,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
       const normalizedId = normalizeModuleId(context.file);
       if (isCss(normalizedId)) {
         if (context.event?.type !== "delete") {
-          const result = compiler.transformStylesheet(normalizedId, await context.read(), normalizedId);
+          const result = activeCompiler().transformStylesheet(normalizedId, await context.read(), normalizedId);
           reportHotUpdateDiagnostics(result.diagnostics, context);
         }
         return context.modules;
@@ -308,12 +327,4 @@ function formatDiagnostics(diagnostics: readonly Diagnostic[]): { errors: string
     messages.push(formatDiagnostic(diagnostic));
   }
   return { errors, warnings };
-}
-
-function formatDiagnostic(diagnostic: Diagnostic): string {
-  const location = diagnostic.source ?? "";
-  const span = diagnostic.start === undefined
-    ? ""
-    : `${location ? ":" : ""}${diagnostic.start}-${diagnostic.end ?? diagnostic.start}`;
-  return `${location}${span}: ${diagnostic.message} [${diagnostic.code}]${diagnostic.help ? `; ${diagnostic.help}` : ""}`;
 }

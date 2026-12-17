@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use windrust_compiler::{CompilerConfig, ExplainRequest, ResolutionStatus};
 
-pub use windrust_compiler::CompatibilityProfile;
+pub use windrust_compiler::{CompatibilityProfile, CompatibilityProfileError};
 pub use windrust_config::{CompatibilityPreset, Preset};
 
 /// A single expected compatibility behavior described as portable fixture data.
@@ -96,14 +96,8 @@ pub fn compiler_config_for_preset(preset: CompatibilityPreset) -> CompilerConfig
 }
 
 /// Converts a portable profile name to the compiler profile enum.
-#[must_use]
-pub fn profile_from_name(name: &str) -> CompatibilityProfile {
-    match name {
-        "native" => CompatibilityProfile::Native,
-        "tailwind-v4-like" | "tailwind-v4-subset" => CompatibilityProfile::TailwindV4Like,
-        "tailwind-v3-like" | "tailwind-v3-subset" => CompatibilityProfile::TailwindV3Like,
-        other => CompatibilityProfile::Custom(other.to_owned()),
-    }
+pub fn profile_from_name(name: &str) -> Result<CompatibilityProfile, CompatibilityProfileError> {
+    CompatibilityProfile::parse(name)
 }
 
 /// Parses a JSON array of compatibility fixtures.
@@ -112,17 +106,16 @@ pub fn parse_fixtures_json(input: &str) -> Result<Vec<CompatibilityFixture>, ser
 }
 
 /// Runs portable compatibility fixtures against one compiler configuration.
-#[must_use]
 pub fn run_fixtures(
     compiler: &windrust_compiler::Compiler,
     fixtures: &[CompatibilityFixture],
-) -> CompatibilityReport {
+) -> Result<CompatibilityReport, CompatibilityProfileError> {
     let cases = fixtures
         .iter()
         .map(|fixture| {
             let explanation = compiler.explain(
                 ExplainRequest::new(&fixture.candidate)
-                    .with_compatibility(profile_from_name(&fixture.profile)),
+                    .with_compatibility(profile_from_name(&fixture.profile)?),
             );
             let actual_css = explanation.css.clone();
             let passed = explanation.status == ResolutionStatus::Valid
@@ -130,7 +123,7 @@ pub fn run_fixtures(
                     .expected_css
                     .as_deref()
                     .is_none_or(|expected| actual_css.as_deref() == Some(expected));
-            CompatibilityCaseResult {
+            Ok(CompatibilityCaseResult {
                 profile: fixture.profile.clone(),
                 candidate: fixture.candidate.clone(),
                 passed,
@@ -142,27 +135,55 @@ pub fn run_fixtures(
                     .iter()
                     .map(|diagnostic| diagnostic.code.clone())
                     .collect(),
-            }
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, CompatibilityProfileError>>()?;
     let passed = cases.iter().filter(|case| case.passed).count();
-    CompatibilityReport {
+    Ok(CompatibilityReport {
         schema_version: 1,
         total: cases.len(),
         passed,
         failed: cases.len().saturating_sub(passed),
         cases,
-    }
+    })
 }
 
 /// Serializes a compatibility fixture report as deterministic pretty JSON.
 pub fn run_fixtures_json(
     compiler: &windrust_compiler::Compiler,
     fixtures: &[CompatibilityFixture],
-) -> String {
-    serde_json::to_string_pretty(&run_fixtures(compiler, fixtures)).unwrap_or_else(|_| {
-        "{\"schema_version\":1,\"total\":0,\"passed\":0,\"failed\":0,\"cases\":[]}".to_owned()
-    })
+) -> Result<String, FixtureReportError> {
+    let report = run_fixtures(compiler, fixtures).map_err(FixtureReportError::Profile)?;
+    serde_json::to_string_pretty(&report).map_err(FixtureReportError::Serialization)
+}
+
+/// A fixture report could not be generated.
+#[derive(Debug)]
+pub enum FixtureReportError {
+    /// A fixture supplied an invalid compatibility profile.
+    Profile(CompatibilityProfileError),
+    /// The report could not be encoded as JSON.
+    Serialization(serde_json::Error),
+}
+
+impl std::fmt::Display for FixtureReportError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Profile(error) => write!(formatter, "{error}"),
+            Self::Serialization(error) => {
+                write!(formatter, "fixture report serialization failed: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FixtureReportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match self {
+            Self::Profile(error) => error,
+            Self::Serialization(error) => error,
+        })
+    }
 }
 
 /// Returns the deterministic compatibility report for a compiler configuration.
@@ -177,6 +198,17 @@ mod tests {
     use windrust_compiler::{Compiler, CompilerConfig};
 
     #[test]
+    fn rejects_misspelled_profiles_instead_of_running_a_native_fixture() {
+        let compiler = Compiler::new(CompilerConfig::new());
+        let fixtures = [CompatibilityFixture::valid("tailwind-v4-liek", "flex")];
+        assert!(run_fixtures(&compiler, &fixtures).is_err());
+        assert!(matches!(
+            super::run_fixtures_json(&compiler, &fixtures),
+            Err(super::FixtureReportError::Profile(_))
+        ));
+    }
+
+    #[test]
     fn fixture_harness_reports_css_mismatches_deterministically() {
         let compiler = Compiler::new(CompilerConfig::new());
         let report = run_fixtures(
@@ -185,7 +217,8 @@ mod tests {
                 CompatibilityFixture::new("native", "p-4", ".p-4{padding:1rem;}"),
                 CompatibilityFixture::new("native", "p-4", ".p-4{padding:2rem;}"),
             ],
-        );
+        )
+        .expect("valid profiles");
 
         assert_eq!((report.total, report.passed, report.failed), (2, 1, 1));
         assert!(report.cases[0].passed);

@@ -23,6 +23,7 @@ fn shared_apply_fixtures_match_the_rust_semantic_layer() {
         .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
         .collect::<Vec<_>>();
     paths.sort();
+    assert!(!paths.is_empty(), "the shared apply fixture directory is empty");
 
     for path in paths {
         let fixture: Fixture =

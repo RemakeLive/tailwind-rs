@@ -11,6 +11,9 @@ use windrust_stylesheet::{transform_stylesheet, StylesheetInput};
 use windrust_swc::{extract as extract_swc, SourceKind};
 use windrust_syntax::parse;
 
+#[path = "foundation/cascade_cases.rs"]
+mod cascade_cases;
+
 const SAMPLE_COUNT: u32 = 9;
 const NANOSECONDS_PER_SECOND: f64 = 1_000_000_000.0;
 
@@ -74,6 +77,7 @@ fn main() {
     benchmark_introspection(&mut report);
     benchmark_stylesheet(&mut report);
     benchmark_merge(&mut report);
+    cascade_cases::measure(&mut report);
     report.finish();
 }
 
@@ -88,6 +92,19 @@ fn benchmark_scan_and_extraction(report: &mut Report) {
         for token in scan(black_box(html)) {
             black_box(parse(black_box(token.raw())).is_ok());
         }
+    });
+
+    let compound = [
+        "text-underline-offset-4",
+        "outline-offset-2",
+        "ring-offset-red-500",
+        "inset-shadow-sm",
+        "line-clamp-3",
+        "p-4",
+        "flex",
+    ];
+    report.measure("parse-compound-families", 10_000, |index| {
+        black_box(parse(black_box(compound[index as usize % compound.len()])).is_ok());
     });
 
     let large_html = (0..2_000)

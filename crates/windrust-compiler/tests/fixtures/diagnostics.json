@@ -10,14 +10,14 @@
     {
       "code": "syntax.empty-arbitrary-value",
       "source": "src/invalid.html",
-      "start": 12,
-      "end": 16
+      "start": 15,
+      "end": 15
     },
     {
       "code": "syntax.empty-arbitrary-value",
       "source": "src/invalid.html",
-      "start": 17,
-      "end": 21
+      "start": 20,
+      "end": 20
     }
   ]
 }

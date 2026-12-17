@@ -58,7 +58,6 @@ npm run prepare:release --workspace=@windrust/napi
 The first command copies the binaries into the platform packages. The second
 updates the optional dependencies in the root package and validates the package
 layout. CI uploads the prepared npm tarballs and their SHA-256 checksums.
-Publish the verified packages from the same immutable GitHub tag.
 
 The checkout leaves the platform dependencies for the release preparation step
 so `npm ci` can run before the platform packages exist on npm. A local
@@ -79,39 +78,49 @@ npm run build:bindings --workspace=@windrust/wasm
 npm run smoke:packed-wasm
 ```
 
-Before publishing, run `cargo package --allow-dirty --workspace`,
+Before publishing, run `cargo package --locked --workspace`,
 `npm run validate:packages`, `npm run smoke:packed-node`,
 `npm run smoke:packed-bun`, and `npm run smoke:packed-wasm` in a clean
 checkout containing the built native and WASM artifacts. The smoke tests MUST
 install packed tarballs in separate temporary projects and compile CSS without
 workspace symlinks. `@windrust/bun` MUST be packed and installed together with
-`@windrust/node`, `@windrust/napi`, and the current platform package.
+`@windrust/node`, `@windrust/napi`, and the current platform package. The packed smoke tests
+remove the copied root binding before loading the separately installed platform binding.
+Use `-- --built-native` after the smoke command only for a current-platform build that has
+not gone through release assembly.
 
-## Local release sequence
+## Publish a GitHub release
 
-When GitHub Actions is unavailable because of an external account or billing limitation, use the
-local release gate and record platform limitations honestly:
+Merge the version updates and changelog into `main` before pushing an annotated tag
+of the form `vX.Y.Z`. The tag must match the Rust workspace version and all npm
+package versions. The tag workflow requires the Rust, MSRV, JavaScript, Bun, native,
+WASM, package and repository checks to pass. The publishing job validates the uploaded
+digests, attests the verified npm tarballs and attaches them with `SHA256SUMS.txt`
+to the GitHub release.
 
-```text
-npm run release:check
-    ↓
-cargo package --allow-dirty --workspace
-    ↓
-npm run validate:packages
-    ↓
-npm run smoke:packed-node
-npm run smoke:packed-bun
-npm run smoke:packed-wasm
-    ↓
-verify current-platform native artifact
-    ↓
-record SKIP entries for unavailable architectures
-    ↓
-create an immutable release candidate tag only after all required evidence is collected
+Verify an individual download with the GitHub CLI.
+
+```sh
+gh attestation verify windrust-vite-X.Y.Z.tgz --repo RemakeLive/windrust
 ```
 
-A GitHub workflow with zero executed steps MUST NOT be described as a green release check. CI
-configuration and all required jobs should remain in the repository for later execution.
+npm registry publication is a separate operation. If publishing there, use the
+verified tarballs from that release. The N-API npm lifecycle hook prepares its
+package without creating a GitHub release or automatically publishing platform
+packages.
+
+## Verify a release locally
+
+Run `npm run release:check -- --strict` in a clean checkout. This verifies
+the packaged Cargo sources under the locked dependency graph and treats missed
+local prerequisites as failures. It records the other native architectures as
+CI-only evidence. Use `npm run release:check` for working-tree feedback.
+That mode inspects Rust package contents without verifying a build from those
+contents, and reports missing local prerequisites as skips.
+
+When Actions is unavailable, keep the local log with the release candidate and
+call out the missing CI evidence. Wait for the tag workflow to succeed before
+publishing a GitHub release.
 
 ## Changelog categories
 

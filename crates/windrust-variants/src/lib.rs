@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use std::{cmp::Ordering, collections::BTreeMap, error::Error, fmt};
+use std::{collections::BTreeMap, error::Error, fmt};
 
 use serde::Serialize;
 use windrust_css_ir::{ContainerWidthOrder, CssRule, CONTAINER_WIDTH_ORDER_ZERO};
@@ -11,7 +11,7 @@ use windrust_diagnostics::{Diagnostic, DiagnosticCode};
 use windrust_span::{SourceId, Span};
 use windrust_syntax::selector_subject_end;
 use windrust_syntax::{decode_arbitrary, CandidateAst, ValueAst, VariantAst, VariantKind};
-use windrust_theme::Theme;
+use windrust_theme::{breakpoint_width_px, Theme};
 
 /// Stable semantic identifier for a named variant.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -1008,12 +1008,12 @@ fn apply_attribute(
     let content = decode_arbitrary(value.content()).map_err(|_| {
         VariantError::new(VariantErrorKind::InvalidValue, name, Some(value.content()))
     })?;
-    let content = safe_selector(&content, name)?;
-    if content.is_empty() {
-        return Err(VariantError::new(VariantErrorKind::InvalidValue, name, Some(content)));
+    let body = format!("{name}-{content}");
+    if content.is_empty() || !windrust_css_ir::is_attribute_selector_body(&body) {
+        return Err(VariantError::new(VariantErrorKind::InvalidValue, name, Some(&content)));
     }
-    Ok(rule
-        .map_selectors(|selector| append_subject_suffix(selector, &format!("[{name}-{content}]"))))
+    let suffix = format!("[{body}]");
+    Ok(rule.map_selectors(|selector| append_subject_suffix(selector, &suffix)))
 }
 
 fn apply_relational_variant(
@@ -1251,17 +1251,7 @@ fn apply_width_fragment(name: &str, width: &str, rule: CssRule) -> Result<CssRul
 }
 
 fn safe_selector<'a>(selector: &'a str, name: &str) -> Result<&'a str, VariantError> {
-    let contains_style_close = selector
-        .as_bytes()
-        .windows(b"</style".len())
-        .any(|window| window.eq_ignore_ascii_case(b"</style"));
-    if selector
-        .chars()
-        .any(|character| character.is_control() || matches!(character, '{' | '}' | ';'))
-        || selector.contains("/*")
-        || selector.contains("*/")
-        || contains_style_close
-    {
+    if !windrust_css_ir::is_safe_css_fragment(selector) {
         return Err(VariantError::new(VariantErrorKind::UnsafeSelector, name, Some(selector)));
     }
     Ok(selector)
@@ -1324,272 +1314,15 @@ const BREAKPOINT_RANK_BASE: u16 = 200;
 /// Rank spacing between adjacent configured breakpoints.
 const BREAKPOINT_RANK_STEP: u16 = 10;
 
-#[derive(Clone, Copy)]
-struct CalcValue {
-    magnitude: f32,
-    length_dimension: i8,
-}
-
-impl CalcValue {
-    fn length(magnitude: f32) -> Self {
-        Self { magnitude, length_dimension: 1 }
-    }
-
-    fn number(magnitude: f32) -> Self {
-        Self { magnitude, length_dimension: 0 }
-    }
-}
-
-struct CalcParser<'a> {
-    depth: usize,
-    input: &'a [u8],
-    position: usize,
-}
-
-impl<'a> CalcParser<'a> {
-    fn new(input: &'a str) -> Self {
-        Self { input: input.as_bytes(), position: 0, depth: 0 }
-    }
-
-    fn parse(mut self) -> Option<CalcValue> {
-        let value = self.expression()?;
-        self.whitespace();
-        (self.position == self.input.len()).then_some(value)
-    }
-
-    fn whitespace(&mut self) {
-        while self.input.get(self.position).is_some_and(u8::is_ascii_whitespace) {
-            self.position += 1;
-        }
-    }
-
-    fn consume(&mut self, byte: u8) -> bool {
-        self.whitespace();
-        if self.input.get(self.position) == Some(&byte) {
-            self.position += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn expression(&mut self) -> Option<CalcValue> {
-        let mut value = self.term()?;
-        loop {
-            if self.consume(b'+') {
-                let right = self.term()?;
-                if value.length_dimension != right.length_dimension {
-                    return None;
-                }
-                value.magnitude += right.magnitude;
-            } else if self.consume(b'-') {
-                let right = self.term()?;
-                if value.length_dimension != right.length_dimension {
-                    return None;
-                }
-                value.magnitude -= right.magnitude;
-            } else {
-                return Some(value);
-            }
-        }
-    }
-
-    fn term(&mut self) -> Option<CalcValue> {
-        let mut value = self.factor()?;
-        loop {
-            if self.consume(b'*') {
-                let right = self.factor()?;
-                let dimension = value.length_dimension + right.length_dimension;
-                if dimension > 1 {
-                    return None;
-                }
-                value = CalcValue {
-                    magnitude: value.magnitude * right.magnitude,
-                    length_dimension: dimension,
-                };
-            } else if self.consume(b'/') {
-                let right = self.factor()?;
-                if right.magnitude == 0.0 || right.length_dimension != 0 {
-                    return None;
-                }
-                value.magnitude /= right.magnitude;
-            } else {
-                return Some(value);
-            }
-        }
-    }
-
-    // Treat over-deep expressions like other unevaluable breakpoints. They retain
-    // the original CSS and use the deterministic fallback sort key.
-    fn nested_expression(&mut self) -> Option<CalcValue> {
-        if self.depth == 32 {
-            return None;
-        }
-        self.depth += 1;
-        let value = self.expression();
-        self.depth -= 1;
-        value
-    }
-
-    fn factor(&mut self) -> Option<CalcValue> {
-        self.whitespace();
-        if self.consume(b'(') {
-            let value = self.nested_expression()?;
-            return self.consume(b')').then_some(value);
-        }
-        if self
-            .input
-            .get(self.position..)
-            .is_some_and(|rest| rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"calc("))
-        {
-            self.position += 5;
-            let value = self.nested_expression()?;
-            return self.consume(b')').then_some(value);
-        }
-        let negative = if self.consume(b'-') {
-            true
-        } else {
-            self.consume(b'+');
-            false
-        };
-        let start = self.position;
-        while self
-            .input
-            .get(self.position)
-            .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.')
-        {
-            self.position += 1;
-        }
-        if self.input.get(self.position) == Some(&b'e')
-            || self.input.get(self.position) == Some(&b'E')
-        {
-            let exponent = self.position;
-            self.position += 1;
-            if matches!(self.input.get(self.position), Some(b'+') | Some(b'-')) {
-                self.position += 1;
-            }
-            let digits = self.position;
-            while self.input.get(self.position).is_some_and(u8::is_ascii_digit) {
-                self.position += 1;
-            }
-            if self.position == digits {
-                self.position = exponent;
-            }
-        }
-        let number = std::str::from_utf8(&self.input[start..self.position]).ok()?;
-        if number.is_empty() {
-            return None;
-        }
-        let mut magnitude: f32 = number.parse().ok()?;
-        if negative {
-            magnitude = -magnitude;
-        }
-        let unit_start = self.position;
-        while self.input.get(self.position).is_some_and(u8::is_ascii_alphabetic) {
-            self.position += 1;
-        }
-        let unit = std::str::from_utf8(&self.input[unit_start..self.position]).ok()?;
-        if unit.is_empty() {
-            return Some(CalcValue::number(magnitude));
-        }
-        if unit.eq_ignore_ascii_case("px") {
-            Some(CalcValue::length(magnitude))
-        } else if unit.eq_ignore_ascii_case("rem") || unit.eq_ignore_ascii_case("em") {
-            Some(CalcValue::length(magnitude * 16.0))
-        } else {
-            None
-        }
-    }
-}
-
-fn parse_calc_length(value: &str) -> Option<f32> {
-    if !value.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("calc(")) {
-        return None;
-    }
-    let inner = value.get(5..)?.strip_suffix(')')?;
-    let parsed = CalcParser::new(inner).parse()?;
-    (parsed.length_dimension == 1 && parsed.magnitude.is_finite()).then_some(parsed.magnitude)
-}
-
-/// Parses a breakpoint value into min-width pixels.
-///
-/// `px` values are used directly, `rem`/`em` scale by the conventional 16px
-/// root, unitless numbers are read as pixels, and statically evaluable `calc()`
-/// length expressions are reduced. Anything else returns `None` so the
-/// breakpoint sorts deterministically after all parseable values.
-fn breakpoint_width_px(value: &str) -> Option<f32> {
-    let trimmed = value.trim();
-    if trimmed.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("calc(")) {
-        return parse_calc_length(trimmed);
-    }
-    let split = trimmed
-        .char_indices()
-        .find(|(_, character)| !character.is_ascii_digit() && !matches!(character, '.' | '+' | '-'))
-        .map_or(trimmed.len(), |(index, _)| index);
-    let (number, unit) = trimmed.split_at(split);
-    if number.is_empty() {
-        return None;
-    }
-    let magnitude: f32 = number.parse().ok()?;
-    if !magnitude.is_finite() {
-        return None;
-    }
-    let unit = unit.trim();
-    let scale = if unit.eq_ignore_ascii_case("px") || unit.is_empty() {
-        1.0
-    } else if unit.eq_ignore_ascii_case("rem") || unit.eq_ignore_ascii_case("em") {
-        16.0
-    } else {
-        return None;
-    };
-    Some(magnitude * scale)
-}
-
-fn ordered_breakpoints(theme: &Theme) -> Vec<(&str, Option<f32>)> {
-    let Some(tokens) = theme.namespace("breakpoint") else {
-        return Vec::new();
-    };
-    let mut ordered: Vec<(&str, Option<f32>)> =
-        tokens.iter().map(|(key, value)| (key.as_str(), breakpoint_width_px(value))).collect();
-    ordered.sort_by(|left, right| {
-        match (left.1, right.1) {
-            (Some(left_px), Some(right_px)) => {
-                left_px.partial_cmp(&right_px).unwrap_or(Ordering::Equal)
-            }
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        }
-        .then_with(|| left.0.cmp(right.0))
-    });
-    ordered
-}
-
 /// Returns theme breakpoint names and values in ascending min-width order.
-///
 /// Values that cannot be statically compared sort after comparable lengths in deterministic
 /// name order.
 #[must_use]
 pub fn ordered_theme_breakpoints(theme: &Theme) -> Vec<(&str, &str)> {
-    let Some(tokens) = theme.namespace("breakpoint") else {
-        return Vec::new();
-    };
-    let mut ordered: Vec<(&str, &str, Option<f32>)> = tokens
-        .iter()
-        .map(|(key, value)| (key.as_str(), value.as_str(), breakpoint_width_px(value)))
-        .collect();
-    ordered.sort_by(|left, right| {
-        match (left.2, right.2) {
-            (Some(left_px), Some(right_px)) => {
-                left_px.partial_cmp(&right_px).unwrap_or(Ordering::Equal)
-            }
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        }
-        .then_with(|| left.0.cmp(right.0))
-    });
-    ordered.into_iter().map(|(name, value, _)| (name, value)).collect()
+    theme
+        .ordered_breakpoints()
+        .filter_map(|(name, _)| theme.breakpoint(name).map(|value| (name, value)))
+        .collect()
 }
 
 fn breakpoint_rank_at(index: usize) -> u16 {
@@ -1604,42 +1337,25 @@ fn breakpoint_rank_at(index: usize) -> u16 {
 /// name. Returns `None` when `name` is not a configured breakpoint.
 #[must_use]
 pub fn breakpoint_rank(name: &str, theme: &Theme) -> Option<u16> {
-    let ordered = ordered_breakpoints(theme);
-    if !ordered.iter().any(|(key, _)| *key == name) {
-        return None;
-    }
-    ordered.iter().position(|(key, _)| *key == name).map(breakpoint_rank_at)
+    theme.ordered_breakpoints().position(|(key, _)| key == name).map(breakpoint_rank_at)
 }
 
 fn inverse_breakpoint_rank(name: &str, theme: &Theme) -> Option<u16> {
-    let ordered = ordered_breakpoints(theme);
-    let parseable: Vec<&str> =
-        ordered.iter().filter_map(|(key, width)| width.map(|_| *key)).collect();
-    let position = parseable.iter().position(|key| *key == name)?;
-    Some(breakpoint_rank_at(parseable.len().saturating_sub(1).saturating_sub(position)))
+    let mut parseable =
+        theme.ordered_breakpoints().map_while(|(key, width)| width.map(|width| (key, width)));
+    parseable.position(|(key, _)| key == name)?;
+    Some(breakpoint_rank_at(parseable.count()))
 }
 
 fn responsive_width_order(width: f32, is_max: bool, theme: &Theme) -> u16 {
-    let ordered = ordered_breakpoints(theme);
-    let parseable_count = ordered.iter().filter(|(_, width)| width.is_some()).count();
-    let mut parseable: Vec<(usize, f32)> = ordered
-        .iter()
-        .enumerate()
-        .filter_map(|(index, (_, width))| {
-            width.map(|width| {
-                if is_max {
-                    (parseable_count.saturating_sub(1).saturating_sub(index), -width)
-                } else {
-                    (index, width)
-                }
-            })
-        })
-        .collect();
-    if is_max {
-        parseable.sort_by(|left, right| {
-            left.1.partial_cmp(&right.1).unwrap_or(Ordering::Equal).then(left.0.cmp(&right.0))
-        });
-    }
+    let parseable = theme.ordered_breakpoints().map_while(|(_, width)| width);
+    let parseable: Vec<(usize, f32)> = if is_max {
+        let mut values = parseable.collect::<Vec<_>>();
+        values.reverse();
+        values.into_iter().enumerate().map(|(index, width)| (index, -width)).collect()
+    } else {
+        parseable.enumerate().collect()
+    };
     let coordinate = if is_max { -width } else { width };
     let Some(&(first_index, first_width)) = parseable.first() else {
         return 500;
@@ -1687,7 +1403,7 @@ fn width_variant<'a>(
         }
         let (named_key, width) = match value {
             ValueAst::Named(key) => {
-                let width = theme.breakpoint(key).and_then(breakpoint_width_px)?;
+                let width = theme.resolved_breakpoint_width(key)?;
                 (Some(key), width)
             }
             ValueAst::Arbitrary { content, .. } => {
@@ -1709,15 +1425,15 @@ fn width_variant<'a>(
     if name.starts_with("cq-") {
         return None;
     }
-    if let Some(width) = theme.breakpoint(name).and_then(breakpoint_width_px) {
+    if let Some(width) = theme.resolved_breakpoint_width(name) {
         return Some(WidthVariant { is_max: false, named_key: Some(name), width });
     }
     if let Some(key) = name.strip_prefix("min-") {
-        let width = theme.breakpoint(key).and_then(breakpoint_width_px)?;
+        let width = theme.resolved_breakpoint_width(key)?;
         return Some(WidthVariant { is_max: false, named_key: Some(key), width });
     }
     let key = name.strip_prefix("max-")?;
-    let width = theme.breakpoint(key).and_then(breakpoint_width_px)?;
+    let width = theme.resolved_breakpoint_width(key)?;
     Some(WidthVariant { is_max: true, named_key: Some(key), width })
 }
 
@@ -2004,9 +1720,9 @@ mod tests {
     fn deep_calc_expressions_fall_back_without_exhausting_the_stack() {
         for prefix in ["calc(", "("] {
             let value = format!("calc({}1px{})", prefix.repeat(10_000), ")".repeat(10_000));
-            assert_eq!(super::parse_calc_length(&value), None);
+            assert_eq!(super::breakpoint_width_px(&value), None);
         }
-        assert_eq!(super::parse_calc_length("calc((1px) + calc(2px))"), Some(3.0));
+        assert_eq!(super::breakpoint_width_px("calc((1px) + calc(2px))"), Some(3.0));
     }
 
     #[test]

@@ -56,5 +56,16 @@
     "declarations": [{ "property": "color", "value": "oklch(62% 0.2 260)" }],
     "expected_required": ["oklch"],
     "expected_unsupported": []
+  },
+  {
+    "target": "safari-15",
+    "layer": true,
+    "declarations": [
+      { "property": "forced-color-adjust", "value": "none" },
+      { "property": "height", "value": "100dvh" },
+      { "property": "width", "value": "max(infinity, 1cqw)" }
+    ],
+    "expected_required": ["forced-color-adjust", "container-units", "viewport-unit-variants", "calc-keywords", "cascade-layers"],
+    "expected_unsupported": ["forced-color-adjust", "container-units", "viewport-unit-variants", "calc-keywords", "cascade-layers"]
   }
 ]
