@@ -25,11 +25,12 @@ use super::values::{
     is_reverting_keyword, legacy_logical_radius_key, mask_value_pairs, named_choice,
     namespace_has_theme_defaults, negate_if, radius_declarations, radius_value, raw_value,
     required_value, resolve_namespace_value, resolved_value_for_namespace, ring_composition,
-    ring_declarations, ring_value_is_width, ring_width_value, safe_arbitrary, safe_property,
-    shadow_color_custom_properties, shadow_modifier, shadow_value, shadow_value_in_namespace,
-    size_value, spacing_declarations, spacing_value, static_theme_value,
-    transform_component_values, transform_composition, transform_operation_value,
-    valid_container_name, valid_perspective_value, validate_typed_value, validated_theme_value,
+    ring_declarations, ring_value_is_width, ring_width_value, safe_arbitrary,
+    safe_arbitrary_with_raw_error, safe_property, shadow_color_custom_properties, shadow_modifier,
+    shadow_value, shadow_value_in_namespace, size_value, spacing_declarations, spacing_value,
+    static_theme_value, transform_component_values, transform_composition,
+    transform_operation_value, valid_container_name, valid_perspective_value, validate_typed_value,
+    validated_theme_value,
 };
 
 /// The category of a utility resolution error.
@@ -274,22 +275,18 @@ pub fn resolve(
 ) -> Result<ResolvedUtility, UtilityError> {
     let utility = candidate.utility();
     if let Some(property) = utility.arbitrary_property() {
-        if !safe_property(property.property)
-            || !windrust_css_ir::is_safe_css_fragment(property.value.content())
-        {
+        if !safe_property(property.property) {
             return Err(UtilityError::new(
                 UtilityErrorKind::InvalidDeclaration,
                 property.property,
                 Some(property.value.content()),
             ));
         }
-        let value = decode_arbitrary(property.value.content()).map_err(|_| {
-            UtilityError::new(
-                UtilityErrorKind::InvalidArbitraryValue,
-                property.property,
-                Some(property.value.content()),
-            )
-        })?;
+        let value = safe_arbitrary_with_raw_error(
+            property.value.content(),
+            property.property,
+            UtilityErrorKind::InvalidDeclaration,
+        )?;
         let declaration =
             declaration_with_dependencies(property.property, value, candidate.is_important());
         return Ok(ResolvedUtility {
@@ -350,6 +347,16 @@ pub fn resolve(
     let mut resolved_modifier = None;
     let mut resolved_order = definition.order();
     let declarations = match definition {
+        UtilityDefinition::Reverse { variable: property, .. }
+        | UtilityDefinition::Functional { property, .. }
+            if !safe_property(property) =>
+        {
+            return Err(UtilityError::new(
+                UtilityErrorKind::InvalidDeclaration,
+                family,
+                value_text,
+            ));
+        }
         UtilityDefinition::Static { property, value, .. } => {
             if !safe_property(property) || !windrust_css_ir::is_safe_css_fragment(value) {
                 return Err(UtilityError::new(
@@ -643,6 +650,13 @@ pub fn resolve(
         }
         UtilityDefinition::Spacing { margin, edge, .. } => {
             ensure_no_modifier(utility.modifier(), family)?;
+            if !*margin && utility.is_negative() {
+                return Err(UtilityError::new(
+                    UtilityErrorKind::UnsupportedNegative,
+                    family,
+                    value_text,
+                ));
+            }
             let value = required_value(effective_value, family)?;
             let value = if *margin
                 && matches!(value, ValueAst::Named("auto"))

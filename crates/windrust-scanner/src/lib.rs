@@ -82,6 +82,7 @@ impl<'source> CandidateToken<'source> {
 /// use [`scan_checked`]. This convenience function is lossy and returns no candidates for
 /// oversized input. Use [`scan_checked`] at host and compiler boundaries.
 #[must_use]
+#[deprecated(note = "use scan_checked to detect oversized input")]
 pub fn scan(source: &str) -> Vec<CandidateToken<'_>> {
     scan_checked(source).unwrap_or_default()
 }
@@ -100,7 +101,9 @@ pub fn scan_checked(source: &str) -> Result<Vec<CandidateToken<'_>>, SourceSizeE
         if is_candidate_start(character) {
             let end = scan_candidate_end(source, cursor);
             let raw = &source[cursor..end];
-            if raw.chars().any(char::is_alphanumeric) {
+            if raw.chars().any(char::is_alphanumeric)
+                && !is_compact_boolean_property(source, cursor, end, raw)
+            {
                 let span = Span::new(
                     u32::try_from(cursor).expect("validated source length fits in a span"),
                     u32::try_from(end).expect("validated source length fits in a span"),
@@ -115,6 +118,27 @@ pub fn scan_checked(source: &str) -> Result<Vec<CandidateToken<'_>>, SourceSizeE
     }
 
     Ok(tokens)
+}
+
+fn is_compact_boolean_property(source: &str, start: usize, end: usize, raw: &str) -> bool {
+    let Some(key) = raw.strip_suffix(":!0").or_else(|| raw.strip_suffix(":!1")) else {
+        return false;
+    };
+    let mut characters = key.chars();
+    if !characters
+        .next()
+        .is_some_and(|character| character.is_ascii_alphabetic() || character == '_')
+        || !characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+    {
+        return false;
+    }
+    matches!(
+        source[..start].chars().rev().find(|character| !character.is_whitespace()),
+        Some('{' | ',')
+    ) && matches!(
+        source[end..].chars().find(|character| !character.is_whitespace()),
+        Some('}' | ',')
+    )
 }
 
 fn scan_candidate_end(source: &str, start: usize) -> usize {
@@ -192,7 +216,7 @@ fn is_candidate_continue(character: char) -> bool {
 mod tests {
     use proptest::prelude::*;
 
-    use super::{scan, scan_checked, ExtractionMode};
+    use super::{scan_checked, ExtractionMode};
 
     #[test]
     fn extraction_modes_have_stable_wire_names() {
@@ -202,7 +226,7 @@ mod tests {
     }
 
     fn contains(source: &str, expected: &str) -> bool {
-        scan(source).iter().any(|token| token.raw() == expected)
+        scan_checked(source).expect("source fits").iter().any(|token| token.raw() == expected)
     }
 
     #[test]
@@ -228,7 +252,7 @@ mod tests {
     #[test]
     fn preserves_unicode_and_arbitrary_value_whitespace() {
         let source = "class=\"text-élan w-[calc(100% - 2rem)]\"";
-        let tokens = scan(source);
+        let tokens = scan_checked(source).expect("source fits");
 
         assert!(contains(source, "text-élan"));
         assert!(contains(source, "w-[calc(100% - 2rem)]"));
@@ -249,7 +273,7 @@ mod tests {
             ["w-[foo(bar]baz)]", "[&:is([data-x])]:p-2", "grid-cols-[repeat(2,[col]_1fr)]"]
         {
             let source = format!("{candidate} p-4");
-            let tokens = scan(&source);
+            let tokens = scan_checked(&source).expect("source fits");
             assert_eq!(
                 tokens.iter().map(|token| token.raw()).collect::<Vec<_>>(),
                 [candidate, "p-4"]
@@ -259,9 +283,30 @@ mod tests {
 
     #[test]
     fn malformed_brackets_are_collected_without_panicking() {
-        let tokens = scan("class=\"w-[calc(100% - 2rem) p-4\"");
+        let tokens = scan_checked("class=\"w-[calc(100% - 2rem) p-4\"").expect("source fits");
 
         assert!(tokens.iter().any(|token| token.raw().starts_with("w-[")));
+    }
+
+    #[test]
+    fn ignores_only_compact_boolean_object_properties() {
+        let source = "{ loaded:!0,\n ok:!1, _ready2:!0 } flex";
+        let tokens = scan_checked(source).unwrap();
+        assert_eq!(tokens.iter().map(|token| token.raw()).collect::<Vec<_>>(), ["flex"]);
+        for source in [
+            "loaded:!0",
+            r#"class="loaded:!0""#,
+            "{loaded:!0 other}",
+            "{2xl:!0}",
+            "{foo-bar:!0}",
+            "{foo:bar:!0}",
+            "{loaded:!2}",
+        ] {
+            assert!(
+                scan_checked(source).unwrap().iter().any(|token| token.raw().contains(":!")),
+                "{source}"
+            );
+        }
     }
 
     #[test]
@@ -281,7 +326,7 @@ mod tests {
     #[test]
     fn long_input_is_scanned_linearly() {
         let source = format!("class=\"{}\"", "p-4 ".repeat(10_000));
-        let tokens = scan(&source);
+        let tokens = scan_checked(&source).expect("source fits");
 
         assert_eq!(tokens.iter().filter(|token| token.raw() == "p-4").count(), 10_000);
     }

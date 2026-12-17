@@ -3,11 +3,17 @@ use std::ops::Range;
 
 use swc_common::{BytePos, Span};
 use swc_ecma_ast::{
-    ArrowFunctionBody, BinaryOp, Callee, Decl, Expr, Function, Lit, MemberProp, Pat, Program, Prop,
-    PropName, PropOrSpread, Stmt,
+    ArrowExpr, ArrowFunctionBody, BinaryOp, CallExpr, Callee, Class, Decl, Expr, Function,
+    ImportSpecifier, Lit, MemberProp, ModuleDecl, ModuleItem, Pat, Program, Prop, PropName,
+    PropOrSpread, Stmt, TsModuleDecl, VarDecl, VarDeclKind,
 };
 
-use crate::{parse_program, strip_literal_delimiters, ExtractionError, SourceKind};
+use swc_ecma_visit::{Visit, VisitWith};
+
+use crate::{
+    parse_program, strip_literal_delimiters, Bindings, CandidateVisitor, ExtractedCandidate,
+    ExtractionError, SourceKind,
+};
 
 const MAX_STATIC_DEPTH: usize = 64;
 
@@ -48,14 +54,52 @@ pub fn vue_class_literal_ranges<'a>(
     script: &str,
     template_bindings: impl IntoIterator<Item = &'a str>,
 ) -> Result<Vec<Range<usize>>, VueClassExtractionError> {
-    let (program, base) = parse_program(script, SourceKind::TypeScript)
-        .or_else(|error| {
-            if error.kind() == &crate::ExtractionErrorKind::Parse {
-                parse_program(script, SourceKind::Tsx)
-            } else {
-                Err(error)
-            }
+    extract_vue_setup(script, template_bindings).map(|result| result.ranges)
+}
+
+/// Static helper candidates and referenced class-literal ranges in a Vue setup script.
+pub struct VueSetupExtraction<'s> {
+    /// Candidates found in recognized helper calls, relative to the script.
+    pub helpers: Vec<ExtractedCandidate<'s>>,
+    /// Class-literal ranges referenced by template bindings, relative to the script.
+    pub ranges: Vec<Range<usize>>,
+}
+
+/// Extracts Vue setup classes, trying TSX first and TypeScript on parse errors.
+pub fn extract_vue_setup<'s, 'b>(
+    script: &'s str,
+    template_bindings: impl IntoIterator<Item = &'b str>,
+) -> Result<VueSetupExtraction<'s>, VueClassExtractionError> {
+    extract_vue_setup_impl(script, template_bindings, SourceKind::Tsx, Some(SourceKind::TypeScript))
+}
+
+/// Parses a Vue setup script using its declared source kind.
+/// TypeScript falls back to TSX on parse errors.
+pub fn extract_vue_setup_with_kind<'s, 'b>(
+    script: &'s str,
+    template_bindings: impl IntoIterator<Item = &'b str>,
+    kind: SourceKind,
+) -> Result<VueSetupExtraction<'s>, VueClassExtractionError> {
+    let fallback = (kind == SourceKind::TypeScript).then_some(SourceKind::Tsx);
+    extract_vue_setup_impl(script, template_bindings, kind, fallback)
+}
+
+fn extract_vue_setup_impl<'s, 'b>(
+    script: &'s str,
+    template_bindings: impl IntoIterator<Item = &'b str>,
+    kind: SourceKind,
+    fallback: Option<SourceKind>,
+) -> Result<VueSetupExtraction<'s>, VueClassExtractionError> {
+    let (program, base) = parse_program(script, kind)
+        .or_else(|error| match (error.kind(), fallback) {
+            (crate::ExtractionErrorKind::Parse, Some(fallback)) => parse_program(script, fallback),
+            _ => Err(error),
         })
+        .map_err(|error| VueClassExtractionError { source: VueClassSource::Script, error })?;
+    let mut visitor = CandidateVisitor::new(script, base, Bindings::collect(&program), false);
+    program.visit_with(&mut visitor);
+    let helpers = visitor
+        .finish()
         .map_err(|error| VueClassExtractionError { source: VueClassSource::Script, error })?;
     let mut expressions = Vec::new();
     for (index, binding) in template_bindings.into_iter().enumerate() {
@@ -72,8 +116,10 @@ pub fn vue_class_literal_ranges<'a>(
         script,
         base,
         declarations: declarations(&program),
+        imports: VueImports::collect(&program),
         visited: BTreeMap::new(),
         ranges: BTreeSet::new(),
+        local_scopes: Vec::new(),
     };
     for binding in &expressions {
         for statement in top_level_statements(binding) {
@@ -82,7 +128,10 @@ pub fn vue_class_literal_ranges<'a>(
             }
         }
     }
-    Ok(resolver.ranges.into_iter().map(|(start, end)| start..end).collect())
+    Ok(VueSetupExtraction {
+        helpers,
+        ranges: resolver.ranges.into_iter().map(|(start, end)| start..end).collect(),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -109,11 +158,117 @@ struct Resolver<'a> {
     script: &'a str,
     base: BytePos,
     declarations: BTreeMap<&'a str, Binding<'a>>,
+    imports: VueImports,
     visited: BTreeMap<(&'a str, VisitKind), usize>,
     ranges: BTreeSet<(usize, usize)>,
+    local_scopes: Vec<BTreeSet<String>>,
 }
 
-impl Resolver<'_> {
+#[derive(Default)]
+struct VueImports {
+    aliases: BTreeMap<String, String>,
+    namespaces: BTreeSet<String>,
+    blocked: BTreeSet<String>,
+}
+
+impl VueImports {
+    fn collect(program: &Program) -> Self {
+        let mut imports = Self::default();
+        for statement in top_level_statements(program) {
+            collect_local_declarations(std::slice::from_ref(statement), &mut imports.blocked);
+        }
+        let Program::Module(module) = program else { return imports };
+        for item in &module.body {
+            let ModuleItem::ModuleDecl(ModuleDecl::Import(import)) = item else { continue };
+            if import.type_only {
+                continue;
+            }
+            let is_vue = import.src.value.as_str() == Some("vue");
+            for specifier in &import.specifiers {
+                match specifier {
+                    ImportSpecifier::Named(named) if !named.is_type_only => {
+                        let name = named.local.sym.to_string();
+                        let imported = named
+                            .imported
+                            .as_ref()
+                            .map_or_else(|| name.clone(), |name| name.atom().to_string());
+                        if is_vue && is_vue_helper(&imported) {
+                            imports.aliases.insert(name, imported);
+                        } else {
+                            imports.blocked.insert(name);
+                        }
+                    }
+                    ImportSpecifier::Namespace(namespace) => {
+                        let name = namespace.local.sym.to_string();
+                        if is_vue {
+                            imports.namespaces.insert(name);
+                        } else {
+                            imports.blocked.insert(name);
+                        }
+                    }
+                    ImportSpecifier::Default(default) => {
+                        imports.blocked.insert(default.local.sym.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        imports
+    }
+}
+
+fn is_vue_helper(name: &str) -> bool {
+    matches!(
+        name,
+        "ref"
+            | "shallowRef"
+            | "reactive"
+            | "shallowReactive"
+            | "readonly"
+            | "shallowReadonly"
+            | "unref"
+            | "toRef"
+            | "computed"
+    )
+}
+
+impl<'s> Resolver<'s> {
+    fn vue_helper<'a>(&'a self, call: &'a CallExpr) -> Option<&'a str> {
+        let Callee::Expr(callee) = &call.callee else { return None };
+        match callee.as_ref() {
+            Expr::Ident(identifier) => {
+                let name = identifier.sym.as_ref();
+                if self.is_local(name)
+                    || self.declarations.contains_key(name)
+                    || self.imports.blocked.contains(name)
+                {
+                    return None;
+                }
+                self.imports
+                    .aliases
+                    .get(name)
+                    .map(String::as_str)
+                    .or_else(|| is_vue_helper(name).then_some(name))
+            }
+            Expr::Member(member) => {
+                let Expr::Ident(namespace) = member.obj.as_ref() else { return None };
+                let name = namespace.sym.as_ref();
+                if self.is_local(name)
+                    || self.declarations.contains_key(name)
+                    || !self.imports.namespaces.contains(name)
+                {
+                    return None;
+                }
+                member_name(&member.prop).filter(|name| is_vue_helper(name))
+            }
+            _ => None,
+        }
+    }
+
+    fn is_local(&self, name: &str) -> bool {
+        self.local_scopes.iter().rev().any(|scope| scope.contains(name))
+    }
+
     fn visit(&mut self, expression: &Expr, depth: usize, from_script: bool) {
         if depth >= MAX_STATIC_DEPTH {
             return;
@@ -177,22 +332,21 @@ impl Resolver<'_> {
                 if let Callee::Expr(callee) = &call.callee {
                     if let Expr::Ident(identifier) = callee.as_ref() {
                         let name = identifier.sym.as_ref();
-                        if self.declarations.contains_key(name) {
+                        if !self.is_local(name) && self.declarations.contains_key(name) {
                             self.resolve(name, Usage::Call, depth + 1);
-                        } else if let Some(argument) =
-                            call.args.first().filter(|arg| arg.spread.is_none())
-                        {
-                            match name {
-                                "ref" | "shallowRef" => {
-                                    self.visit(&argument.expr, depth + 1, from_script)
-                                }
-                                "computed" => {
-                                    self.visit_callable(&argument.expr, depth + 1, from_script)
-                                }
-                                _ => {}
-                            }
+                            return;
                         }
                     }
+                }
+                let helper = self.vue_helper(call).map(str::to_owned);
+                let Some(argument) = call.args.first().filter(|arg| arg.spread.is_none()) else {
+                    return;
+                };
+                match helper.as_deref() {
+                    Some("computed") => self.visit_computed(&argument.expr, depth + 1, from_script),
+                    Some("toRef") => self.visit_to_ref(call, depth + 1, from_script),
+                    Some(_) => self.visit(&argument.expr, depth + 1, from_script),
+                    None => {}
                 }
             }
             Expr::Lit(Lit::Str(value)) if from_script => self.record(value.span, true),
@@ -204,7 +358,7 @@ impl Resolver<'_> {
     }
 
     fn resolve(&mut self, name: &str, usage: Usage<'_>, depth: usize) {
-        if depth >= MAX_STATIC_DEPTH {
+        if depth >= MAX_STATIC_DEPTH || self.is_local(name) {
             return;
         }
         let Some((&name, &binding)) = self.declarations.get_key_value(name) else { return };
@@ -220,6 +374,7 @@ impl Resolver<'_> {
             return;
         }
         *best_depth = depth;
+        let caller = std::mem::take(&mut self.local_scopes);
         match (binding, usage) {
             (Binding::Value(value), Usage::Value) => self.visit(value, depth, true),
             (Binding::Value(value), Usage::Call) => self.visit_callable(value, depth, true),
@@ -227,13 +382,14 @@ impl Resolver<'_> {
                 self.visit_function(function, depth, true)
             }
             (Binding::Value(value), Usage::Property(property)) => {
-                self.visit_property(value, property, depth);
+                self.visit_property(value, property, depth, true);
             }
             _ => {}
         }
+        self.local_scopes = caller;
     }
 
-    fn visit_property(&mut self, value: &Expr, name: &str, depth: usize) {
+    fn visit_property(&mut self, value: &Expr, name: &str, depth: usize, from_script: bool) {
         if depth >= MAX_STATIC_DEPTH {
             return;
         }
@@ -241,15 +397,51 @@ impl Resolver<'_> {
             Expr::Ident(alias) => {
                 self.resolve(alias.sym.as_ref(), Usage::Property(name), depth + 1)
             }
-            Expr::Paren(value) => self.visit_property(&value.expr, name, depth + 1),
-            Expr::TsAs(value) => self.visit_property(&value.expr, name, depth + 1),
-            Expr::TsConstAssertion(value) => self.visit_property(&value.expr, name, depth + 1),
+            Expr::Paren(value) => self.visit_property(&value.expr, name, depth + 1, from_script),
+            Expr::TsAs(value) => self.visit_property(&value.expr, name, depth + 1, from_script),
+            Expr::TsConstAssertion(value) => {
+                self.visit_property(&value.expr, name, depth + 1, from_script)
+            }
+            Expr::TsSatisfies(value) => {
+                self.visit_property(&value.expr, name, depth + 1, from_script)
+            }
+            Expr::TsNonNull(value) => {
+                self.visit_property(&value.expr, name, depth + 1, from_script)
+            }
+            Expr::Call(call) => {
+                let helper = self.vue_helper(call).map(str::to_owned);
+                let Some(argument) = call.args.first().filter(|arg| arg.spread.is_none()) else {
+                    return;
+                };
+                match helper.as_deref() {
+                    Some("toRef") if name == "value" => {
+                        self.visit_to_ref(call, depth + 1, from_script);
+                    }
+                    Some("computed") if name == "value" => {
+                        self.visit_computed(&argument.expr, depth + 1, from_script)
+                    }
+                    Some("ref" | "shallowRef") if name == "value" => {
+                        self.visit(&argument.expr, depth + 1, from_script)
+                    }
+                    Some("unref") => {
+                        if let Some(inner) = self.ref_inner(&argument.expr, depth + 1) {
+                            self.visit_property(inner, name, depth + 1, from_script);
+                        } else {
+                            self.visit_property(&argument.expr, name, depth + 1, from_script);
+                        }
+                    }
+                    Some("reactive" | "shallowReactive" | "readonly" | "shallowReadonly") => {
+                        self.visit_property(&argument.expr, name, depth + 1, from_script)
+                    }
+                    _ => {}
+                }
+            }
             Expr::Object(object) => {
                 for property in &object.props {
                     let PropOrSpread::Prop(property) = property else { continue };
                     match property.as_ref() {
                         Prop::KeyValue(property) if property_name(&property.key) == Some(name) => {
-                            self.visit(&property.value, depth + 1, true);
+                            self.visit(&property.value, depth + 1, from_script);
                         }
                         Prop::Shorthand(identifier) if identifier.sym.as_ref() == name => {
                             self.resolve(name, Usage::Value, depth + 1);
@@ -258,17 +450,97 @@ impl Resolver<'_> {
                     }
                 }
             }
-            _ if name == "value" => self.visit(value, depth + 1, true),
+            _ if name == "value" => self.visit(value, depth + 1, from_script),
             _ => {}
         }
     }
 
+    fn ref_inner<'a>(&self, value: &'a Expr, depth: usize) -> Option<&'a Expr>
+    where
+        's: 'a,
+    {
+        if depth >= MAX_STATIC_DEPTH {
+            return None;
+        }
+        match value {
+            Expr::Ident(identifier) if !self.is_local(identifier.sym.as_ref()) => {
+                match self.declarations.get(identifier.sym.as_ref()).copied()? {
+                    Binding::Value(value) => self.ref_inner(value, depth + 1),
+                    Binding::Function(_) => None,
+                }
+            }
+            Expr::Paren(value) => self.ref_inner(&value.expr, depth + 1),
+            Expr::TsAs(value) => self.ref_inner(&value.expr, depth + 1),
+            Expr::TsNonNull(value) => self.ref_inner(&value.expr, depth + 1),
+            Expr::TsSatisfies(value) => self.ref_inner(&value.expr, depth + 1),
+            Expr::TsConstAssertion(value) => self.ref_inner(&value.expr, depth + 1),
+            Expr::Call(call) if matches!(self.vue_helper(call), Some("ref" | "shallowRef")) => {
+                call.args.first().filter(|arg| arg.spread.is_none()).map(|arg| arg.expr.as_ref())
+            }
+            _ => None,
+        }
+    }
+
+    fn visit_to_ref(&mut self, call: &CallExpr, depth: usize, from_script: bool) {
+        if depth >= MAX_STATIC_DEPTH {
+            return;
+        }
+        let Some(argument) = call.args.first().filter(|arg| arg.spread.is_none()) else { return };
+        if call.args.len() == 1 {
+            self.visit_to_ref_value(&argument.expr, depth + 1, from_script);
+        } else if let Some(key) =
+            call.args.get(1).filter(|arg| arg.spread.is_none()).and_then(|arg| {
+                match arg.expr.as_ref() {
+                    Expr::Lit(Lit::Str(value)) => value.value.as_str(),
+                    _ => None,
+                }
+            })
+        {
+            self.visit_property(&argument.expr, key, depth + 1, from_script);
+        }
+    }
+
+    fn visit_to_ref_value(&mut self, value: &Expr, depth: usize, from_script: bool) {
+        if depth >= MAX_STATIC_DEPTH {
+            return;
+        }
+        match value {
+            Expr::Paren(value) => self.visit_to_ref_value(&value.expr, depth + 1, from_script),
+            Expr::TsAs(value) => self.visit_to_ref_value(&value.expr, depth + 1, from_script),
+            Expr::TsNonNull(value) => self.visit_to_ref_value(&value.expr, depth + 1, from_script),
+            Expr::TsSatisfies(value) => {
+                self.visit_to_ref_value(&value.expr, depth + 1, from_script)
+            }
+            Expr::TsConstAssertion(value) => {
+                self.visit_to_ref_value(&value.expr, depth + 1, from_script)
+            }
+            Expr::Arrow(_) | Expr::Fn(_) => self.visit_callable(value, depth + 1, from_script),
+            Expr::Ident(identifier) => {
+                self.resolve(identifier.sym.as_ref(), Usage::Call, depth + 1);
+                self.resolve(identifier.sym.as_ref(), Usage::Value, depth + 1);
+            }
+            _ => self.visit(value, depth + 1, from_script),
+        }
+    }
+
     fn visit_callable(&mut self, value: &Expr, depth: usize, from_script: bool) {
+        if depth >= MAX_STATIC_DEPTH {
+            return;
+        }
         match value {
             Expr::Ident(identifier) => {
                 self.resolve(identifier.sym.as_ref(), Usage::Call, depth + 1)
             }
             Expr::Arrow(arrow) if !arrow.is_async && !arrow.is_generator => {
+                let mut locals = BTreeSet::new();
+                for parameter in &arrow.params {
+                    collect_pattern_names(parameter, &mut locals);
+                }
+                if let ArrowFunctionBody::FunctionBody(body) = arrow.body.as_ref() {
+                    collect_local_declarations(&body.stmts, &mut locals);
+                    body.stmts.visit_with(&mut HoistedVars(&mut locals));
+                }
+                self.local_scopes.push(locals);
                 match arrow.body.as_ref() {
                     ArrowFunctionBody::Expr(value) => self.visit(value, depth + 1, from_script),
                     ArrowFunctionBody::FunctionBody(body) => {
@@ -277,18 +549,58 @@ impl Resolver<'_> {
                         }
                     }
                 }
+                self.local_scopes.pop();
             }
             Expr::Fn(function) => self.visit_function(&function.function, depth + 1, from_script),
             _ => {}
         }
     }
 
+    fn visit_computed(&mut self, value: &Expr, depth: usize, from_script: bool) {
+        if depth >= MAX_STATIC_DEPTH {
+            return;
+        }
+        if let Expr::Object(object) = value {
+            for property in &object.props {
+                let PropOrSpread::Prop(property) = property else { continue };
+                match property.as_ref() {
+                    Prop::KeyValue(property) if property_name(&property.key) == Some("get") => {
+                        self.visit_callable(&property.value, depth + 1, from_script)
+                    }
+                    Prop::Method(property) if property_name(&property.key) == Some("get") => {
+                        self.visit_function(&property.function, depth + 1, from_script)
+                    }
+                    Prop::Getter(property) if property_name(&property.key) == Some("get") => {
+                        self.visit_function(&property.function, depth + 1, from_script);
+                    }
+                    Prop::Shorthand(identifier) if identifier.sym.as_ref() == "get" => {
+                        self.resolve("get", Usage::Call, depth + 1);
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            self.visit_callable(value, depth + 1, from_script);
+        }
+    }
+
     fn visit_function(&mut self, function: &Function, depth: usize, from_script: bool) {
+        if depth >= MAX_STATIC_DEPTH {
+            return;
+        }
         if !function.is_async && !function.is_generator {
             if let Some(body) = &function.body {
+                let mut locals = BTreeSet::new();
+                for parameter in &function.params {
+                    collect_pattern_names(&parameter.pat, &mut locals);
+                }
+                collect_local_declarations(&body.stmts, &mut locals);
+                body.stmts.visit_with(&mut HoistedVars(&mut locals));
+                self.local_scopes.push(locals);
                 for statement in &body.stmts {
                     self.visit_return(statement, depth + 1, from_script);
                 }
+                self.local_scopes.pop();
             }
         }
     }
@@ -297,7 +609,6 @@ impl Resolver<'_> {
         if depth >= MAX_STATIC_DEPTH {
             return;
         }
-        let mut visit = |statement: &Stmt| self.visit_return(statement, depth + 1, from_script);
         match statement {
             Stmt::Return(statement) => {
                 if let Some(value) = &statement.arg {
@@ -305,26 +616,63 @@ impl Resolver<'_> {
                 }
             }
             Stmt::If(statement) => {
-                visit(&statement.cons);
+                self.visit_return(&statement.cons, depth + 1, from_script);
                 if let Some(alternative) = &statement.alt {
-                    visit(alternative);
+                    self.visit_return(alternative, depth + 1, from_script);
                 }
             }
-            Stmt::Block(block) => block.stmts.iter().for_each(visit),
+            Stmt::Block(block) => self.visit_block(&block.stmts, None, depth + 1, from_script),
             Stmt::Switch(statement) => {
-                statement.cases.iter().flat_map(|case| case.cons.iter()).for_each(visit);
+                let mut locals = BTreeSet::new();
+                for case in &statement.cases {
+                    collect_local_declarations(&case.cons, &mut locals);
+                }
+                self.local_scopes.push(locals);
+                for case in &statement.cases {
+                    for statement in &case.cons {
+                        self.visit_return(statement, depth + 1, from_script);
+                    }
+                }
+                self.local_scopes.pop();
             }
             Stmt::Try(statement) => {
-                statement.block.stmts.iter().for_each(&mut visit);
+                self.visit_block(&statement.block.stmts, None, depth + 1, from_script);
                 if let Some(handler) = &statement.handler {
-                    handler.body.stmts.iter().for_each(&mut visit);
+                    self.visit_block(
+                        &handler.body.stmts,
+                        handler.param.as_ref(),
+                        depth + 1,
+                        from_script,
+                    );
                 }
                 if let Some(finalizer) = &statement.finalizer {
-                    finalizer.stmts.iter().for_each(visit);
+                    self.visit_block(&finalizer.stmts, None, depth + 1, from_script);
                 }
             }
             _ => {}
         }
+    }
+
+    fn visit_block(
+        &mut self,
+        statements: &[Stmt],
+        parameter: Option<&Pat>,
+        depth: usize,
+        from_script: bool,
+    ) {
+        if depth >= MAX_STATIC_DEPTH {
+            return;
+        }
+        let mut locals = BTreeSet::new();
+        if let Some(parameter) = parameter {
+            collect_pattern_names(parameter, &mut locals);
+        }
+        collect_local_declarations(statements, &mut locals);
+        self.local_scopes.push(locals);
+        for statement in statements {
+            self.visit_return(statement, depth, from_script);
+        }
+        self.local_scopes.pop();
     }
 
     fn record(&mut self, span: Span, quoted: bool) {
@@ -340,6 +688,78 @@ impl Resolver<'_> {
         };
         if let Some(range) = range() {
             self.ranges.insert(range);
+        }
+    }
+}
+
+fn collect_pattern_names(pattern: &Pat, names: &mut BTreeSet<String>) {
+    match pattern {
+        Pat::Ident(ident) => {
+            names.insert(ident.id.sym.to_string());
+        }
+        Pat::Array(array) => {
+            for item in array.elems.iter().flatten() {
+                collect_pattern_names(item, names);
+            }
+        }
+        Pat::Rest(rest) => collect_pattern_names(&rest.arg, names),
+        Pat::Assign(assign) => collect_pattern_names(&assign.left, names),
+        Pat::Object(object) => {
+            for item in &object.props {
+                match item {
+                    swc_ecma_ast::ObjectPatProp::KeyValue(value) => {
+                        collect_pattern_names(&value.value, names)
+                    }
+                    swc_ecma_ast::ObjectPatProp::Assign(value) => {
+                        names.insert(value.key.sym.to_string());
+                    }
+                    swc_ecma_ast::ObjectPatProp::Rest(value) => {
+                        collect_pattern_names(&value.arg, names)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+struct HoistedVars<'a>(&'a mut BTreeSet<String>);
+
+impl Visit for HoistedVars<'_> {
+    fn visit_var_decl(&mut self, node: &VarDecl) {
+        if node.kind == VarDeclKind::Var {
+            for binding in &node.decls {
+                collect_pattern_names(&binding.name, self.0);
+            }
+        }
+    }
+
+    fn visit_function(&mut self, _: &Function) {}
+
+    fn visit_arrow_expr(&mut self, _: &ArrowExpr) {}
+
+    fn visit_class(&mut self, _: &Class) {}
+
+    fn visit_expr(&mut self, _: &Expr) {}
+
+    fn visit_ts_module_decl(&mut self, _: &TsModuleDecl) {}
+}
+
+fn collect_local_declarations(statements: &[Stmt], names: &mut BTreeSet<String>) {
+    for statement in statements {
+        match statement {
+            Stmt::Decl(Decl::Var(declaration)) => {
+                for binding in &declaration.decls {
+                    collect_pattern_names(&binding.name, names);
+                }
+            }
+            Stmt::Decl(Decl::Fn(function)) => {
+                names.insert(function.ident.sym.to_string());
+            }
+            Stmt::Decl(Decl::Class(class)) => {
+                names.insert(class.ident.sym.to_string());
+            }
+            _ => {}
         }
     }
 }
@@ -435,5 +855,166 @@ mod tests {
             vue_class_literal_ranges("const styles = 'p-4';", ["styles", "styles +"]).unwrap_err();
         assert_eq!(failure.source, VueClassSource::Binding(1));
         assert_eq!(*failure.error.kind(), ExtractionErrorKind::Parse);
+    }
+
+    #[test]
+    fn resolves_vue_imports_wrappers_and_computed_getters_selectively() {
+        let script = r#"
+            import { ref as r, computed as c, reactive as make, toRef } from 'vue';
+            import * as Vue from 'vue';
+            const state = make({ selected: 'p-4', unused: 'sr-only' });
+            const selected = toRef(state, 'selected');
+            const direct = r('flex');
+            const nested = Vue.readonly(Vue.ref('grid'));
+            const result = c({ get: () => 'gap-4', set: () => 'p-99' });
+            const method = Vue.computed({ get() { return 'm-2' }, set(value) { return 'm-99' } });
+            const helper = cn('rounded');
+        "#;
+        let setup = super::extract_vue_setup(
+            script,
+            ["[state.selected, selected.value, direct, nested.value, result, method]"],
+        )
+        .unwrap();
+        let values = setup.ranges.iter().map(|range| &script[range.clone()]).collect::<Vec<_>>();
+        assert_eq!(values, ["p-4", "flex", "grid", "gap-4", "m-2"]);
+        assert_eq!(
+            setup.helpers.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>(),
+            ["rounded"]
+        );
+        for candidate in &setup.helpers {
+            let span = candidate.span();
+            assert_eq!(&script[span.start() as usize..span.end() as usize], candidate.raw());
+        }
+    }
+
+    #[test]
+    fn unrelated_imports_and_local_declarations_block_vue_builtins() {
+        for script in [
+            "import { ref } from 'other'; const x = ref('p-4');",
+            "const ref = transform; const x = ref('p-4');",
+            "import * as Vue from 'other'; const x = Vue.ref('p-4');",
+            "import { computed } from 'other'; const x = computed(() => 'p-4');",
+            "const x = (ref) => ref('p-4');",
+            "function x(ref) { return ref('p-4'); }",
+            "function x() { const ref = other; return ref('p-4'); }",
+        ] {
+            let binding = if script.contains("function x(") || script.contains("(ref) =>") {
+                "x()"
+            } else {
+                "x"
+            };
+            assert!(vue_class_literal_ranges(script, [binding]).unwrap().is_empty(), "{script}");
+        }
+    }
+
+    #[test]
+    fn to_ref_handles_single_argument_and_selected_object_property() {
+        let script = r#"
+            import { toRef, ref, reactive } from 'vue';
+            const original = ref('p-4');
+            const alias = toRef(original);
+            const direct = toRef('grid');
+            const value = toRef('flex');
+            const map = reactive({ selected: 'm-2', other: 'sr-only' });
+            const selected = toRef(map, 'selected');
+            const dynamic = toRef(map, key);
+        "#;
+        let ranges = vue_class_literal_ranges(
+            script,
+            ["[alias, direct, value.value, selected.value, dynamic]"],
+        )
+        .unwrap();
+        let values = ranges.iter().map(|range| &script[range.clone()]).collect::<Vec<_>>();
+        assert_eq!(values, ["p-4", "grid", "flex", "m-2"]);
+    }
+
+    #[test]
+    fn lexical_scopes_do_not_leak_into_global_initializers() {
+        let script = r#"
+            const styles = ref('p-4');
+            function selected(ref) { return styles; }
+            function blocked() {
+                if (flag) { const ref = other; return ref('p-99'); }
+                try { throw error; } catch ({ref}) { return ref('m-99'); }
+                switch (value) { case 1: const ref = other; return ref('gap-99'); }
+                return styles;
+            }
+        "#;
+        let ranges = vue_class_literal_ranges(script, ["[selected(), blocked()]"]).unwrap();
+        let values = ranges.iter().map(|range| &script[range.clone()]).collect::<Vec<_>>();
+        assert_eq!(values, ["p-4"]);
+        let script = "const {ref} = other; const x = ref('p-99');";
+        assert!(vue_class_literal_ranges(script, ["x"]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn nested_var_declarations_shadow_helpers_only_in_their_function() {
+        let script = r#"
+            import { ref as r } from 'vue';
+            function blocked() { if (flag) { var r = other; } return r('p-99'); }
+            const arrow = () => { if (flag) { var {r} = other; } return r('m-99'); };
+            function nested() { function inner() { var r = other; } return r('flex'); }
+            const nestedArrow = () => { const inner = () => { var r = other; }; return r('grid'); };
+            function lexical() { if (flag) { let r = other; } return r('p-4'); }
+            function nestedClass() { class C { method() { var r = other; } } return r('m-2'); }
+        "#;
+        let ranges = vue_class_literal_ranges(
+            script,
+            ["[blocked(), arrow(), nested(), nestedArrow(), lexical(), nestedClass()]"],
+        )
+        .unwrap();
+        let values = ranges.iter().map(|range| &script[range.clone()]).collect::<Vec<_>>();
+        assert_eq!(values, ["flex", "grid", "p-4", "m-2"]);
+    }
+
+    #[test]
+    fn nested_blocks_consume_one_depth_level_and_remain_bounded() {
+        let nested = format!("{}return 'p-4';{}", "{".repeat(31), "}".repeat(31));
+        for body in [
+            nested.clone(),
+            format!("try {{{nested}}} catch (error) {{ return 'grid'; }}"),
+            format!("try {{ throw error; }} catch (error) {{{nested}}}"),
+            format!("try {{}} finally {{{nested}}}"),
+        ] {
+            let script = format!("function classes() {{{body}}}");
+            let ranges = vue_class_literal_ranges(&script, ["classes()"]).unwrap();
+            let values = ranges.iter().map(|range| &script[range.clone()]).collect::<Vec<_>>();
+            assert!(values.contains(&"p-4"), "{body}");
+        }
+        let deep =
+            format!("function classes() {{{}return 'p-4';{}}}", "{".repeat(62), "}".repeat(62));
+        assert!(vue_class_literal_ranges(&deep, ["classes()"]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unref_properties_and_getter_forms_are_resolved_selectively() {
+        let script = r#"
+            import { ref, shallowRef, unref, toRef, computed } from 'vue';
+            const original = ref({selected: 'p-4', unrelated: 'p-99'});
+            const alias = original;
+            const state = unref(alias);
+            const plain = unref({selected: 'text-sm', unrelated: 'text-lg'});
+            const shallow = shallowRef({selected: 'm-3', unrelated: 'm-99'});
+            const shallowState = unref(shallow);
+            const cycleA = cycleB;
+            const cycleB = cycleA;
+            const cyclicState = unref(cycleA);
+            const get = () => 'grid';
+            const getAlias = get;
+            const classes = computed({get, set: () => 'm-99'});
+            const getter = toRef(() => 'flex');
+            const named = toRef(getAlias);
+            const literal = toRef('gap-2');
+            const wrapped = toRef((() => 'm-2'));
+            const functionGetter = toRef(function() { return 'p-2'; });
+        "#;
+        let ranges = vue_class_literal_ranges(
+            script,
+            ["[state.selected, plain.selected, shallowState.selected, cyclicState.selected, \
+               classes, getter.value, named, literal, wrapped, functionGetter]"],
+        )
+        .unwrap();
+        let values = ranges.iter().map(|range| &script[range.clone()]).collect::<Vec<_>>();
+        assert_eq!(values, ["p-4", "text-sm", "m-3", "grid", "flex", "gap-2", "m-2", "p-2"]);
     }
 }

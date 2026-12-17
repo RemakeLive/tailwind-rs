@@ -34,8 +34,8 @@ be represented by explicit, versioned configuration or registry data.
 Every release MUST pass:
 
 - `cargo fmt --all -- --check`
-- `cargo clippy --workspace --all-targets --all-features -- -D warnings`
-- `cargo test --workspace --all-features`
+- `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`
+- `cargo test --locked --workspace --all-features`
 - compiler conformance fixtures and adapter protocol fixtures
 - JavaScript lint, typecheck, and tests
 - release builds for every declared N-API target and a WASM smoke test

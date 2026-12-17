@@ -1,6 +1,7 @@
 /target/
 /node_modules/
 /packages/*/dist/
+/packages/windrust-wasm/src/validation.ts
 /packages/windrust-napi/*.node
 /crates/windrust-napi/*.node
 **.tmp

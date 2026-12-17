@@ -456,6 +456,7 @@ enum RuleKind {
 pub struct CssRule {
     order: OrderKey,
     stacked_variant_order: Vec<u16>,
+    varianted: bool,
     kind: RuleKind,
 }
 
@@ -470,6 +471,7 @@ impl CssRule {
         Self {
             order,
             stacked_variant_order: Vec::new(),
+            varianted: false,
             kind: RuleKind::Style { selector: selector.into(), declarations },
         }
     }
@@ -485,6 +487,7 @@ impl CssRule {
         Self {
             order,
             stacked_variant_order: Vec::new(),
+            varianted: false,
             kind: RuleKind::AtRule { name: name.into(), prelude: prelude.into(), children },
         }
     }
@@ -500,6 +503,30 @@ impl CssRule {
     pub fn with_stacked_variant_order(mut self, ranks: Vec<u16>) -> Self {
         self.stacked_variant_order = ranks;
         self
+    }
+
+    /// Records whether this rule was generated in an explicit variant context.
+    ///
+    /// This semantic marker is independent of the numeric variant rank: custom variants may
+    /// legitimately use rank zero, but they still must serialize after the unvarianted body.
+    #[must_use]
+    pub fn with_variant_context(mut self, varianted: bool) -> Self {
+        self.varianted = varianted;
+        self
+    }
+
+    /// Returns whether this rule was generated in an explicit variant context.
+    #[must_use]
+    pub const fn has_variant_context(&self) -> bool {
+        self.varianted
+    }
+
+    /// Reorders a composed rule to its authored composition index while preserving its
+    /// layer, variant, responsive-width, and container-width ordering context.
+    pub fn set_composition_order(&mut self, index: u64) {
+        self.order.utility = 0;
+        self.order.modifier = 0;
+        self.order.tie_breaker = index;
     }
 
     /// Compares cascade ordering, including the extra ranks of stacked variants.
@@ -622,7 +649,8 @@ impl CssRule {
         match &self.kind {
             RuleKind::Style { declarations, .. } => Some(
                 Self::style(self.order, selector, declarations.clone())
-                    .with_stacked_variant_order(self.stacked_variant_order.clone()),
+                    .with_stacked_variant_order(self.stacked_variant_order.clone())
+                    .with_variant_context(self.varianted),
             ),
             RuleKind::AtRule { .. } => None,
         }
@@ -634,6 +662,7 @@ impl CssRule {
         Self {
             order,
             stacked_variant_order: self.stacked_variant_order.clone(),
+            varianted: self.varianted,
             kind: self.kind.clone(),
         }
     }
@@ -644,6 +673,7 @@ impl CssRule {
         Self {
             order: self.order,
             stacked_variant_order: self.stacked_variant_order.clone(),
+            varianted: self.varianted,
             kind: map_important(&self.kind, important),
         }
     }
@@ -666,6 +696,7 @@ impl CssRule {
         Self {
             order: self.order,
             stacked_variant_order: self.stacked_variant_order.clone(),
+            varianted: self.varianted,
             kind: map_rule_kind(&self.kind, &mut mapper),
         }
     }
@@ -794,7 +825,8 @@ fn scope_rule(rule: &CssRule, scope: &str) -> CssRule {
             rule.prelude().unwrap_or_default(),
             children.iter().map(|child| scope_rule(child, scope)).collect(),
         )
-        .with_stacked_variant_order(rule.stacked_variant_order.clone()),
+        .with_stacked_variant_order(rule.stacked_variant_order.clone())
+        .with_variant_context(rule.varianted),
         _ => match rule.selector() {
             Some(selector) => rule
                 .with_selector(scope_selector_list(scope, selector))
@@ -948,6 +980,10 @@ fn scope_complex_selector(scope: &str, selector: &str) -> String {
     }
 }
 
+fn is_css_whitespace(character: char) -> bool {
+    matches!(character, ' ' | '\t' | '\n' | '\r' | '\u{000c}')
+}
+
 /// Checks balance and rejects tokens that cannot safely be embedded in a CSS fragment.
 /// Callers still validate the grammar of the specific CSS context.
 #[must_use]
@@ -959,7 +995,7 @@ pub fn is_safe_css_fragment(value: &str) -> bool {
     let mut quote = None;
     let mut escaped = false;
     for (offset, character) in value.char_indices() {
-        if character.is_control() {
+        if character.is_control() && !(quote.is_none() && is_css_whitespace(character)) {
             return false;
         }
         if escaped {
@@ -992,43 +1028,128 @@ pub fn is_safe_css_fragment(value: &str) -> bool {
 }
 
 /// Checks the inside of an attribute selector for one name and optional matcher and value.
+///
+/// Numeric and dimension values are quoted in the returned normalization because they are
+/// accepted by the parser for validation but are not valid unquoted CSS attribute values.
 #[must_use]
-pub fn is_attribute_selector_body(value: &str) -> bool {
+pub fn normalize_attribute_selector_body(value: &str) -> Option<std::borrow::Cow<'_, str>> {
     use cssparser::Token;
 
     if !is_safe_css_fragment(value) {
+        return None;
+    }
+    let mut input = cssparser::ParserInput::new(value);
+    let mut parser = cssparser::Parser::new(&mut input);
+
+    fn next_token<'i>(
+        parser: &mut cssparser::Parser<'i, '_>,
+    ) -> Result<(usize, usize, Token<'i>), cssparser::BasicParseError<'i>> {
+        parser.skip_whitespace();
+        let start = parser.position().byte_index();
+        let token = parser.next()?.clone();
+        Ok((start, parser.position().byte_index(), token))
+    }
+
+    let Ok((_, mut previous_end, first)) = next_token(&mut parser) else {
+        return None;
+    };
+    let name_valid = match first {
+        Token::Ident(_) => {
+            let state = parser.state();
+            match next_token(&mut parser) {
+                Ok((start, end, Token::Delim('|'))) if start == previous_end => {
+                    previous_end = end;
+                    matches!(next_token(&mut parser), Ok((start, _, Token::Ident(_))) if start == previous_end)
+                }
+                _ => {
+                    parser.reset(&state);
+                    true
+                }
+            }
+        }
+        Token::Delim('|') => {
+            matches!(next_token(&mut parser), Ok((start, _, Token::Ident(_))) if start == previous_end)
+        }
+        Token::Delim('*') => match next_token(&mut parser) {
+            Ok((start, end, Token::Delim('|'))) if start == previous_end => {
+                previous_end = end;
+                matches!(next_token(&mut parser), Ok((start, _, Token::Ident(_))) if start == previous_end)
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    if !name_valid {
+        return None;
+    }
+    if parser.is_exhausted() {
+        return Some(std::borrow::Cow::Borrowed(value));
+    }
+    if !matches!(
+        next_token(&mut parser),
+        Ok((
+            _,
+            _,
+            Token::Delim('=')
+                | Token::IncludeMatch
+                | Token::DashMatch
+                | Token::PrefixMatch
+                | Token::SuffixMatch
+                | Token::SubstringMatch
+        ))
+    ) {
+        return None;
+    }
+    let Ok((value_start, value_end, value_token)) = next_token(&mut parser) else {
+        return None;
+    };
+    if !matches!(
+        value_token,
+        Token::Ident(_) | Token::QuotedString(_) | Token::Number { .. } | Token::Dimension { .. }
+    ) {
+        return None;
+    }
+    let valid = if parser.is_exhausted() {
+        true
+    } else {
+        matches!(parser.next(), Ok(Token::Ident(flag)) if flag.eq_ignore_ascii_case("i") || flag.eq_ignore_ascii_case("s"))
+            && parser.is_exhausted()
+    };
+    if !valid {
+        return None;
+    }
+    if matches!(value_token, Token::Number { .. } | Token::Dimension { .. }) {
+        return Some(std::borrow::Cow::Owned(format!(
+            "{}\"{}\"{}",
+            &value[..value_start],
+            &value[value_start..value_end],
+            &value[value_end..]
+        )));
+    }
+    Some(std::borrow::Cow::Borrowed(value))
+}
+
+/// Checks the inside of an attribute selector for one name and optional matcher and value.
+#[must_use]
+pub fn is_attribute_selector_body(value: &str) -> bool {
+    normalize_attribute_selector_body(value).is_some()
+}
+
+/// Returns whether `value` is exactly one CSS attribute name.
+#[must_use]
+pub fn is_attribute_name(value: &str) -> bool {
+    if value.trim_matches(is_css_whitespace) != value || !is_safe_css_fragment(value) {
         return false;
     }
     let mut input = cssparser::ParserInput::new(value);
     let mut parser = cssparser::Parser::new(&mut input);
-    if parser.expect_ident().is_err() {
-        return false;
-    }
-    if parser.is_exhausted() {
-        return true;
-    }
-    if !matches!(
-        parser.next(),
-        Ok(Token::Delim('=')
-            | Token::IncludeMatch
-            | Token::DashMatch
-            | Token::PrefixMatch
-            | Token::SuffixMatch
-            | Token::SubstringMatch)
-    ) || !matches!(parser.next(), Ok(Token::Ident(_) | Token::QuotedString(_)))
-    {
-        return false;
-    }
-    if parser.is_exhausted() {
-        return true;
-    }
-    matches!(parser.next(), Ok(Token::Ident(flag)) if flag.eq_ignore_ascii_case("i") || flag.eq_ignore_ascii_case("s"))
-        && parser.is_exhausted()
+    parser.expect_ident().is_ok() && parser.is_exhausted()
 }
 
 fn declaration_features(property: &str, value: &str) -> Vec<CssFeature> {
     let lower_property = property.to_ascii_lowercase();
     let lower_value = value.to_ascii_lowercase();
+    let unprefixed_property = lower_property.strip_prefix("-webkit-").unwrap_or(&lower_property);
     let mut features = Vec::new();
     if lower_property == "content-visibility" {
         features.push(CssFeature::ContentVisibility);
@@ -1036,10 +1157,10 @@ fn declaration_features(property: &str, value: &str) -> Vec<CssFeature> {
     if lower_property == "field-sizing" {
         features.push(CssFeature::FieldSizing);
     }
-    if lower_property == "backdrop-filter" {
+    if unprefixed_property == "backdrop-filter" {
         features.push(CssFeature::BackdropFilter);
     }
-    if lower_property.starts_with("mask-") || lower_property == "mask" {
+    if unprefixed_property.starts_with("mask-") || unprefixed_property == "mask" {
         features.push(CssFeature::Masking);
     }
     if lower_property == "forced-color-adjust" {
@@ -1064,10 +1185,12 @@ fn supports_features(
         while parser.next().is_ok() {}
         return;
     }
-    // A fallback test under `not` is not itself a requirement. Nested `not` flips the
-    // polarity again, while the at-rule's declarations are always analyzed separately.
-    let negated = parser.try_parse(|parser| parser.expect_ident_matching("not")).is_ok();
-    let positive = positive != negated;
+
+    let mut negate_next = false;
+    while parser.try_parse(|parser| parser.expect_ident_matching("not")).is_ok() {
+        negate_next = !negate_next;
+    }
+
     let property = parser.try_parse(|parser| {
         let property = parser.expect_ident_cloned()?;
         parser.expect_colon()?;
@@ -1076,28 +1199,42 @@ fn supports_features(
     if let Ok(property) = property {
         let value_start = parser.position();
         while parser.next().is_ok() {}
-        if positive {
+        if positive ^ std::mem::take(&mut negate_next) {
             features.extend(declaration_features(&property, parser.slice_from(value_start)));
         }
         return;
     }
+
     while let Ok(token) = parser.next() {
+        if matches!(token, Token::Ident(name) if name.eq_ignore_ascii_case("not")) {
+            negate_next = !negate_next;
+            continue;
+        }
         // An arbitrary variant can spell `not(...)` without whitespace, which
         // CSS tokenization reports as a function rather than an identifier.
         let negated_block =
             matches!(token, Token::Function(name) if name.eq_ignore_ascii_case("not"));
         if negated_block || matches!(token, Token::ParenthesisBlock) {
+            let nested_positive = positive ^ std::mem::take(&mut negate_next) ^ negated_block;
             let _ = parser.parse_nested_block(|nested| {
-                supports_features(nested, depth + 1, positive != negated_block, features);
+                supports_features(nested, depth + 1, nested_positive, features);
                 Ok::<_, cssparser::ParseError<'_, ()>>(())
             });
-        } else if positive && matches!(token, Token::Function(_)) {
-            let _ = parser.parse_nested_block(|nested| {
-                let start = nested.position();
-                while nested.next().is_ok() {}
-                features.extend(scanned_value_features(nested.slice_from(start)));
-                Ok::<_, cssparser::ParseError<'_, ()>>(())
-            });
+        } else if matches!(token, Token::Function(_)) {
+            let function_positive = positive ^ std::mem::take(&mut negate_next);
+            if function_positive {
+                let _ = parser.parse_nested_block(|nested| {
+                    let start = nested.position();
+                    while nested.next().is_ok() {}
+                    features.extend(scanned_value_features(nested.slice_from(start)));
+                    Ok::<_, cssparser::ParseError<'_, ()>>(())
+                });
+            } else {
+                let _ = parser.parse_nested_block(|nested| {
+                    while nested.next().is_ok() {}
+                    Ok::<_, cssparser::ParseError<'_, ()>>(())
+                });
+            }
         }
     }
 }
@@ -1221,6 +1358,7 @@ where
                 .map(|child| CssRule {
                     order: child.order,
                     stacked_variant_order: child.stacked_variant_order.clone(),
+                    varianted: child.varianted,
                     kind: map_rule_kind(&child.kind, mapper),
                 })
                 .collect(),
@@ -1549,6 +1687,71 @@ mod tests {
     }
 
     #[test]
+    fn safe_fragments_allow_only_unquoted_horizontal_whitespace_controls() {
+        assert!(super::is_safe_css_fragment("calc(1px\t+\n2px)"));
+        assert!(super::is_safe_css_fragment("calc(1px\u{000c}+\u{000c}2px)"));
+        assert!(!super::is_safe_css_fragment("calc(1px\u{8}+2px)"));
+        assert!(!super::is_safe_css_fragment("\"one\ntwo\""));
+        assert!(!super::is_safe_css_fragment("'one\rtwo'"));
+        assert!(!super::is_safe_css_fragment("'one\u{000c}two'"));
+    }
+
+    #[test]
+    fn attribute_selector_bodies_accept_numbers_dimensions_and_namespaces() {
+        for body in [
+            "data-count=5",
+            "data-count=+5.25",
+            "data-w=5px",
+            "data-w=-0.5em i",
+            "ns|data-state",
+            "*|data-state=open",
+            "|data-state|=open",
+        ] {
+            assert!(super::is_attribute_selector_body(body), "{body}");
+        }
+        for body in ["ns |data-state", "ns| data-state", "* |data-state", "data-state=5%"] {
+            assert!(!super::is_attribute_selector_body(body), "{body}");
+        }
+        assert!(super::is_attribute_name("data-count"));
+        assert!(super::is_attribute_name("--data-count"));
+        assert!(super::is_attribute_name("data-"));
+        assert!(super::is_attribute_name("\u{1680}data"));
+        assert!(super::is_attribute_name("data\u{1680}"));
+        assert!(!super::is_attribute_name("data-a=b"));
+        assert!(!super::is_attribute_name("data-a b"));
+        assert!(!super::is_attribute_name(" data-a"));
+        assert!(!super::is_attribute_name("data-a "));
+        assert!(!super::is_attribute_name("\u{000c}data-a"));
+    }
+
+    #[test]
+    fn attribute_normalization_quotes_only_numeric_tokens() {
+        assert_eq!(
+            super::normalize_attribute_selector_body("data-state=-pending").as_deref(),
+            Some(std::borrow::Cow::Borrowed("data-state=-pending")).as_deref()
+        );
+        assert_eq!(
+            super::normalize_attribute_selector_body(r"data-a\=b=5").as_deref(),
+            Some(std::borrow::Cow::Owned(r#"data-a\=b="5""#.to_owned())).as_deref()
+        );
+        assert_eq!(
+            super::normalize_attribute_selector_body("data-count=5").as_deref(),
+            Some(std::borrow::Cow::Owned(r#"data-count="5""#.to_owned())).as_deref()
+        );
+    }
+
+    #[test]
+    fn webkit_prefixed_mask_and_backdrop_features_are_normalized() {
+        for (property, feature) in [
+            ("-webkit-mask-image", super::CssFeature::Masking),
+            ("-webkit-backdrop-filter", super::CssFeature::BackdropFilter),
+        ] {
+            let declaration = CssDeclaration::new(property, "none");
+            assert_eq!(declaration.required_features(), vec![feature], "{property}");
+        }
+    }
+
+    #[test]
     fn supports_only_counts_positive_conditions() {
         let rule = CssRule::at_rule(
             OrderKey::new(0, 0, 0, 0),
@@ -1568,6 +1771,19 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(rule.required_features(), vec![CssFeature::ViewportUnitVariants]);
+    }
+
+    #[test]
+    fn supports_not_inverts_only_the_next_operand() {
+        for combiner in ["and", "or"] {
+            let rule = CssRule::at_rule(
+                OrderKey::default(),
+                "supports",
+                format!("not (height: 100dvh) {combiner} (width: 1cqw)"),
+                Vec::new(),
+            );
+            assert_eq!(rule.required_features(), vec![CssFeature::ContainerUnits], "{combiner}");
+        }
     }
 
     #[test]

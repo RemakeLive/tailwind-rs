@@ -93,10 +93,20 @@ not gone through release assembly.
 
 Merge the version updates and changelog into `main` before pushing an annotated tag
 of the form `vX.Y.Z`. The tag must match the Rust workspace version and all npm
-package versions. The tag workflow requires the Rust, MSRV, JavaScript, Bun, native,
-WASM, package and repository checks to pass. The publishing job validates the uploaded
-digests, attests the verified npm tarballs and attaches them with `SHA256SUMS.txt`
-to the GitHub release.
+package versions. The release-tag job is a required gate on every ref but performs
+its ancestry and version validation only for tag pushes. That validation covers the
+workspace package, every workspace crate, sibling Rust dependency requirements
+(including renamed dependencies and target-specific sections), npm package versions,
+and every `@windrust/*` dependency specification. The tag workflow requires the Rust,
+MSRV, JavaScript, Bun, native, WASM, package and repository checks to pass. The
+publishing job validates the uploaded digests, attests the verified npm tarballs and
+attaches them with `SHA256SUMS.txt` to the GitHub release.
+
+Release publishing is retryable. If the tag already has a GitHub release, the job
+downloads and compares every existing matching asset before uploading any missing
+artifacts. A mismatch or download failure stops the job without replacing assets.
+Otherwise it creates the release with the verified artifacts. Re-running the workflow
+therefore repairs a partial upload without replacing release notes or existing assets.
 
 Verify an individual download with the GitHub CLI.
 
@@ -113,8 +123,11 @@ packages.
 
 Run `npm run release:check -- --strict` in a clean checkout. This verifies
 the packaged Cargo sources under the locked dependency graph and treats missed
-local prerequisites as failures. It records the other native architectures as
-CI-only evidence. Use `npm run release:check` for working-tree feedback.
+local prerequisites as failures. Before generating WASM bindings, it compares
+`wasm-bindgen --version` with the exact crate pin; a missing pin fails strict
+mode and a mismatched or malformed CLI version always stops generation. It
+records the other native architectures as CI-only evidence. Use
+`npm run release:check` for working-tree feedback.
 That mode inspects Rust package contents without verifying a build from those
 contents, and reports missing local prerequisites as skips.
 

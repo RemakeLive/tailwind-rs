@@ -4,31 +4,38 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use windrust_compiler::{Compiler, CompilerConfig, SourceInput};
-use windrust_css_ir::CssSerializationMode;
+use windrust_css_ir::{BrowserTarget, CssSerializationMode};
 use windrust_span::SourceId;
 use windrust_theme::ThemeBuilder;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Fixture {
     sources: Vec<FixtureSource>,
     expected_css: String,
     expected_diagnostics: Vec<FixtureDiagnostic>,
     #[serde(default)]
     breakpoints: BTreeMap<String, String>,
+    browser_target: Option<String>,
+    scope: Option<String>,
+    serialization: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FixtureSource {
     id: String,
     content: String,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 struct FixtureDiagnostic {
     code: String,
     source: String,
     start: u32,
     end: u32,
+    severity: Option<String>,
 }
 
 fn run_fixture(input: &str) {
@@ -37,7 +44,22 @@ fn run_fixture(input: &str) {
     for (name, value) in &fixture.breakpoints {
         builder = builder.breakpoint(name, value);
     }
-    let mut compiler = Compiler::new(CompilerConfig::new().with_theme(builder.build()));
+    let mut config = CompilerConfig::new().with_theme(builder.build());
+    if let Some(target) = &fixture.browser_target {
+        config =
+            config.with_browser_target(BrowserTarget::parse(target).expect("known browser target"));
+    }
+    if let Some(scope) = &fixture.scope {
+        config = config.with_scope(scope);
+    }
+    if let Some(serialization) = &fixture.serialization {
+        config = config.with_serialization_mode(match serialization.as_str() {
+            "pretty" => CssSerializationMode::Pretty,
+            "minified" => CssSerializationMode::Minified,
+            _ => panic!("unknown serialization mode: {serialization}"),
+        });
+    }
+    let mut compiler = Compiler::new(config);
     for source in fixture.sources {
         compiler
             .update_source(SourceInput::new(SourceId::new(source.id), source.content))
@@ -50,14 +72,40 @@ fn run_fixture(input: &str) {
     let diagnostics = output
         .diagnostics()
         .iter()
-        .map(|diagnostic| FixtureDiagnostic {
+        .enumerate()
+        .map(|(index, diagnostic)| FixtureDiagnostic {
             code: diagnostic.code().as_str().to_owned(),
             source: diagnostic.source().expect("fixture diagnostic has source").as_str().to_owned(),
             start: diagnostic.span().expect("fixture diagnostic has span").start(),
             end: diagnostic.span().expect("fixture diagnostic has span").end(),
+            severity: fixture
+                .expected_diagnostics
+                .get(index)
+                .and_then(|expected| expected.severity.as_ref())
+                .map(|_| format!("{:?}", diagnostic.severity()).to_lowercase()),
         })
         .collect::<Vec<_>>();
     assert_eq!(diagnostics, fixture.expected_diagnostics);
+}
+
+#[test]
+fn inline_fixture_supports_scoped_pretty_legacy_warnings() {
+    run_fixture(
+        r#"{
+        "sources":[{"id":"input","content":"w-[1dvh]"}],
+        "expected_css":".host .w-\\[1dvh\\] {\n  width: 1dvh;\n}",
+        "expected_diagnostics":[{"code":"browser.unsupported-feature","source":"input","start":0,"end":8,"severity":"warning"}],
+        "browser_target":"legacy",
+        "scope":".host",
+        "serialization":"pretty"
+    }"#,
+    );
+}
+
+#[test]
+fn fixture_schema_rejects_unknown_fields() {
+    let source = r#"{"sources":[],"expected_css":"","expected_diagnostics":[],"typo":true}"#;
+    assert!(serde_json::from_str::<Fixture>(source).is_err());
 }
 
 #[test]

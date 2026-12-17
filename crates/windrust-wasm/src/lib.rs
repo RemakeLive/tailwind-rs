@@ -11,7 +11,8 @@
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::{prelude::*, JsCast};
 use windrust_compiler::{
-    CandidateInput, Compiler, CompilerConfig, SourceInput, MAX_ADAPTER_CANDIDATES,
+    AdapterSourceBudget, CandidateInput, Compiler, CompilerConfig, SourceInput,
+    MAX_ADAPTER_CANDIDATES,
 };
 use windrust_config::{parse_css, parse_json, ConfigFile};
 use windrust_css_ir::{BrowserTarget, CssSerializationMode};
@@ -28,6 +29,7 @@ use windrust_utilities::UtilityRegistry;
 #[wasm_bindgen]
 pub struct WasmCompiler {
     inner: Compiler,
+    budget: AdapterSourceBudget,
     theme: Theme,
     utilities: UtilityRegistry,
 }
@@ -155,7 +157,12 @@ impl WasmCompiler {
         browser_target: Option<String>,
     ) -> Result<Self, JsValue> {
         build_compiler(pretty, config_source.as_deref(), browser_target.as_deref())
-            .map(|(inner, theme, utilities)| Self { inner, theme, utilities })
+            .map(|(inner, theme, utilities)| Self {
+                inner,
+                budget: AdapterSourceBudget::default(),
+                theme,
+                utilities,
+            })
             .map_err(js_error)
     }
 
@@ -177,7 +184,7 @@ impl WasmCompiler {
             Some(path) => SourceInput::new(source_id, content).with_path(path),
             None => SourceInput::new(source_id, content),
         };
-        self.inner.update_source(source).map_err(js_error)
+        self.budget.update(&mut self.inner, source, None).map_err(js_error)
     }
 
     /// Inserts or replaces one source unit using host-selected candidate spans.
@@ -235,7 +242,7 @@ impl WasmCompiler {
             Some(path) => SourceInput::new(source_id, content).with_path(path),
             None => SourceInput::new(source_id, content),
         };
-        self.inner.update_source_with_candidates(source, inputs).map_err(js_error)
+        self.budget.update(&mut self.inner, source, Some(inputs)).map_err(js_error)
     }
 
     /// Extracts static class candidates using SWC or the selected framework adapter.
@@ -276,7 +283,7 @@ impl WasmCompiler {
     /// Removes one source unit and returns whether it existed.
     #[wasm_bindgen(js_name = removeSource)]
     pub fn remove_source(&mut self, id: String) -> bool {
-        self.inner.remove_source(&SourceId::new(id))
+        self.budget.remove(&mut self.inner, &SourceId::new(id))
     }
 
     /// Builds the current sources and returns CSS, structured diagnostics, and

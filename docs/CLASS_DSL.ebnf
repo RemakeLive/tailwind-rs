@@ -1,6 +1,7 @@
 (* WindRust native candidate grammar, version 2 *)
 
-candidate             = [ "!" ] , { variant , ":" } , utility , [ "!" ] ;
+candidate             = "!" , candidate-body | candidate-body , [ "!" ] ;
+candidate-body        = { variant , ":" } , utility ;
 variant               = variant-name , [ "-" , value ] , [ variant-modifier ]
                       | "@" , value , [ variant-modifier ]
                       | "[" , arbitrary-selector , "]"
@@ -22,20 +23,26 @@ custom-property-value = "(" , custom-property , ")" ;
 typed-custom-property-value = "(" , type-hint , ":" , custom-property , ")" ;
 modifier              = "/" , value ;
 important             = "!" ;
-identifier            = identifier-character , { identifier-character } ;
+identifier            = identifier-segment , { "-" , identifier-segment } ;
+identifier-segment    = identifier-character , { identifier-character } ;
 variant-name          = [ "@" ] , identifier ;
-utility-family        = identifier , { "-" , identifier } ;
-css-property          = custom-property | identifier , { "-" , identifier } ;
-custom-property       = "--" , identifier , { "-" , identifier } ;
-at-rule-name          = identifier , { "-" , identifier } ;
+utility-family        = identifier ;
+css-property          = custom-property | identifier ;
+custom-property       = "--" , identifier ;
+at-rule-name          = identifier ;
 at-rule-prelude       = balanced-css ;
 type-hint             = "angle" | "color" | "image" | "length" | "number"
                       | "percentage" | "position" | "ratio" | "url" ;
-identifier-character  = unicode-alphanumeric | "_" | "-" | "\\" , any-character ;
+identifier-character  = (* any character except an unescaped structural delimiter
+                            such as "-", ":", "/", "[", "]", "(", ")", "\\" *)
+                      | "\\" , any-character ;
+any-character         = (* any Unicode character *) ;
 digit                 = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;
-unicode-alphanumeric  = (* any Unicode alphabetic or numeric character *) ;
 balanced-css          = (* CSS text with balanced brackets, parentheses, and quoted strings *) ;
 arbitrary-selector    = balanced-css ;
 
 (* `:` and `/` split a candidate only at the top level. An escaped delimiter,
-   quoted delimiter, or delimiter inside brackets/parentheses is content. *)
+   quoted delimiter, or delimiter inside brackets/parentheses is content.
+   Identifiers describe nonempty structural segments, not CSS identifier validation.
+   Family/value boundaries depend on recognized compound families and are resolved
+   against the utility registry during semantic resolution. *)

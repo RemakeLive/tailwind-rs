@@ -30,30 +30,98 @@ env:
 jobs:
   release-tag:
     name: Validate release tag
-    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Check the version and main ancestry
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         shell: bash
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
-          expected="${GITHUB_REF_NAME#v}"
-          cargo_version=$(awk '/^\[workspace.package\]/{section=1; next} /^\[/{section=0} section && /^version = /{gsub(/"/, "", $3); print $3}' Cargo.toml)
-          test "$cargo_version" = "$expected"
-          for manifest in packages/*/package.json packages/windrust-napi/npm/*/package.json; do
-            version=$(node -p 'require("./" + process.argv[1]).version' "$manifest")
-            test "$version" = "$expected"
-          done
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          expected = os.environ["GITHUB_REF_NAME"][1:]
+          root = Path.cwd()
+          failures = []
+
+          def check(path, label, actual):
+              if actual != expected:
+                  failures.append(f"{path}: {label} is {actual!r}, expected {expected!r}")
+
+          def load_toml(path):
+              with path.open("rb") as manifest:
+                  return tomllib.load(manifest)
+
+          workspace_path = root / "Cargo.toml"
+          workspace = load_toml(workspace_path)
+          workspace_version = workspace.get("workspace", {}).get("package", {}).get("version")
+          check(workspace_path, "workspace.package.version", workspace_version)
+
+          dependency_sections = ("dependencies", "dev-dependencies", "build-dependencies")
+
+          def check_rust_dependency(path, section, key, spec):
+              package = key
+              version = None
+              if isinstance(spec, str):
+                  version = spec
+              elif isinstance(spec, dict):
+                  package = spec.get("package", key)
+                  version = spec.get("version")
+              if isinstance(package, str) and package.startswith("windrust-"):
+                  check(path, f"{section}.{key} version", version)
+
+          for member in workspace.get("workspace", {}).get("members", []):
+              path = root / member / "Cargo.toml"
+              manifest = load_toml(path)
+              package = manifest.get("package", {})
+              version = package.get("version")
+              if isinstance(version, dict) and version.get("workspace") is True:
+                  version = workspace_version
+              check(path, "package.version", version)
+              for section in dependency_sections:
+                  for key, spec in manifest.get(section, {}).items():
+                      check_rust_dependency(path, section, key, spec)
+              for target in manifest.get("target", {}).values():
+                  for section in dependency_sections:
+                      for key, spec in target.get(section, {}).items():
+                          check_rust_dependency(path, f"target.{section}", key, spec)
+
+          npm_paths = sorted(root.glob("packages/*/package.json"))
+          npm_paths.extend(sorted(root.glob("packages/windrust-napi/npm/*/package.json")))
+          npm_sections = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+          for path in npm_paths:
+              manifest = json.loads(path.read_text(encoding="utf-8"))
+              check(path, "version", manifest.get("version"))
+              for section in npm_sections:
+                  for name, spec in manifest.get(section, {}).items():
+                      if name.startswith("@windrust/"):
+                          check(path, f"{section}.{name}", spec)
+
+          if failures:
+              print("Release version mismatch:", file=sys.stderr)
+              for failure in failures:
+                  print(failure, file=sys.stderr)
+              raise SystemExit(1)
+          PY
+      - name: Skip release-tag validation outside tag pushes
+        if: github.event_name != 'push' || github.ref_type != 'tag'
+        run: echo "Not a tag push; release-tag validation is not required."
 
   rust-stable:
     name: Rust with Forge
+    needs: release-tag
     timeout-minutes: 45
     runs-on: ubuntu-latest
     permissions:
@@ -181,6 +249,7 @@ jobs:
 
   rust-msrv:
     name: Rust 1.88 MSRV
+    needs: release-tag
     timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
@@ -200,6 +269,7 @@ jobs:
 
   javascript:
     name: JavaScript adapters
+    needs: release-tag
     timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
@@ -226,6 +296,7 @@ jobs:
 
   bun:
     name: Bun bundler and fullstack integration
+    needs: release-tag
     timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
@@ -265,6 +336,7 @@ jobs:
 
   wasm:
     name: WASM build and runtime smoke
+    needs: release-tag
     timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
@@ -298,6 +370,7 @@ jobs:
 
   native-smoke:
     name: Native ${{ matrix.name }} smoke
+    needs: release-tag
     strategy:
       fail-fast: false
       matrix:
@@ -446,12 +519,13 @@ jobs:
 
   license-validation:
     name: License and repository consistency
+    needs: release-tag
     uses: ./.github/workflows/docs.yml
 
   publish-release:
     name: Attest and publish GitHub release
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [release-tag, rust-stable, rust-msrv, javascript, bun, native-package, license-validation]
+    needs: [release-tag, rust-stable, rust-msrv, javascript, bun, wasm, native-package, license-validation]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -482,5 +556,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "WindRust $GITHUB_REF_NAME" --generate-notes -- ./*.tgz SHA256SUMS.txt
+          set -euo pipefail
+          if assets=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); then
+            tmp=$(mktemp -d)
+            trap 'rm -rf -- "$tmp"' EXIT
+            missing=()
+            for file in ./*.tgz SHA256SUMS.txt; do
+              name=${file##*/}
+              if grep -Fxq -- "$name" <<<"$assets"; then
+                gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir "$tmp"
+                cmp -- "$file" "$tmp/$name"
+              else
+                missing+=("$file")
+              fi
+            done
+            if ((${#missing[@]})); then
+              gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" -- "${missing[@]}"
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "WindRust $GITHUB_REF_NAME" --generate-notes -- ./*.tgz SHA256SUMS.txt
+          fi

@@ -7,6 +7,18 @@ import windrustDefault, { windrust } from "../dist/index.js";
 
 type SourceMap = Map<string, string>;
 
+test("validates Bun options before lazy compiler creation", () => {
+  let constructed = 0;
+  class Native { constructor() { constructed++; } }
+  for (const options of [
+    null, [], { native: Native, specifier: 1 }, { native: Native, debug: "yes" },
+    { native: Native, config: null }, { native: Native, extractionMode: "ast" }
+  ]) assert.throws(() => windrust(options as never));
+  assert.equal(constructed, 0);
+  windrust({ native: Native as never, specifier: "virtual:css", debug: false });
+  assert.equal(constructed, 0);
+});
+
 const STATS = {
   sourcesScanned: 0,
   bytesScanned: 0,
@@ -274,6 +286,51 @@ test("fails the Bun build for errors and keeps warnings visible", async () => {
     assert.match(warnings.join("\n"), /help: remove the fixture marker/);
     assert.match(warnings.join("\n"), /line 1, column 3/);
     assert.match(warnings.join("\n"), /\| export const classes/);
+  } finally {
+    console.warn = originalWarn;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("maps unordered Unicode diagnostics and bounds long-line excerpts", async () => {
+  const line = "α😀 xyz utility-one and utility-two";
+  const source = `first line\n${line}\n${"x".repeat(20_000)}😀marker${"y".repeat(20_000)}`;
+  const root = await makeProject({ "source.ts": source });
+  const path = join(root, "source.ts");
+  class LocationCompiler extends FakeNativeCompiler {
+    private sourceId = "";
+    public override updateSource(id: string, content: string): void {
+      this.sourceId = id;
+      super.updateSource(id, content);
+    }
+    public override build() {
+      const base = super.build();
+      const diagnostics = ["marker", "utility-two", "utility-one"].map((name) => {
+        const start = Buffer.byteLength(source.slice(0, source.indexOf(name)), "utf8");
+        return {
+          severity: "warning" as const, code: name, message: name, source: this.sourceId,
+          start, end: start + Buffer.byteLength(name, "utf8"), help: "fixture"
+        };
+      });
+      return { ...base, diagnostics };
+    }
+  }
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...values: unknown[]) => warnings.push(values.join(" "));
+  try {
+    const hooks = captureHooks(windrust({ native: LocationCompiler }));
+    await hooks.start();
+    await hooks.load(path, "file");
+    await hooks.css();
+    assert.equal(warnings.length, 3);
+    assert.match(warnings[0], /line 3, column 20002/);
+    assert.ok(warnings[0].split("\n")[1].length < 160, "long excerpt is capped");
+    assert.match(warnings[1], /line 2, column 24/);
+    assert.match(warnings[2], /line 2, column 8/);
+    assert.ok(warnings[1].includes(`| ${line}`));
+    assert.match(warnings[1], /\| {24}\^{11}: utility-two/);
+    assert.match(warnings[2], /\| {8}\^{11}: utility-one/);
   } finally {
     console.warn = originalWarn;
     await rm(root, { recursive: true, force: true });

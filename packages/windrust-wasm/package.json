@@ -22,13 +22,13 @@
   },
   "files": ["dist"],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "node ../../scripts/sync-wasm-validation.mjs && tsc -p tsconfig.json",
     "build:bindings": "wasm-bindgen ../../target/wasm32-unknown-unknown/release/windrust_wasm.wasm --target web --out-dir dist/bindings",
     "prepack": "node check-artifacts.mjs",
-    "lint": "tsc -p tsconfig.json --noEmit",
+    "lint": "node ../../scripts/sync-wasm-validation.mjs && tsc -p tsconfig.json --noEmit",
     "pretest": "npm run build",
     "test": "node --test test/*.test.mjs",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "node ../../scripts/sync-wasm-validation.mjs && tsc -p tsconfig.json --noEmit"
   },
   "devDependencies": {
     "typescript": "5.9.3"

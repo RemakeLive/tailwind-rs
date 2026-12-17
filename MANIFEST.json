@@ -12,7 +12,7 @@
       "MANIFEST.json"
     ]
   },
-  "file_count": 328,
+  "file_count": 330,
   "files": [
     ".cargo/config.toml",
     ".gitattributes",
@@ -310,6 +310,7 @@
     "packages/windrust-napi/package.json",
     "packages/windrust-node/package.json",
     "packages/windrust-node/src/index.ts",
+    "packages/windrust-node/src/validation.ts",
     "packages/windrust-node/test/index.test.mjs",
     "packages/windrust-node/test/native.test.mjs",
     "packages/windrust-node/tsconfig.json",
@@ -339,6 +340,7 @@
     "scripts/run-workspace.mjs",
     "scripts/smoke-packed-bun.mjs",
     "scripts/smoke-packed-node.mjs",
+    "scripts/sync-wasm-validation.mjs",
     "scripts/validate-package-content.mjs",
     "scripts/vite-build-smoke.mjs",
     "scripts/wasm-runtime-smoke.mjs"

@@ -228,14 +228,22 @@ fn extract_source(
             .collect::<Vec<_>>();
         for script in &template.scripts {
             let Some(body) = source.get(script.body.clone()) else { continue };
-            let helpers = windrust_swc::extract_helper_candidates(body)
-                .map_err(|error| script_error(error, script.body.start))?;
-            collect_helpers(source, helpers, script.body.start, &mut candidates, &mut seen);
-            if script.setup && !bindings.is_empty() {
-                let script_ranges = windrust_swc::vue_class_literal_ranges(
-                    body,
-                    bindings.iter().map(|(_, binding)| *binding),
-                )
+            if script.setup {
+                let setup = match script.tsx {
+                    Some(tsx) => windrust_swc::extract_vue_setup_with_kind(
+                        body,
+                        bindings.iter().map(|(_, binding)| *binding),
+                        if tsx {
+                            windrust_swc::SourceKind::Tsx
+                        } else {
+                            windrust_swc::SourceKind::TypeScript
+                        },
+                    ),
+                    None => windrust_swc::extract_vue_setup(
+                        body,
+                        bindings.iter().map(|(_, binding)| *binding),
+                    ),
+                }
                 .map_err(|failure| {
                     let base = match failure.source {
                         windrust_swc::VueClassSource::Script => script.body.start,
@@ -243,11 +251,22 @@ fn extract_source(
                     };
                     script_error(failure.error, base)
                 })?;
+                collect_helpers(
+                    source,
+                    setup.helpers,
+                    script.body.start,
+                    &mut candidates,
+                    &mut seen,
+                );
                 ranges.extend(
-                    script_ranges.into_iter().map(|range| {
+                    setup.ranges.into_iter().map(|range| {
                         script.body.start + range.start..script.body.start + range.end
                     }),
                 );
+            } else {
+                let helpers = windrust_swc::extract_helper_candidates(body)
+                    .map_err(|error| script_error(error, script.body.start))?;
+                collect_helpers(source, helpers, script.body.start, &mut candidates, &mut seen);
             }
         }
         if template.scripts.is_empty() && standalone_script {
@@ -335,6 +354,7 @@ struct TemplateRegions {
 struct ScriptRegion {
     body: Range<usize>,
     setup: bool,
+    tsx: Option<bool>,
 }
 
 fn template_regions(
@@ -390,7 +410,7 @@ fn template_regions(
         let name = &bytes[start..end];
         let is_script = name.eq_ignore_ascii_case(b"script");
         let (tag_end, self_closing, script) =
-            read_attributes(source, end, closing, framework, standalone_script, &mut regions);
+            read_attributes(source, end, closing, framework, &mut regions);
         #[cfg(not(feature = "script-extraction"))]
         let _ = script;
         #[cfg(feature = "script-extraction")]
@@ -411,6 +431,7 @@ fn template_regions(
                     regions.scripts.push(ScriptRegion {
                         body: cursor..body_end,
                         setup: framework == Framework::Vue && script.setup,
+                        tsx: script.tsx,
                     });
                 }
                 cursor = closing.map_or(bytes.len(), |closing| closing.end());
@@ -441,6 +462,7 @@ fn astro_template_start(source: &str) -> usize {
 struct ScriptAttributes {
     executable: bool,
     setup: bool,
+    tsx: Option<bool>,
 }
 
 fn read_attributes(
@@ -448,12 +470,11 @@ fn read_attributes(
     start: usize,
     closing: bool,
     framework: Framework,
-    standalone_script: bool,
     regions: &mut TemplateRegions,
 ) -> (usize, bool, ScriptAttributes) {
     let bytes = source.as_bytes();
     let mut cursor = start;
-    let mut script = ScriptAttributes { executable: true, setup: false };
+    let mut script = ScriptAttributes { executable: true, setup: false, tsx: None };
     while cursor < bytes.len() {
         cursor = skip_while(bytes, cursor, |byte| byte.is_ascii_whitespace());
         match bytes.get(cursor) {
@@ -487,23 +508,20 @@ fn read_attributes(
         } else {
             attribute_value(bytes, value_start)
         };
-        if name.eq_ignore_ascii_case(b"type") {
+        if name.eq_ignore_ascii_case(b"type") || name.eq_ignore_ascii_case(b"lang") {
             let value = match &value {
                 AttributeValue::Quoted(range) => &source[range.clone()],
                 _ => &source[value_start..next.min(source.len())],
             };
-            script.executable = is_javascript_type(value);
+            if name.eq_ignore_ascii_case(b"type") {
+                script.executable = is_javascript_type(value);
+            } else {
+                script.tsx =
+                    Some(value.eq_ignore_ascii_case("jsx") || value.eq_ignore_ascii_case("tsx"));
+            }
         }
         if !closing {
-            record_attribute(
-                source,
-                cursor..end,
-                name,
-                value,
-                framework,
-                standalone_script,
-                regions,
-            );
+            record_attribute(source, cursor..end, name, value, framework, regions);
         }
         cursor = next;
     }
@@ -563,7 +581,6 @@ fn record_attribute(
     name: &[u8],
     value: AttributeValue,
     framework: Framework,
-    standalone_script: bool,
     regions: &mut TemplateRegions,
 ) {
     if framework == Framework::Svelte && name.starts_with(b"class:") && name.len() > 6 {
@@ -576,7 +593,7 @@ fn record_attribute(
                     || name.eq_ignore_ascii_case(b"v-bind:class"))
             {
                 regions.vue_bindings.push(contents);
-            } else if is_static_class_attribute(name, standalone_script)
+            } else if is_static_class_attribute(name)
                 && source.get(contents.clone()).is_some_and(|value| !value.contains("${"))
             {
                 regions.classes.push(contents);
@@ -591,14 +608,10 @@ fn record_attribute(
     }
 }
 
-fn is_static_class_attribute(name: &[u8], standalone_script: bool) -> bool {
-    if standalone_script {
-        matches!(name, b"class" | b"className" | b"class:list" | b"classList")
-    } else {
-        [b"class".as_slice(), b"className", b"class:list", b"classList"]
-            .iter()
-            .any(|expected| name.eq_ignore_ascii_case(expected))
-    }
+fn is_static_class_attribute(name: &[u8]) -> bool {
+    [b"class".as_slice(), b"className", b"class:list", b"classList"]
+        .iter()
+        .any(|expected| name.eq_ignore_ascii_case(expected))
 }
 
 fn skip_while(bytes: &[u8], mut cursor: usize, predicate: impl Fn(u8) -> bool) -> usize {
@@ -1003,6 +1016,78 @@ function padding(active: boolean) {
 
     #[cfg(feature = "script-extraction")]
     #[test]
+    fn vue_setup_combines_helpers_and_referenced_reactive_values() {
+        let source = r#"<script setup>
+import { reactive as make, computed } from 'vue';
+import cn from '@/utils';
+const state = make({ selected: 'p-4', unused: 'hidden' });
+const choice = computed({ get: () => 'grid', set: () => 'block' });
+const helper = cn('flex');
+</script><template><div :class="[state.selected, choice, choice]" /></template>"#;
+        let candidates = extract_for_framework(source, Framework::Vue).expect("valid Vue");
+        assert_eq!(
+            candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>(),
+            ["p-4", "grid", "flex"]
+        );
+        for candidate in candidates {
+            let span = candidate.span();
+            assert_eq!(&source[span.start() as usize..span.end() as usize], candidate.raw());
+        }
+    }
+
+    #[cfg(feature = "script-extraction")]
+    #[test]
+    fn vue_setup_respects_declared_jsx_and_tsx_source_kinds() {
+        let attributes = (0..65).map(|index| format!(" prop{index}=\"x\"")).collect::<String>();
+        for lang in ["", "lang=tsx", "LANG='TSX'", "lang=\"jsx\""] {
+            for binding in ["", r#"<div :class="styles" />"#] {
+                let source = format!(
+                    "<script setup {lang}>const view = <div{attributes} />; \
+                     const styles = ref('flex'); cn('p-4');</script><template>{binding}</template>"
+                );
+                let candidates = extract_for_framework(&source, Framework::Vue).unwrap();
+                let classes =
+                    candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>();
+                assert!(classes.contains(&"p-4"), "{lang}: {classes:?}");
+                assert_eq!(classes.contains(&"flex"), !binding.is_empty());
+            }
+        }
+    }
+
+    #[cfg(feature = "script-extraction")]
+    #[test]
+    fn vue_setup_falls_back_to_typescript_for_angle_assertions() {
+        for lang in ["", "lang=ts"] {
+            let source =
+                format!("<script setup {lang}>const value = <string>input; cn('p-4');</script>");
+            let candidates = extract_for_framework(&source, Framework::Vue).unwrap();
+            assert!(candidates.iter().any(|candidate| candidate.raw() == "p-4"), "{lang}");
+        }
+        let source = "<script setup lang=tsx>const value = <string>input; cn('p-4');</script>";
+        let error = extract_for_framework(source, Framework::Vue).unwrap_err();
+        let super::ExtractionError::Script { error, .. } = error else {
+            panic!("expected script parse error");
+        };
+        assert_eq!(*error.kind(), windrust_swc::ExtractionErrorKind::Parse);
+    }
+
+    #[cfg(feature = "script-extraction")]
+    #[test]
+    fn vue_setup_without_lang_accepts_jsx() {
+        for lang in ["", "lang=ts"] {
+            let source = format!(
+                r#"<script setup {lang}>const view = <span />; const styles = ref('flex');
+                cn('p-4');</script><template><div :class="styles" /></template>"#
+            );
+            let candidates = extract_for_framework(&source, Framework::Vue).unwrap();
+            let classes = candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>();
+            assert!(classes.contains(&"p-4"), "{classes:?}");
+            assert!(classes.contains(&"flex"), "{classes:?}");
+        }
+    }
+
+    #[cfg(feature = "script-extraction")]
+    #[test]
     fn reports_invalid_vue_script_and_binding_at_source_offsets() {
         for source in [
             r#"<script setup>const CLASS = </script><div :class="['p-4', CLASS]" />"#,
@@ -1037,7 +1122,14 @@ const value = 'grid';
             r#"See https://example.net /* notes */ <div title="trail\" CLASS="p-4"></div>"#;
         let classes = extract_for_framework(source, Framework::Html).expect("valid HTML");
         assert_eq!(classes.iter().map(|class| class.raw()).collect::<Vec<_>>(), ["p-4"]);
-        assert!(raws(r#"<div CLASS="p-4" />"#).is_empty());
+
+        let mixed_case = r#"<div CLASS="p-4" />"#;
+        assert_eq!(raws(mixed_case), ["p-4"]);
+        for framework in [Framework::Html, Framework::Vue, Framework::Svelte, Framework::Astro] {
+            let candidates =
+                extract_for_framework(mixed_case, framework).expect("valid mixed-case markup");
+            assert_eq!(candidates.iter().map(|class| class.raw()).collect::<Vec<_>>(), ["p-4"]);
+        }
     }
 
     #[test]

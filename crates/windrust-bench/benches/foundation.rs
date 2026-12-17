@@ -5,7 +5,7 @@ use std::{fmt::Write as _, hint::black_box, path::PathBuf, time::Instant};
 use windrust_compiler::{Compiler, CompilerConfig, ExplainRequest, SourceInput};
 use windrust_extractor::{extract_for_framework, Framework};
 use windrust_merge::merge_classes;
-use windrust_scanner::scan;
+use windrust_scanner::scan_checked;
 use windrust_span::{SourceId, Span};
 use windrust_stylesheet::{transform_stylesheet, StylesheetInput};
 use windrust_swc::{extract as extract_swc, SourceKind};
@@ -89,7 +89,7 @@ fn benchmark_scan_and_extraction(report: &mut Report) {
 
     let html = r#"<div class="flex gap-4 p-4 hover:bg-red-500/50 md:grid ring ring-offset-2 shadow-md cq-md:p-2"></div>"#;
     report.measure("scan-and-parse", 1_000, |_| {
-        for token in scan(black_box(html)) {
+        for token in scan_checked(black_box(html)).expect("fixture fits") {
             black_box(parse(black_box(token.raw())).is_ok());
         }
     });
@@ -132,6 +132,16 @@ const tabClass = (active: boolean) => active ? 'bg-red-500' : 'bg-transparent';
         black_box(extract_for_framework(black_box(vue), Framework::Vue).expect("Vue fixture fits"));
     });
 
+    let bindings = "<div :class=\"state.selected\"></div>".repeat(32);
+    let repeated = format!(
+        r#"<script setup lang="ts">import {{ reactive }} from 'vue'; const state = reactive({{selected:'p-4'}}); const other = cn('flex');</script><template>{bindings}</template>"#
+    );
+    report.measure("vue-setup-32-bindings", 20, |_| {
+        black_box(
+            extract_for_framework(black_box(&repeated), Framework::Vue).expect("Vue fixture fits"),
+        );
+    });
+
     let jsx = r#"
         export const Card = ({ active }) => (
             <article className={clsx("flex", active && "p-4", `text-${tone}`)} />
@@ -143,6 +153,20 @@ const tabClass = (active: boolean) => active ? 'bg-red-500' : 'bg-transparent';
 }
 
 fn benchmark_compiler(report: &mut Report) {
+    let mut builder = windrust_theme::ThemeBuilder::empty();
+    for i in 0..16_384 {
+        builder = builder.breakpoint(format!("bp-{i}"), format!("{i}px"));
+    }
+    let theme = builder.build();
+    report.measure("breakpoint-lookup-16384", 1000, |_| {
+        black_box(theme.resolved_breakpoint_width(black_box("bp-16383")));
+    });
+    let overlay = windrust_theme::ThemeBuilder::empty().breakpoint("md", "50rem").build();
+    let mut base = windrust_theme::Theme::default();
+    report.measure("theme-overlay", 100, |_| {
+        base.extend(black_box(&overlay));
+        black_box(&base);
+    });
     let source_id = SourceId::new("src/app.html");
     let source = r#"<main class="flex gap-4 p-4 hover:bg-red-500/50 md:grid ring ring-offset-2 shadow-md cq-md:p-2"></main>"#;
     report.measure("cold-tiny-build", 20, |_| {

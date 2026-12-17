@@ -8,6 +8,43 @@ fn fingerprint_distinguishes_equal_order_definition_types() {
 }
 
 #[test]
+fn negative_padding_is_rejected_while_negative_margin_remains_supported() {
+    let theme = windrust_theme::Theme::default();
+    let registry = super::UtilityRegistry::new();
+
+    for raw in ["-p-4", "-px-4", "-py-4", "-ps-4", "-pe-4", "-pt-4", "-pr-4", "-pb-4", "-pl-4"] {
+        let ast = windrust_syntax::parse(raw).expect("valid candidate syntax");
+        let err = super::resolve(&ast, &theme, &registry).expect_err("padding cannot be negative");
+        assert_eq!(err.kind(), super::UtilityErrorKind::UnsupportedNegative, "{raw}");
+    }
+
+    for raw in ["-m-4", "-mx-4", "-my-4", "-ms-4", "-me-4", "-mt-4", "-mr-4", "-mb-4", "-ml-4"] {
+        let ast = windrust_syntax::parse(raw).expect("valid candidate syntax");
+        super::resolve(&ast, &theme, &registry).expect("margin supports negative values");
+    }
+
+    assert_eq!(
+        registry.descriptor("p").expect("padding descriptor").negative_policy,
+        super::NegativePolicy::Unsupported
+    );
+    assert_eq!(
+        registry.descriptor("m").expect("margin descriptor").negative_policy,
+        super::NegativePolicy::Allowed
+    );
+}
+
+#[test]
+fn scale_descriptor_matches_negative_resolution() {
+    let registry = UtilityRegistry::new();
+    assert_eq!(
+        registry.descriptor("scale").expect("scale descriptor").negative_policy,
+        super::NegativePolicy::Allowed
+    );
+    resolve(&parse("-scale-50").expect("valid candidate"), &Theme::default(), &registry)
+        .expect("negative scale resolves");
+}
+
+#[test]
 fn negative_spacing_rejects_keyword_values() {
     let theme = windrust_theme::Theme::default();
     let registry = super::UtilityRegistry::new();
@@ -565,9 +602,7 @@ fn rejects_unsafe_arbitrary_values() {
 
 #[test]
 fn rejects_control_comment_and_style_termination_sequences() {
-    for candidate in
-        ["w-[1rem\u{0000}]", "w-[1rem\u{0009}]", "w-[1rem/*comment*/]", "w-[1rem</STYLE>]"]
-    {
+    for candidate in ["w-[1rem\u{0000}]", "w-[1rem/*comment*/]", "w-[1rem</STYLE>]"] {
         let error = resolve(
             &parse(candidate).expect("candidate structure is valid"),
             &Theme::default(),
@@ -575,6 +610,61 @@ fn rejects_control_comment_and_style_termination_sequences() {
         )
         .expect_err("unsafe CSS value is rejected");
         assert_eq!(error.kind(), UtilityErrorKind::InvalidArbitraryValue);
+    }
+
+    resolve(
+        &parse("w-[calc(1rem\t+\n1px)]").expect("candidate structure is valid"),
+        &Theme::default(),
+        &UtilityRegistry::default(),
+    )
+    .expect("unquoted horizontal whitespace is valid inside calc");
+}
+
+#[test]
+fn arbitrary_properties_decode_once_and_report_invalid_raw_declarations() {
+    let theme = Theme::default();
+    let registry = UtilityRegistry::default();
+
+    let resolved = resolve(
+        &parse("[width:calc(100%_-_1rem)]").expect("arbitrary property syntax is valid"),
+        &theme,
+        &registry,
+    )
+    .expect("ordinary arbitrary property is safe");
+    assert_eq!(resolved.declarations()[0].property(), "width");
+    assert_eq!(resolved.declarations()[0].value(), "calc(100% - 1rem)");
+
+    let invalid_raw = resolve(
+        &parse("[width:1rem;display:block]").expect("arbitrary property syntax is valid"),
+        &theme,
+        &registry,
+    )
+    .expect_err("raw declaration delimiters are invalid declarations");
+    assert_eq!(invalid_raw.kind(), UtilityErrorKind::InvalidDeclaration);
+
+    let invalid_decoded = resolve(
+        &parse(r"[width:1rem/\*]").expect("arbitrary property syntax is valid"),
+        &theme,
+        &registry,
+    )
+    .expect_err("decoded comment delimiters are invalid arbitrary values");
+    assert_eq!(invalid_decoded.kind(), UtilityErrorKind::InvalidArbitraryValue);
+}
+
+#[test]
+fn invalid_reverse_and_functional_property_definitions_are_rejected_before_use() {
+    let theme = Theme::default();
+    let mut registry = UtilityRegistry::new();
+    registry.register("bad-reverse", UtilityDefinition::reverse("--bad;property", 1));
+    registry.register(
+        "bad-functional",
+        UtilityDefinition::functional("bad;property", ValueNamespace::Length, false, false, 1),
+    );
+
+    for raw in ["bad-reverse", "bad-functional"] {
+        let error = resolve(&parse(raw).expect("candidate syntax is valid"), &theme, &registry)
+            .expect_err("invalid definition property is rejected");
+        assert_eq!(error.kind(), UtilityErrorKind::InvalidDeclaration, "{raw}");
     }
 }
 

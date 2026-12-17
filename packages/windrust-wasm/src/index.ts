@@ -1,3 +1,8 @@
+import {
+  isArrayBuffer, isCapabilities, isExplanation, isValidation, normalizeBuildResult, normalizeStylesheetResult,
+  parseIntrospection, validateCandidateInputs, validateCompilerOptions
+} from "./validation.js";
+
 /** Browser capability targets supported by the compiler adapter. */
 export const BROWSER_TARGETS = ["modern", "evergreen", "safari-15", "legacy"] as const;
 /** Selects which browser compatibility diagnostics the compiler reports. */
@@ -172,17 +177,11 @@ export function createWasmCompiler(
   configSource?: string | null,
   browserTarget?: BrowserTarget | null
 ): WasmCompiler {
-  validateBrowserTarget(browserTarget);
+  validateCompilerOptions({ pretty, config: configSource, browserTarget }, "wasm");
   if (typeof module.WasmCompiler !== "function") {
     throw new Error("WASM module does not export WasmCompiler");
   }
   return new module.WasmCompiler(pretty, configSource ?? undefined, browserTarget ?? undefined);
-}
-
-function validateBrowserTarget(browserTarget: BrowserTarget | null | undefined): void {
-  if (browserTarget != null && browserTarget !== "safari15" && !BROWSER_TARGETS.includes(browserTarget)) {
-    throw new TypeError(`unknown browser target \`${browserTarget}\``);
-  }
 }
 
 /** Options for initializing the bundled runtime and constructing a compiler. */
@@ -195,14 +194,16 @@ export interface WasmCompilerOptions {
 }
 
 let initializedBindings: Promise<WasmModule> | undefined;
-let initializedSource: WasmCompilerOptions["moduleSource"];
+type SourceIdentity = string | Uint8Array | WebAssembly.Module | Request | Response;
+let initializedSource: SourceIdentity | undefined;
 
 async function runtimeSource(source: WasmCompilerOptions["moduleSource"]): Promise<WasmCompilerOptions["moduleSource"]> {
   const requested = source ?? new URL("./bindings/windrust_wasm_bg.wasm", import.meta.url);
   const url = requested instanceof URL
     ? requested
     : typeof requested === "string" && requested.startsWith("file:") ? new URL(requested) : undefined;
-  if (url?.protocol === "file:" && typeof process !== "undefined" && process.versions?.node) {
+  if (url?.protocol === "file:"
+    && (globalThis as typeof globalThis & { process?: { versions?: { node?: string } } }).process?.versions?.node) {
     const filesystem = "node:fs/promises";
     const { readFile } = await import(/* @vite-ignore */ filesystem);
     return new Uint8Array(await readFile(url));
@@ -210,37 +211,37 @@ async function runtimeSource(source: WasmCompilerOptions["moduleSource"]): Promi
   return source;
 }
 
-function sourceIdentity(source: WasmCompilerOptions["moduleSource"]): WasmCompilerOptions["moduleSource"] {
-  return source instanceof URL ? source.href : source;
+function sourceIdentity(source: WasmCompilerOptions["moduleSource"]): SourceIdentity {
+  if (source === undefined) return new URL("./bindings/windrust_wasm_bg.wasm", import.meta.url).href;
+  if (source instanceof URL) return source.href;
+  if (typeof source === "string") return source.startsWith("file:") ? new URL(source).href : source;
+  if (isArrayBuffer(source)) return new Uint8Array(source);
+  if (ArrayBuffer.isView(source)) return new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+  return source;
 }
 
-const BUNDLED_OPTIONS = new Set(["pretty", "config", "browserTarget", "moduleSource"]);
-
-function validateBundledOptions(options: WasmCompilerOptions): void {
-  const unexpectedKey = Object.keys(options).find(key => !BUNDLED_OPTIONS.has(key));
-  if (unexpectedKey !== undefined) {
-    throw new TypeError(`unknown WASM compiler option \`${unexpectedKey}\``);
+function sameSource(left: SourceIdentity | undefined, right: SourceIdentity): boolean {
+  if (left instanceof Uint8Array && right instanceof Uint8Array) {
+    return left.length === right.length && left.every((byte, index) => byte === right[index]);
   }
-  if (options.pretty != null && typeof options.pretty !== "boolean") {
-    throw new TypeError("WASM compiler pretty must be a boolean");
-  }
-  if (options.config != null && typeof options.config !== "string") {
-    throw new TypeError("WASM compiler config must be a string");
-  }
-  validateBrowserTarget(options.browserTarget);
+  return left === right;
 }
 
 /** Initializes the packaged WASM module and creates a separate compiler instance. */
 export async function createBundledWasmCompiler(options: WasmCompilerOptions = {}): Promise<WasmCompiler> {
-  validateBundledOptions(options);
+  validateCompilerOptions(options, "wasm");
   const { moduleSource } = options;
-  if (initializedBindings && sourceIdentity(moduleSource) !== initializedSource) {
+  const identity = sourceIdentity(moduleSource);
+  if (initializedBindings && !sameSource(initializedSource, identity)) {
     throw new TypeError("bundled WASM bindings already use a different moduleSource");
   }
   if (!initializedBindings) {
-    initializedSource = sourceIdentity(moduleSource);
+    const snapshot = identity instanceof Uint8Array ? identity.slice() : identity;
+    initializedSource = snapshot;
+    const initialSource = snapshot instanceof Uint8Array ? snapshot
+      : moduleSource instanceof URL && typeof snapshot === "string" ? new URL(snapshot) : moduleSource;
     initializedBindings = import("./bindings/windrust_wasm.js").then(async (bindings) => {
-      const source = await runtimeSource(moduleSource);
+      const source = await runtimeSource(initialSource);
       await bindings.default(source === undefined ? undefined : { module_or_path: source });
       return bindings;
     }).catch((error: unknown) => {
@@ -274,12 +275,16 @@ export class WasmCompilerAdapter {
     candidates?: readonly CandidateInput[]
   ): void {
     const compiler = this.activeCompiler();
+    if (candidates !== undefined) validateCandidateInputs(candidates, content);
     const extracted = candidates ?? compiler.extractCandidates(content, path);
+    if (candidates === undefined) validateCandidateInputs(extracted, content);
     compiler.updateSourceWithCandidates(id, content, path, extracted);
   }
 
   public extractCandidates(content: string, path?: string | null): readonly CandidateInput[] {
-    return this.activeCompiler().extractCandidates(content, path);
+    const candidates = this.activeCompiler().extractCandidates(content, path);
+    validateCandidateInputs(candidates, content, "extract");
+    return candidates;
   }
 
   public removeSource(id: string): boolean {
@@ -287,15 +292,15 @@ export class WasmCompilerAdapter {
   }
 
   public build(): BuildResult {
-    return this.activeCompiler().build();
+    return normalizeBuildResult(this.activeCompiler().build());
   }
 
   public explain(candidate: string): ExplanationResult {
-    return parseIntrospection(this.activeCompiler().explain(candidate), isExplanation);
+    return parseIntrospection(this.activeCompiler().explain(candidate), isExplanation, candidate);
   }
 
   public validate(candidate: string): ValidationResult {
-    return parseIntrospection(this.activeCompiler().validate(candidate), isValidation);
+    return parseIntrospection(this.activeCompiler().validate(candidate), isValidation, candidate);
   }
 
   public capabilities(): CapabilityResult {
@@ -307,7 +312,7 @@ export class WasmCompilerAdapter {
   }
 
   public transformStylesheet(id: string, content: string, path?: string | null): StylesheetResult {
-    return this.activeCompiler().transformStylesheet(id, content, path);
+    return normalizeStylesheetResult(this.activeCompiler().transformStylesheet(id, content, path));
   }
 
   /** Releases this compiler. It can safely be disposed more than once. */
@@ -340,83 +345,4 @@ export async function createBundledWasmCompilerAdapter(
   options: WasmCompilerOptions = {}
 ): Promise<WasmCompilerAdapter> {
   return new WasmCompilerAdapter(await createBundledWasmCompiler(options));
-}
-
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function parseIntrospection<T>(value: unknown, validShape: (value: unknown) => value is T): T {
-  let result: unknown = value;
-  if (typeof value === "string") {
-    try {
-      result = JSON.parse(value);
-    } catch (error) {
-      throw new SyntaxError("WASM compiler returned invalid introspection JSON", { cause: error });
-    }
-  }
-  if (!validShape(result)) {
-    throw new TypeError("WASM compiler returned an invalid introspection result");
-  }
-  return result;
-}
-
-function arrayOf(value: unknown, validItem: (item: unknown) => boolean): boolean {
-  return Array.isArray(value) && value.every(validItem);
-}
-
-function text(value: unknown): value is string {
-  return typeof value === "string";
-}
-
-function number(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value);
-}
-
-function nullableText(value: unknown): boolean {
-  return value === null || text(value);
-}
-
-function rankedSuggestion(value: unknown): boolean {
-  return isRecord(value) && text(value.candidate) && number(value.score) && text(value.reason);
-}
-
-function introspectionDiagnostic(value: unknown): boolean {
-  return isRecord(value)
-    && ["error", "warning", "note", "help"].some(severity => value.severity === severity)
-    && text(value.code) && text(value.message) && nullableText(value.help) && nullableText(value.explanation)
-    && (value.span === null || (isRecord(value.span) && number(value.span.start) && number(value.span.end)))
-    && arrayOf(value.suggestions, rankedSuggestion);
-}
-
-function candidateResult(value: unknown): value is Record<string, unknown> {
-  return isRecord(value) && text(value.candidate)
-    && ["Valid", "InvalidSyntax", "Unresolved", "UnsupportedBrowser", "Deprecated", "CompatibilityOnly"]
-      .some(status => value.status === status)
-    && arrayOf(value.diagnostics, introspectionDiagnostic) && arrayOf(value.alternatives, rankedSuggestion);
-}
-
-function isExplanation(value: unknown): value is ExplanationResult {
-  return candidateResult(value) && number(value.grammar_version)
-    && (value.parsed === null || isRecord(value.parsed)) && text(value.normalized)
-    && nullableText(value.css) && text(value.compatibility) && text(value.browser_target)
-    && arrayOf(value.provenance, entry => isRecord(entry)
-      && text(entry.kind) && text(entry.key) && nullableText(entry.detail));
-}
-
-function isValidation(value: unknown): value is ValidationResult {
-  return candidateResult(value) && typeof value.valid === "boolean";
-}
-
-function isCapabilities(value: unknown): value is CapabilityResult {
-  const hasNames = (item: unknown): boolean => isRecord(item) && text(item.id) && arrayOf(item.names, text);
-  return isRecord(value) && number(value.schema_version) && number(value.grammar_version)
-    && text(value.grammar) && text(value.compiler_version) && text(value.active_preset)
-    && arrayOf(value.utilities, hasNames) && arrayOf(value.variants, hasNames)
-    && arrayOf(value.theme, item => isRecord(item) && text(item.namespace) && text(item.key) && text(item.value))
-    && arrayOf(value.diagnostics, item => isRecord(item)
-      && text(item.code) && text(item.severity) && text(item.explanation))
-    && arrayOf(value.compatibility_profiles, text) && arrayOf(value.extraction_modes, text)
-    && text(value.browser_target);
 }

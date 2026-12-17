@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { nodeExecutable, spawnEnv } from "./lib/exec.mjs";
@@ -124,8 +125,25 @@ function runWasmGate() {
   })) {
     return;
   }
-  if (!commandAvailable("wasm-bindgen", ["--version"])) {
+  const wasmBindgen = spawnSync("wasm-bindgen", ["--version"], { cwd: repositoryRoot, encoding: "utf8" });
+  if (wasmBindgen.error !== undefined || wasmBindgen.status !== 0) {
     skip("WASM binding generation and runtime", "wasm-bindgen CLI is not installed");
+    return;
+  }
+  const pin = readFileSync(join(repositoryRoot, "crates/windrust-wasm/Cargo.toml"), "utf8")
+    .match(/wasm-bindgen = "=([\d.]+)"/)?.[1];
+  if (!pin) {
+    if (strict) {
+      fail("WASM binding tool version", "crates/windrust-wasm/Cargo.toml does not pin wasm-bindgen exactly");
+    } else {
+      skip("WASM binding generation and runtime", "wasm-bindgen crate pin is missing");
+    }
+    return;
+  }
+  const actual = wasmBindgen.stdout.trim();
+  const expected = `wasm-bindgen ${pin}`;
+  if (actual !== expected) {
+    fail("WASM binding tool version", `wasm-bindgen --version reported ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`);
     return;
   }
   if (!runReleaseNpm("WASM binding generation", ["run", "build:bindings", "--workspace=@windrust/wasm"])) {

@@ -190,6 +190,7 @@ impl ConfigFile {
     pub fn fingerprint(&self) -> u64 {
         let mut hash = fnv1a(0xcbf29ce484222325_u64, b"utilitycss-config-fingerprint-v2");
         hash = fnv1a(hash, &self.theme.fingerprint().to_le_bytes());
+        hash = fnv1a(hash, &self.theme_overlay.fingerprint().to_le_bytes());
         for (name, definition) in self.utilities.definitions() {
             hash = fnv1a_text(hash, name);
             hash = fnv1a(hash, &definition.fingerprint().to_le_bytes());
@@ -1392,6 +1393,27 @@ mod tests {
         assert_eq!(project.theme().color("brand"), Some("red"));
         assert_eq!(project.theme().color("accent"), Some("purple"));
         assert_eq!(project.theme().color("red-500"), Some(original_red.as_str()));
+    }
+
+    #[test]
+    fn explicitly_restated_theme_defaults_change_fingerprint_and_overlay_behavior() {
+        let omitted = parse_json("{}").expect("default configuration is valid");
+        let restated = parse_json(r##"{"theme":{"colors":{"red-500":"#ef4444"}}}"##)
+            .expect("restated default token is valid");
+
+        assert_eq!(omitted.theme(), restated.theme());
+        assert_ne!(omitted.fingerprint(), restated.fingerprint());
+
+        let mut project_without_overlay =
+            parse_json(r#"{"theme":{"colors":{"red-500":"hotpink"}}}"#)
+                .expect("project configuration is valid");
+        project_without_overlay.extend_with_plugin(&omitted);
+        assert_eq!(project_without_overlay.theme().color("red-500"), Some("hotpink"));
+
+        let mut project_with_overlay = parse_json(r#"{"theme":{"colors":{"red-500":"hotpink"}}}"#)
+            .expect("project configuration is valid");
+        project_with_overlay.extend_with_plugin(&restated);
+        assert_eq!(project_with_overlay.theme().color("red-500"), Some("#ef4444"));
     }
 
     #[test]

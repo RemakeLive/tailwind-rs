@@ -14,6 +14,7 @@ pub use windrust_config::{CompatibilityPreset, Preset};
 
 /// A single expected compatibility behavior described as portable fixture data.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompatibilityFixture {
     /// Profile name used to evaluate the candidate.
     pub profile: String,
@@ -194,7 +195,7 @@ pub fn report(compiler: &windrust_compiler::Compiler) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{run_fixtures, CompatibilityFixture};
+    use super::{parse_fixtures_json, run_fixtures, CompatibilityFixture};
     use windrust_compiler::{Compiler, CompilerConfig};
 
     #[test]
@@ -206,6 +207,15 @@ mod tests {
             super::run_fixtures_json(&compiler, &fixtures),
             Err(super::FixtureReportError::Profile(_))
         ));
+    }
+
+    #[test]
+    fn rejects_unknown_fixture_fields() {
+        let error = parse_fixtures_json(
+            r#"[{"profile":"native","candidate":"p-4","expected-css":".p-4{padding:1rem;}"}]"#,
+        )
+        .expect_err("the misspelled expected-css field must not be ignored");
+        assert!(error.to_string().contains("unknown field"));
     }
 
     #[test]

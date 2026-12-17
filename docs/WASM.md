@@ -71,10 +71,13 @@ example. The v0.2.0 browser loader tries to fetch the file by default. The curre
 checkout adds direct reads of local file URLs in Node.
 
 Each call creates a separate compiler, but the bundled factories share one initialized
-module. **Use the same source on every call**. If you supply a buffer or compiled
-`WebAssembly.Module`, reuse the same object. If you omit `moduleSource` on the first call,
-keep omitting it. The checkout rejects changes with a `TypeError`. The v0.2.0 release
-continues using the first module.
+module. **Use the same source on every call**. In the checkout, omitting `moduleSource`
+is equivalent to explicitly passing the bundled asset URL. URL objects and equivalent
+file URL strings compare by their canonical URL. Buffers and views compare by bytes;
+the first call snapshots its bytes, so later mutations do not change the initialized
+module. Compiled modules, requests and responses compare by object identity. The checkout
+rejects a different source with a `TypeError`; the v0.2.0 release continues using the
+first module.
 
 ## Choose a binding
 

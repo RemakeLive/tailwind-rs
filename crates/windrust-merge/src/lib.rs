@@ -309,20 +309,56 @@ fn declaration_dimension_names(property: &str, coverage: bool) -> Vec<String> {
     if coverage {
         match property {
             "inset" => dimensions.extend(
-                ["inset-inline-start", "inset-inline-end", "inset-block-start", "inset-block-end"]
-                    .into_iter()
-                    .map(str::to_owned),
+                [
+                    "inset-inline",
+                    "inset-block",
+                    "inset-inline-start",
+                    "inset-inline-end",
+                    "inset-block-start",
+                    "inset-block-end",
+                ]
+                .into_iter()
+                .map(str::to_owned),
             ),
             "margin" => dimensions.extend(
-                ["margin-inline", "margin-inline-start", "margin-inline-end"]
-                    .into_iter()
-                    .map(str::to_owned),
+                [
+                    "margin-inline",
+                    "margin-block",
+                    "margin-inline-start",
+                    "margin-inline-end",
+                    "margin-block-start",
+                    "margin-block-end",
+                ]
+                .into_iter()
+                .map(str::to_owned),
             ),
             "padding" => dimensions.extend(
-                ["padding-inline", "padding-inline-start", "padding-inline-end"]
-                    .into_iter()
-                    .map(str::to_owned),
+                [
+                    "padding-inline",
+                    "padding-block",
+                    "padding-inline-start",
+                    "padding-inline-end",
+                    "padding-block-start",
+                    "padding-block-end",
+                ]
+                .into_iter()
+                .map(str::to_owned),
             ),
+            "scroll-margin" | "scroll-padding" => {
+                for side in
+                    ["inline", "block", "inline-start", "inline-end", "block-start", "block-end"]
+                {
+                    dimensions.push(format!("{property}-{side}"));
+                }
+            }
+            "border-width" | "border-style" | "border-color" => {
+                let kind = property.strip_prefix("border-").unwrap_or_default();
+                for side in
+                    ["inline", "block", "inline-start", "inline-end", "block-start", "block-end"]
+                {
+                    dimensions.push(format!("border-{side}-{kind}"));
+                }
+            }
             _ => {}
         }
     }
@@ -410,6 +446,29 @@ mod tests {
         assert_eq!(merge("m-8 mx-4 my-4"), "mx-4 my-4");
         assert_eq!(merge("ps-8 p-4 px-2 py-2"), "px-2 py-2");
         assert_eq!(merge("ms-8 m-4 mx-2 my-2"), "mx-2 my-2");
+    }
+
+    #[test]
+    fn physical_shorthands_cover_logical_properties_only_in_the_forward_direction() {
+        for (physical, logical) in [
+            ("border-width", "border-inline-start-width"),
+            ("border-style", "border-block-end-style"),
+            ("border-color", "border-inline-color"),
+            ("scroll-padding", "scroll-padding-block-start"),
+            ("scroll-margin", "scroll-margin-inline"),
+            ("margin", "margin-block-end"),
+            ("padding", "padding-block"),
+            ("inset", "inset-inline-start"),
+        ] {
+            let full = format!("[{physical}:1px]");
+            let part = format!("[{logical}:2px]");
+            assert_eq!(merge(&format!("{part} {full}")), full, "{physical} {logical}");
+            assert_eq!(
+                merge(&format!("{full} {part}")),
+                format!("{full} {part}"),
+                "{physical} {logical}"
+            );
+        }
     }
 
     #[test]

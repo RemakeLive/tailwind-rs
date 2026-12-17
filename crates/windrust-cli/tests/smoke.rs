@@ -142,6 +142,9 @@ fn invalid_explanations_return_failure_with_the_report() {
             serde_json::from_slice(&output.stdout).expect("JSON report");
         assert_eq!(report["candidate"], "p-[]");
         assert!(report["diagnostics"].as_array().is_some_and(|items| !items.is_empty()));
+        if command == "validate" {
+            assert_eq!(report["valid"], false);
+        }
     }
 }
 
@@ -226,6 +229,21 @@ fn explain_and_build_accept_warning_only_browser_diagnostics() {
     assert!(explanation.status.success());
     let result: serde_json::Value =
         serde_json::from_slice(&explanation.stdout).expect("report is JSON");
+    assert!(result["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["severity"] == "warning"));
+
+    let validation = Command::new(cli)
+        .args(["validate", "field-sizing-content", "--json", "--config"])
+        .arg(&config)
+        .output()
+        .expect("validate should start");
+    assert!(validation.status.success(), "{}", String::from_utf8_lossy(&validation.stderr));
+    let result: serde_json::Value =
+        serde_json::from_slice(&validation.stdout).expect("validation report is JSON");
+    assert_eq!(result["valid"], true);
     assert!(result["diagnostics"]
         .as_array()
         .unwrap()

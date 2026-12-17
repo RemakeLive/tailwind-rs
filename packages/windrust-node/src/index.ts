@@ -1,4 +1,10 @@
 import { createRequire } from "node:module";
+import {
+  isCapabilities, isExplanation, isRecord, isValidation, normalizeBuildResult,
+  normalizeStylesheetResult, parseIntrospection, validateCandidateInputs, validateCompilerOptions
+} from "./validation.js";
+
+export { validateCompilerOptions } from "./validation.js";
 
 /** A diagnostic returned by the Rust compiler. */
 export interface Diagnostic {
@@ -189,10 +195,9 @@ export class Compiler {
     candidates?: readonly CandidateInput[]
   ): void {
     const native = this.activeNative();
-    if (candidates !== undefined) {
-      validateCandidateInputs(candidates);
-    }
+    if (candidates !== undefined) validateCandidateInputs(candidates, content);
     const extracted = candidates ?? native.extractCandidates?.(content, path);
+    if (candidates === undefined && extracted !== undefined) validateCandidateInputs(extracted, content);
     native.updateSource(id, content, path, extracted);
   }
 
@@ -207,7 +212,9 @@ export class Compiler {
     if (!native.extractCandidates) {
       throw new Error("native compiler does not expose candidate extraction");
     }
-    return native.extractCandidates(content, path).map(candidate => ({
+    const candidates = native.extractCandidates(content, path);
+    validateCandidateInputs(candidates, content, "extract");
+    return candidates.map(candidate => ({
       raw: candidate.raw,
       start: candidate.start,
       end: candidate.end,
@@ -226,7 +233,7 @@ export class Compiler {
     if (!native.explain) {
       throw new Error("native compiler does not expose candidate explanation");
     }
-    return parseIntrospection(native.explain(candidate), isExplanation);
+    return parseIntrospection(native.explain(candidate), isExplanation, candidate);
   }
 
   /** Validates one candidate through the native registry-backed introspection API. */
@@ -235,7 +242,7 @@ export class Compiler {
     if (!native.validate) {
       throw new Error("native compiler does not expose candidate validation");
     }
-    return parseIntrospection(native.validate(candidate), isValidation);
+    return parseIntrospection(native.validate(candidate), isValidation, candidate);
   }
 
   /** Returns the active machine-readable capability manifest. */
@@ -285,33 +292,9 @@ export class Compiler {
 
 /** Creates a Node adapter using the installed native binding or an injected factory. */
 export function createCompiler(options: CompilerOptions = {}): Compiler {
-  if (options.browserTarget !== undefined && options.browserTarget !== "safari15"
-    && !BROWSER_TARGETS.includes(options.browserTarget)) {
-    throw new TypeError(`unknown browser target \`${options.browserTarget}\``);
-  }
+  validateCompilerOptions(options, "node");
   const factory = options.native ?? loadNativeFactory();
   return new Compiler(new factory(options.pretty, options.config, options.browserTarget));
-}
-
-const CANDIDATE_KEYS = new Set(["raw", "start", "end", "extractionMode"]);
-const EXTRACTION_MODES = new Set(["text", "static", "ast", "hybrid"]);
-
-function validateCandidateInputs(candidates: readonly CandidateInput[]): void {
-  if (!Array.isArray(candidates)) {
-    throw new TypeError("candidate inputs must be an array");
-  }
-  for (const candidate of candidates) {
-    if (!isRecord(candidate) || typeof candidate.raw !== "string"
-      || !Number.isInteger(candidate.start) || !Number.isInteger(candidate.end)
-      || (candidate.extractionMode !== undefined
-        && (typeof candidate.extractionMode !== "string" || !EXTRACTION_MODES.has(candidate.extractionMode)))) {
-      throw new TypeError("invalid candidate input");
-    }
-    const unexpectedKey = Object.keys(candidate).find(key => !CANDIDATE_KEYS.has(key));
-    if (unexpectedKey !== undefined) {
-      throw new TypeError(`unknown candidate input field \`${unexpectedKey}\``);
-    }
-  }
 }
 
 function loadNativeFactory(): NativeCompilerFactory {
@@ -321,210 +304,4 @@ function loadNativeFactory(): NativeCompilerFactory {
     throw new Error("@windrust/napi does not export a Compiler constructor");
   }
   return moduleValue.Compiler as NativeCompilerFactory;
-}
-
-function normalizeBuildResult(value: unknown): BuildResult {
-  if (!isRecord(value) || typeof value.css !== "string" || !Array.isArray(value.diagnostics)) {
-    throw new Error("native compiler returned an invalid build result");
-  }
-  const stats = normalizeStats(value.stats);
-  const diagnostics = value.diagnostics.map(normalizeDiagnostic);
-  return { css: value.css, diagnostics, stats };
-}
-
-function normalizeStylesheetResult(value: unknown): StylesheetResult {
-  if (!isRecord(value) || typeof value.css !== "string" || !Array.isArray(value.diagnostics)) {
-    throw new Error("native compiler returned an invalid stylesheet result");
-  }
-  return {
-    css: value.css,
-    diagnostics: value.diagnostics.map(normalizeDiagnostic),
-    plugins: normalizeStringArray(value.plugins),
-    sources: normalizeSourceDirectives(value.sources)
-  };
-}
-
-function normalizeStringArray(value: unknown): readonly string[] {
-  if (value === undefined) {
-    return [];
-  }
-  if (!Array.isArray(value) || value.some(item => typeof item !== "string")) {
-    throw new Error("native compiler returned invalid stylesheet build directives");
-  }
-  return value;
-}
-
-function normalizeSourceDirectives(value: unknown): readonly SourceDirective[] {
-  if (value === undefined) {
-    return [];
-  }
-  if (!Array.isArray(value) || value.some(item => {
-    return !isRecord(item)
-      || (item.kind !== "path" && item.kind !== "inline")
-      || typeof item.value !== "string";
-  })) {
-    throw new Error("native compiler returned invalid stylesheet source directives");
-  }
-  return value as SourceDirective[];
-}
-
-function normalizeDiagnostic(value: unknown): Diagnostic {
-  if (!isRecord(value) || typeof value.code !== "string" || typeof value.message !== "string") {
-    throw new Error("native compiler returned an invalid diagnostic");
-  }
-  const diagnostic: {
-    severity?: Diagnostic["severity"];
-    code: string;
-    message: string;
-    source?: string;
-    start?: number;
-    end?: number;
-    help?: string;
-    explanation?: string;
-    suggestions?: string[];
-  } = {
-    severity: optionalSeverity(value.severity),
-    code: value.code,
-    message: value.message,
-    source: optionalString(value.source),
-    start: optionalNumber(value.start),
-    end: optionalNumber(value.end),
-    help: optionalString(value.help)
-  };
-  const explanation = optionalString(value.explanation);
-  if (explanation !== undefined) {
-    diagnostic.explanation = explanation;
-  }
-  if (value.suggestions !== undefined && value.suggestions !== null) {
-    if (!Array.isArray(value.suggestions) || !value.suggestions.every(item => typeof item === "string")) {
-      throw new Error("native compiler returned invalid diagnostic suggestions");
-    }
-    diagnostic.suggestions = value.suggestions as string[];
-  }
-  return diagnostic;
-}
-
-function normalizeStats(value: unknown): CompileStats {
-  if (!isRecord(value)) {
-    throw new Error("native compiler returned invalid build stats");
-  }
-  return {
-    sourcesScanned: requiredNumber(value.sourcesScanned),
-    bytesScanned: requiredNumber(value.bytesScanned),
-    candidatesFound: requiredNumber(value.candidatesFound),
-    uniqueCandidates: requiredNumber(value.uniqueCandidates),
-    candidatesParsed: requiredNumber(value.candidatesParsed),
-    cacheHits: requiredNumber(value.cacheHits),
-    rulesGenerated: requiredNumber(value.rulesGenerated),
-    rulesRemoved: requiredNumber(value.rulesRemoved)
-  };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-function requiredNumber(value: unknown): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    throw new Error("native compiler returned a non-numeric stat");
-  }
-  return value;
-}
-
-function optionalNumber(value: unknown): number | undefined {
-  return value === undefined || value === null ? undefined : requiredNumber(value);
-}
-
-function optionalString(value: unknown): string | undefined {
-  if (value === undefined || value === null) {
-    return undefined;
-  }
-  if (typeof value !== "string") {
-    throw new Error("native compiler returned a non-string diagnostic field");
-  }
-  return value;
-}
-
-function optionalSeverity(value: unknown): Diagnostic["severity"] {
-  if (value === undefined || value === null) {
-    return undefined;
-  }
-  if (value === "error" || value === "warning" || value === "note" || value === "help") {
-    return value;
-  }
-  throw new Error("native compiler returned an invalid diagnostic severity");
-}
-
-function parseIntrospection<T>(value: unknown, validShape: (value: unknown) => value is T): T {
-  let result: unknown = value;
-  if (typeof value === "string") {
-    try {
-      result = JSON.parse(value);
-    } catch (error) {
-      throw new SyntaxError("native compiler returned invalid introspection JSON", { cause: error });
-    }
-  }
-  if (!validShape(result)) {
-    throw new TypeError("native compiler returned an invalid introspection result");
-  }
-  return result;
-}
-
-function arrayOf(value: unknown, validItem: (item: unknown) => boolean): boolean {
-  return Array.isArray(value) && value.every(validItem);
-}
-
-function text(value: unknown): value is string {
-  return typeof value === "string";
-}
-
-function number(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value);
-}
-
-function nullableText(value: unknown): boolean {
-  return value === null || text(value);
-}
-
-function rankedSuggestion(value: unknown): boolean {
-  return isRecord(value) && text(value.candidate) && number(value.score) && text(value.reason);
-}
-
-function introspectionDiagnostic(value: unknown): boolean {
-  return isRecord(value)
-    && ["error", "warning", "note", "help"].some(severity => value.severity === severity)
-    && text(value.code) && text(value.message) && nullableText(value.help) && nullableText(value.explanation)
-    && (value.span === null || (isRecord(value.span) && number(value.span.start) && number(value.span.end)))
-    && arrayOf(value.suggestions, rankedSuggestion);
-}
-
-function candidateResult(value: unknown): value is Record<string, unknown> {
-  return isRecord(value) && text(value.candidate)
-    && ["Valid", "InvalidSyntax", "Unresolved", "UnsupportedBrowser", "Deprecated", "CompatibilityOnly"]
-      .some(status => value.status === status)
-    && arrayOf(value.diagnostics, introspectionDiagnostic) && arrayOf(value.alternatives, rankedSuggestion);
-}
-
-function isExplanation(value: unknown): value is ExplanationResult {
-  return candidateResult(value) && number(value.grammar_version)
-    && (value.parsed === null || isRecord(value.parsed)) && text(value.normalized)
-    && nullableText(value.css) && text(value.compatibility) && text(value.browser_target)
-    && arrayOf(value.provenance, entry => isRecord(entry)
-      && text(entry.kind) && text(entry.key) && nullableText(entry.detail));
-}
-
-function isValidation(value: unknown): value is ValidationResult {
-  return candidateResult(value) && typeof value.valid === "boolean";
-}
-
-function isCapabilities(value: unknown): value is CapabilityResult {
-  const hasNames = (item: unknown): boolean => isRecord(item) && text(item.id) && arrayOf(item.names, text);
-  return isRecord(value) && number(value.schema_version) && number(value.grammar_version)
-    && text(value.grammar) && text(value.compiler_version) && text(value.active_preset)
-    && arrayOf(value.utilities, hasNames) && arrayOf(value.variants, hasNames)
-    && arrayOf(value.theme, item => isRecord(item) && text(item.namespace) && text(item.key) && text(item.value))
-    && arrayOf(value.diagnostics, item => isRecord(item)
-      && text(item.code) && text(item.severity) && text(item.explanation))
-    && arrayOf(value.compatibility_profiles, text) && arrayOf(value.extraction_modes, text)
-    && text(value.browser_target);
 }

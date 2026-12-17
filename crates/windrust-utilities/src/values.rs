@@ -1389,17 +1389,21 @@ pub(super) fn grid_columns_value(
 }
 
 pub(super) fn safe_arbitrary(content: &str, family: &str) -> Result<String, UtilityError> {
+    safe_arbitrary_with_raw_error(content, family, UtilityErrorKind::InvalidArbitraryValue)
+}
+
+pub(super) fn safe_arbitrary_with_raw_error(
+    content: &str,
+    family: &str,
+    raw_error: UtilityErrorKind,
+) -> Result<String, UtilityError> {
     if !windrust_css_ir::is_safe_css_fragment(content) {
-        return Err(UtilityError::new(
-            UtilityErrorKind::InvalidArbitraryValue,
-            family,
-            Some(content),
-        ));
+        return Err(UtilityError::new(raw_error, family, Some(content)));
     }
     let decoded = decode_arbitrary(content).map_err(|_| {
         UtilityError::new(UtilityErrorKind::InvalidArbitraryValue, family, Some(content))
     })?;
-    if !windrust_css_ir::is_safe_css_fragment(&decoded) {
+    if decoded != content && !windrust_css_ir::is_safe_css_fragment(&decoded) {
         return Err(UtilityError::new(
             UtilityErrorKind::InvalidArbitraryValue,
             family,
