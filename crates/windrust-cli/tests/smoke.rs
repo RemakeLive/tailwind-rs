@@ -46,3 +46,115 @@ fn build_command_uses_swc_for_tsx_helpers() {
     assert!(css.contains(".flex{display:flex;}"));
     assert!(css.contains(".p-4{padding:1rem;}"));
 }
+
+#[test]
+fn root_and_subcommand_help_exit_successfully_on_stdout() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["-h"], "Usage: windrust"),
+        (&["--help"], "Usage: windrust"),
+        (&["build", "--help"], "Usage: windrust build"),
+        (&["explain", "-h"], "Usage: windrust explain"),
+        (&["help", "watch"], "Usage: windrust watch"),
+        (&["merge", "-m-2", "--help"], "Usage: windrust merge"),
+    ];
+    for &(args, usage) in cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_windrust"))
+            .args(args)
+            .output()
+            .expect("CLI binary should start");
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains(usage));
+        assert!(output.stderr.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
+#[test]
+fn negative_utilities_remain_operands_when_followed_by_flags() {
+    for command in ["explain", "validate"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_windrust"))
+            .args([command, "-mt-4", "--json"])
+            .output()
+            .expect("CLI binary should start");
+        assert!(output.status.success(), "{command}: {}", String::from_utf8_lossy(&output.stderr));
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("JSON report");
+        assert_eq!(report["candidate"], "-mt-4");
+    }
+
+    let config = format!("{}/tests/fixtures/custom.json", env!("CARGO_MANIFEST_DIR"));
+    let output = Command::new(env!("CARGO_BIN_EXE_windrust"))
+        .args(["merge", "-m-2", "p-4", "--config", &config])
+        .output()
+        .expect("CLI binary should start");
+    assert!(output.status.success(), "CLI failed: {}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "-m-2 p-4");
+}
+
+#[test]
+fn invalid_explanations_return_failure_with_the_report() {
+    for command in ["explain", "validate"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_windrust"))
+            .args([command, "p-[]", "--json"])
+            .output()
+            .expect("CLI binary should start");
+        assert_eq!(output.status.code(), Some(1));
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("JSON report");
+        assert_eq!(report["candidate"], "p-[]");
+        assert!(report["diagnostics"].as_array().is_some_and(|items| !items.is_empty()));
+    }
+}
+
+#[test]
+fn capabilities_rejects_conflicting_output_flags() {
+    let directory = std::env::temp_dir().join(format!("windrust-cli-flags-{}", std::process::id()));
+    let output = Command::new(env!("CARGO_BIN_EXE_windrust"))
+        .args(["capabilities", "--full", "--output-dir"])
+        .arg(&directory)
+        .output()
+        .expect("CLI binary should start");
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(!directory.exists());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
+}
+
+#[test]
+fn watch_rejects_a_zero_polling_interval() {
+    let fixture = format!("{}/tests/fixtures/basic.html", env!("CARGO_MANIFEST_DIR"));
+    let output = Command::new(env!("CARGO_BIN_EXE_windrust"))
+        .args(["watch", "--once", "--interval-ms", "0", &fixture])
+        .output()
+        .expect("CLI binary should start");
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("--interval-ms"));
+    assert!(error.contains("0 is not in"));
+}
+
+#[test]
+fn unsupported_explicit_input_reports_its_path_and_exits_unsuccessfully() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("template.htmll");
+    std::fs::write(&file, "<div></div>").unwrap();
+    let output =
+        Command::new(env!("CARGO_BIN_EXE_windrust")).arg("build").arg(file).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("template.htmll"));
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_the_capabilities_pipe_early_is_a_clean_exit() {
+    use std::process::Stdio;
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = Command::new(env!("CARGO_BIN_EXE_windrust"))
+        .arg("capabilities")
+        .stdout(Stdio::from(writer))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}

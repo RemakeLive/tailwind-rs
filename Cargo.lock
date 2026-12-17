@@ -1987,6 +1987,7 @@ dependencies = [
  "clap",
  "notify",
  "serde_json",
+ "tempfile",
  "walkdir",
  "windrust-compiler",
  "windrust-config",
