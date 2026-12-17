@@ -9,16 +9,20 @@
 
 mod vue;
 
-pub use vue::vue_class_literal_ranges;
+pub use vue::{vue_class_literal_ranges, VueClassExtractionError, VueClassSource};
 
-use std::{borrow::Cow, collections::BTreeMap, fmt};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use swc_common::{sync::Lrc, BytePos, FileName, SourceMap, Span as SwcSpan, Spanned};
 use swc_ecma_ast::{
     ArrowExpr, BinaryOp, BlockStmt, CallExpr, Callee, CatchClause, ClassDecl, Constructor, Expr,
     FnDecl, FnExpr, ForInStmt, ForOfStmt, ForStmt, Function, ImportDecl, ImportSpecifier, JSXAttr,
-    JSXAttrName, JSXAttrValue, JSXExpr, Lit, ObjectPatProp, ParamOrTsParamProp, Pat, Program, Prop,
-    PropName, PropOrSpread, Str, Tpl, TsParamPropParam, VarDecl, VarDeclKind,
+    JSXAttrName, JSXAttrValue, JSXExpr, Lit, MemberProp, ObjectPatProp, ParamOrTsParamProp, Pat,
+    Program, Prop, PropName, PropOrSpread, Str, Tpl, TsParamPropParam, VarDecl, VarDeclKind,
 };
 use swc_ecma_parser::{lexer::Lexer, EsSyntax, Parser, StringInput, Syntax, TsSyntax};
 use swc_ecma_visit::{Visit, VisitWith};
@@ -60,7 +64,7 @@ pub struct ExtractedCandidate<'source> {
 impl<'source> ExtractedCandidate<'source> {
     /// Creates an extracted candidate from source text and a validated span.
     #[must_use]
-    pub const fn new(raw: &'source str, span: Span) -> Self {
+    const fn new(raw: &'source str, span: Span) -> Self {
         Self { raw, span }
     }
 
@@ -159,15 +163,17 @@ pub fn extract(
 /// Extracts candidates passed to class helpers in a standalone JavaScript-family fragment.
 ///
 /// Quoted and braced JSX attributes are left to the caller. If the fragment cannot be parsed
-/// as TSX or TypeScript, no helper candidates are returned.
-#[must_use]
-pub fn extract_helper_candidates(source: &str) -> Vec<ExtractedCandidate<'_>> {
-    if !KNOWN_HELPERS.iter().any(|name| source.contains(*name)) {
-        return Vec::new();
-    }
-    extract_candidates(source, SourceKind::Tsx, false)
-        .or_else(|_| extract_candidates(source, SourceKind::TypeScript, false))
-        .unwrap_or_default()
+/// as TSX or TypeScript, returns the underlying typed failure.
+pub fn extract_helper_candidates(
+    source: &str,
+) -> Result<Vec<ExtractedCandidate<'_>>, ExtractionError> {
+    extract_candidates(source, SourceKind::Tsx, false).or_else(|error| {
+        if error.kind() == &ExtractionErrorKind::Parse {
+            extract_candidates(source, SourceKind::TypeScript, false)
+        } else {
+            Err(error)
+        }
+    })
 }
 
 fn extract_candidates(
@@ -329,6 +335,7 @@ impl<'source> CandidateVisitor<'source> {
 #[derive(Default)]
 struct Bindings {
     aliases: BTreeMap<String, String>,
+    namespaces: BTreeSet<String>,
     shadowed: BTreeMap<String, Vec<SwcSpan>>,
 }
 
@@ -339,10 +346,10 @@ impl Bindings {
         program.visit_with(&mut collector);
         // Retain only names which could be used as class helpers.
         let aliases = &collector.bindings.aliases;
-        collector
-            .bindings
-            .shadowed
-            .retain(|name, _| is_known_helper(name) || aliases.contains_key(name));
+        let namespaces = &collector.bindings.namespaces;
+        collector.bindings.shadowed.retain(|name, _| {
+            is_known_helper(name) || aliases.contains_key(name) || namespaces.contains(name)
+        });
         collector.bindings
     }
 
@@ -350,20 +357,38 @@ impl Bindings {
         let Callee::Expr(callee) = &call.callee else {
             return None;
         };
-        let Expr::Ident(identifier) = callee.as_ref() else {
-            return None;
-        };
-        let name = identifier.sym.as_ref();
-        if self.shadowed.get(name).is_some_and(|scopes| {
-            scopes
-                .iter()
-                .any(|scope| scope.lo <= identifier.span.lo && identifier.span.hi <= scope.hi)
-        }) {
-            return None;
+        match callee.as_ref() {
+            Expr::Ident(identifier) => {
+                let name = identifier.sym.as_ref();
+                if self.is_shadowed(name, identifier.span) {
+                    return None;
+                }
+                self.aliases.get(name).map(String::as_str).or_else(|| known_helper(name))
+            }
+            Expr::Member(member) => {
+                let Expr::Ident(namespace) = member.obj.as_ref() else { return None };
+                let name = namespace.sym.as_ref();
+                if !self.namespaces.contains(name) || self.is_shadowed(name, namespace.span) {
+                    return None;
+                }
+                match &member.prop {
+                    MemberProp::Ident(property) => known_helper(property.sym.as_ref()),
+                    MemberProp::Computed(property) => {
+                        if let Expr::Lit(Lit::Str(property)) = property.expr.as_ref() {
+                            return property.value.as_str().and_then(known_helper);
+                        }
+                        None
+                    }
+                    MemberProp::PrivateName(_) => None,
+                }
+            }
+            _ => None,
         }
-        self.aliases.get(name).map(String::as_str).or_else(|| {
-            // Return a name with the same lifetime as the aliases.
-            KNOWN_HELPERS.into_iter().find(|helper| *helper == name)
+    }
+
+    fn is_shadowed(&self, name: &str, location: SwcSpan) -> bool {
+        self.shadowed.get(name).is_some_and(|scopes| {
+            scopes.iter().any(|scope| scope.lo <= location.lo && location.hi <= scope.hi)
         })
     }
 }
@@ -436,13 +461,18 @@ impl Visit for BindingCollector {
                         self.add(named.local.sym.as_ref(), false);
                     }
                 }
-                ImportSpecifier::Default(default)
-                    if !is_known_helper(default.local.sym.as_ref()) =>
-                {
-                    self.add(default.local.sym.as_ref(), false);
+                ImportSpecifier::Default(default) => {
+                    let module = node.src.value.as_str().unwrap_or_default();
+                    if let Some(helper) = default_import_helper(module) {
+                        self.bindings
+                            .aliases
+                            .insert(default.local.sym.to_string(), helper.to_owned());
+                    } else {
+                        self.add(default.local.sym.as_ref(), false);
+                    }
                 }
                 ImportSpecifier::Namespace(namespace) => {
-                    self.add(namespace.local.sym.as_ref(), false)
+                    self.bindings.namespaces.insert(namespace.local.sym.to_string());
                 }
                 _ => {}
             }
@@ -539,6 +569,21 @@ impl Visit for BindingCollector {
 }
 
 const KNOWN_HELPERS: [&str; 7] = ["clsx", "classnames", "cn", "cva", "tv", "twJoin", "twMerge"];
+
+fn known_helper(name: &str) -> Option<&'static str> {
+    KNOWN_HELPERS.into_iter().find(|helper| *helper == name)
+}
+
+fn default_import_helper(module: &str) -> Option<&'static str> {
+    match module {
+        "clsx" => Some("clsx"),
+        "classnames" | "classnames/bind" | "classnames/dedupe" => Some("classnames"),
+        "class-variance-authority" => Some("cva"),
+        "tailwind-merge" => Some("twMerge"),
+        "tailwind-variants" => Some("tv"),
+        _ => None,
+    }
+}
 
 fn is_known_helper(name: &str) -> bool {
     KNOWN_HELPERS.contains(&name)
@@ -904,6 +949,32 @@ mod tests {
         "#;
 
         assert_eq!(raws(source, SourceKind::JavaScript), vec!["p-2", "grid", "p-6"]);
+    }
+
+    #[test]
+    fn resolves_default_and_namespace_imports_without_ignoring_shadows() {
+        let source = r#"
+            import cx from 'clsx';
+            import * as utilities from './utilities';
+            import cn from './unrelated';
+            cx('p-4');
+            utilities.cn('gap-4');
+            utilities['clsx']('grid');
+            cn('hidden');
+            function local(cx, utilities) { cx('flex'); utilities.cn('inline'); }
+        "#;
+        let candidates = extract(source, SourceKind::JavaScript).unwrap();
+        assert_eq!(
+            candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>(),
+            ["p-4", "gap-4", "grid"]
+        );
+    }
+
+    #[test]
+    fn reports_typed_errors_from_helper_fragments() {
+        let error = super::extract_helper_candidates("const broken = ;").unwrap_err();
+        assert_eq!(*error.kind(), super::ExtractionErrorKind::Parse);
+        assert!(error.offset().is_some());
     }
 
     #[test]

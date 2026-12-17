@@ -57,7 +57,7 @@ pub struct CandidateToken<'source> {
 impl<'source> CandidateToken<'source> {
     /// Creates a token from a source slice and an already validated span.
     #[must_use]
-    pub const fn new(raw: &'source str, span: Span) -> Self {
+    const fn new(raw: &'source str, span: Span) -> Self {
         Self { raw, span }
     }
 
@@ -79,7 +79,8 @@ impl<'source> CandidateToken<'source> {
 /// Candidate discovery is linear in the number of source bytes. Bracketed arbitrary values may
 /// contain whitespace and nested brackets; an unterminated bracket consumes the remainder of the
 /// source and is left for the parser to diagnose. For a checked failure on an oversized source,
-/// use [`scan_checked`]; this convenience function returns no candidates for that input.
+/// use [`scan_checked`]. This convenience function is lossy and returns no candidates for
+/// oversized input. Use [`scan_checked`] at host and compiler boundaries.
 #[must_use]
 pub fn scan(source: &str) -> Vec<CandidateToken<'_>> {
     scan_checked(source).unwrap_or_default()
@@ -191,7 +192,7 @@ fn is_candidate_continue(character: char) -> bool {
 mod tests {
     use proptest::prelude::*;
 
-    use super::{scan, ExtractionMode};
+    use super::{scan, scan_checked, ExtractionMode};
 
     #[test]
     fn extraction_modes_have_stable_wire_names() {
@@ -287,8 +288,18 @@ mod tests {
 
     proptest! {
         #[test]
-        fn arbitrary_utf8_input_never_panics(source in any::<String>()) {
-            let _ = scan(&source);
+        fn arbitrary_utf8_tokens_match_ordered_source_spans(source in any::<String>()) {
+            let mut previous_end = 0;
+            for token in scan_checked(&source).unwrap() {
+                let span = token.span();
+                prop_assert!(span.start() >= previous_end);
+                prop_assert_eq!(
+                    source.get(span.start() as usize..span.end() as usize),
+                    Some(token.raw()),
+                );
+                prop_assert!(!token.raw().is_empty());
+                previous_end = span.end();
+            }
         }
     }
 }

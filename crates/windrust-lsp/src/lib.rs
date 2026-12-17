@@ -9,7 +9,11 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
+    time::SystemTime,
 };
 
 use tokio::sync::Mutex as AsyncMutex;
@@ -20,10 +24,10 @@ use tower_lsp::{
         CompletionResponse, Diagnostic as LspDiagnostic, DiagnosticSeverity,
         DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
         DidChangeWatchedFilesRegistrationOptions, DidCloseTextDocumentParams,
-        DidOpenTextDocumentParams, Documentation, FileSystemWatcher, Hover, HoverContents,
-        HoverParams, InitializeParams, InitializeResult, InitializedParams, MarkedString,
-        MessageType, Position, Range, Registration, ServerCapabilities, TextDocumentSyncCapability,
-        TextDocumentSyncKind, Url,
+        DidOpenTextDocumentParams, Documentation, FileChangeType, FileEvent, FileSystemWatcher,
+        Hover, HoverContents, HoverParams, InitializeParams, InitializeResult, InitializedParams,
+        MarkedString, MessageType, Position, Range, Registration, ServerCapabilities,
+        TextDocumentSyncCapability, TextDocumentSyncKind, Url,
     },
     Client, LanguageServer,
 };
@@ -40,6 +44,8 @@ use windrust_swc::{extract as extract_swc, SourceKind as SwcSourceKind};
 pub struct Backend {
     client: Client,
     state: Mutex<ServerState>,
+    dynamic_watch_supported: AtomicBool,
+    watching_config: AtomicBool,
     // Serialize document lifecycle changes with accepting and sending diagnostics.
     publication: AsyncMutex<()>,
 }
@@ -52,6 +58,22 @@ struct WorkspaceState {
     compiler: Arc<Compiler>,
     config_path: PathBuf,
     reload_revision: u64,
+    config_stamp: Option<ConfigStamp>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ConfigStamp {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl ConfigStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let path = active_workspace_config(path);
+        let metadata = std::fs::metadata(&path).ok()?;
+        Some(Self { path, modified: metadata.modified().ok(), len: metadata.len() })
+    }
 }
 
 impl Default for WorkspaceState {
@@ -60,6 +82,7 @@ impl Default for WorkspaceState {
             compiler: Arc::new(Compiler::default()),
             config_path: PathBuf::new(),
             reload_revision: 0,
+            config_stamp: None,
         }
     }
 }
@@ -183,15 +206,72 @@ impl Backend {
     /// Creates a backend connected to an LSP client.
     #[must_use]
     pub fn new(client: Client) -> Self {
-        Self { client, state: Mutex::new(ServerState::default()), publication: AsyncMutex::new(()) }
+        Self {
+            client,
+            state: Mutex::new(ServerState::default()),
+            dynamic_watch_supported: AtomicBool::new(false),
+            watching_config: AtomicBool::new(false),
+            publication: AsyncMutex::new(()),
+        }
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, ServerState> {
+        self.state.lock().unwrap_or_else(|error| {
+            let mut state = error.into_inner();
+            for document in state.documents.values_mut() {
+                document.compiling = false;
+                document.cached = None;
+                document.session = Arc::new(());
+            }
+            self.state.clear_poison();
+            let client = self.client.clone();
+            tokio::spawn(async move {
+                client
+                    .log_message(MessageType::ERROR, "recovered poisoned WindRust LSP state")
+                    .await;
+            });
+            state
+        })
+    }
+
+    async fn refresh_unwatched_configs(&self) {
+        if self.watching_config.load(Ordering::Relaxed) {
+            return;
+        }
+        let snapshots = self
+            .lock_state()
+            .workspaces
+            .values()
+            .map(|workspace| (workspace.config_path.clone(), workspace.config_stamp.clone()))
+            .collect::<Vec<_>>();
+        if snapshots.is_empty() {
+            return;
+        }
+        let Ok(changes) = tokio::task::spawn_blocking(move || {
+            snapshots
+                .into_iter()
+                .filter_map(|(path, previous)| {
+                    if ConfigStamp::read(&path) == previous {
+                        return None;
+                    }
+                    let uri = Url::from_file_path(&path).ok()?;
+                    Some(FileEvent { uri, typ: FileChangeType::CHANGED })
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        else {
+            return;
+        };
+        if !changes.is_empty() {
+            self.did_change_watched_files(DidChangeWatchedFilesParams { changes }).await;
+        }
     }
 
     async fn update_document(&self, uri: Url, content: String, version: i32, opened: bool) {
         let updated = {
             let _publication = self.publication.lock().await;
-            self.state.lock().ok().is_some_and(|mut state| {
-                state.update_document(uri.clone(), content, version, opened)
-            })
+            self.lock_state().update_document(uri.clone(), content, version, opened)
         };
         if updated {
             self.compile_and_publish(&uri).await;
@@ -200,7 +280,7 @@ impl Backend {
 
     async fn compile_and_publish(&self, uri: &Url) {
         loop {
-            let job = self.state.lock().ok().and_then(|mut state| state.diagnostic_job(uri));
+            let job = self.lock_state().diagnostic_job(uri);
             let Some(mut job) = job else { return };
             let session = Arc::clone(&job.session);
             // Retain each document's incremental cache when possible. Parsing and compilation
@@ -213,9 +293,7 @@ impl Backend {
             })
             .await;
             let Ok((job, compiler, diagnostics)) = result else {
-                if let Ok(mut state) = self.state.lock() {
-                    state.release_failed_job(uri, &session);
-                }
+                self.lock_state().release_failed_job(uri, &session);
                 return;
             };
             // Edits that arrived during compilation share the next job, for the newest text.
@@ -234,11 +312,7 @@ impl Backend {
     ) -> JobResult {
         let _publication = self.publication.lock().await;
         let version = job.version;
-        let accepted = self
-            .state
-            .lock()
-            .ok()
-            .map_or(JobResult::Closed, |mut state| state.accept_diagnostics(job, compiler));
+        let accepted = self.lock_state().accept_diagnostics(job, compiler);
         if accepted == JobResult::Applied {
             self.client.publish_diagnostics(uri.clone(), diagnostics, Some(version)).await;
         }
@@ -246,12 +320,7 @@ impl Backend {
     }
 
     async fn refresh_documents(&self) {
-        let documents = self
-            .state
-            .lock()
-            .ok()
-            .map(|state| state.documents.keys().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
+        let documents = self.lock_state().documents.keys().cloned().collect::<Vec<_>>();
         for uri in documents {
             self.compile_and_publish(&uri).await;
         }
@@ -261,6 +330,14 @@ impl Backend {
 #[tower_lsp::async_trait]
 impl LanguageServer for Backend {
     async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
+        let supports_watching = params
+            .capabilities
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.did_change_watched_files.as_ref())
+            .and_then(|watch| watch.dynamic_registration)
+            .unwrap_or(false);
+        self.dynamic_watch_supported.store(supports_watching, Ordering::Relaxed);
         for root in workspace_roots(&params) {
             let mut workspace = WorkspaceState {
                 config_path: root.join(WORKSPACE_CONFIG),
@@ -282,9 +359,8 @@ impl LanguageServer for Backend {
                     format!("workspace configuration error: {error}; using built-in defaults")
                 }
             };
-            if let Ok(mut state) = self.state.lock() {
-                state.workspaces.insert(root, workspace);
-            }
+            workspace.config_stamp = ConfigStamp::read(&workspace.config_path);
+            self.lock_state().workspaces.insert(root, workspace);
             self.client.log_message(MessageType::INFO, message).await;
         }
         Ok(InitializeResult {
@@ -302,6 +378,9 @@ impl LanguageServer for Backend {
 
     async fn initialized(&self, _: InitializedParams) {
         self.client.log_message(MessageType::INFO, "windrust language server initialized").await;
+        if !self.dynamic_watch_supported.load(Ordering::Relaxed) {
+            return;
+        }
         let registration = serde_json::to_value(DidChangeWatchedFilesRegistrationOptions {
             watchers: [WORKSPACE_CONFIG, LEGACY_WORKSPACE_CONFIG]
                 .into_iter()
@@ -321,10 +400,12 @@ impl LanguageServer for Backend {
             if let Err(error) = self.client.register_capability(vec![registration]).await {
                 self.client
                     .log_message(
-                        MessageType::WARNING,
-                        format!("configuration watching is unavailable: {error}"),
+                        MessageType::ERROR,
+                        format!("configuration watching is unavailable: {error}; checking configuration on document activity"),
                     )
                     .await;
+            } else {
+                self.watching_config.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -335,17 +416,11 @@ impl LanguageServer for Backend {
 
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
         let workspaces = self
-            .state
-            .lock()
-            .ok()
-            .map(|state| {
-                state
-                    .workspaces
-                    .iter()
-                    .map(|(root, workspace)| (root.clone(), workspace.config_path.clone()))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+            .lock_state()
+            .workspaces
+            .iter()
+            .map(|(root, workspace)| (root.clone(), workspace.config_path.clone()))
+            .collect::<Vec<_>>();
         let mut reloaded = false;
         for (root, config_path) in workspaces {
             if !params.changes.iter().any(|event| {
@@ -356,32 +431,35 @@ impl LanguageServer for Backend {
             }) {
                 continue;
             }
-            let revision = self.state.lock().ok().and_then(|mut state| {
-                let workspace = state.workspaces.get_mut(&root)?;
+            let revision = {
+                let mut state = self.lock_state();
+                let Some(workspace) = state.workspaces.get_mut(&root) else { continue };
                 workspace.reload_revision = workspace.reload_revision.wrapping_add(1);
-                Some(workspace.reload_revision)
-            });
-            let Some(revision) = revision else { continue };
-            let Ok(result) =
-                tokio::task::spawn_blocking(move || load_reloaded_config(&config_path)).await
+                workspace.reload_revision
+            };
+            let Ok((stamp, result)) = tokio::task::spawn_blocking(move || {
+                let stamp = ConfigStamp::read(&config_path);
+                (stamp, load_reloaded_config(&config_path))
+            })
+            .await
             else {
                 continue;
             };
-            match result {
-                Ok((compiler, message)) => {
-                    let applied = self.state.lock().ok().is_some_and(|mut state| {
-                        let Some(workspace) = state.workspaces.get_mut(&root) else { return false };
-                        if workspace.reload_revision != revision {
-                            return false;
-                        }
-                        workspace.compiler = Arc::new(compiler);
-                        true
-                    });
-                    if applied {
-                        reloaded = true;
-                        self.client.log_message(MessageType::INFO, message).await;
-                    }
+            let report = {
+                let mut state = self.lock_state();
+                let Some(workspace) = state.workspaces.get_mut(&root) else { continue };
+                if workspace.reload_revision != revision {
+                    continue;
                 }
+                workspace.config_stamp = stamp;
+                result.map(|(compiler, message)| {
+                    workspace.compiler = Arc::new(compiler);
+                    reloaded = true;
+                    message
+                })
+            };
+            match report {
+                Ok(message) => self.client.log_message(MessageType::INFO, message).await,
                 Err(error) => {
                     self.client.log_message(
                         MessageType::ERROR,
@@ -396,11 +474,13 @@ impl LanguageServer for Backend {
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
+        self.refresh_unwatched_configs().await;
         let document = params.text_document;
         self.update_document(document.uri, document.text, document.version, true).await;
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
+        self.refresh_unwatched_configs().await;
         let Some(change) = params.content_changes.into_iter().last() else {
             return;
         };
@@ -411,16 +491,17 @@ impl LanguageServer for Backend {
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let _publication = self.publication.lock().await;
         let uri = params.text_document.uri;
-        let closed = self.state.lock().ok().and_then(|mut state| state.documents.remove(&uri));
+        let closed = self.lock_state().documents.remove(&uri);
         if closed.is_some() {
             self.client.publish_diagnostics(uri, Vec::new(), None).await;
         }
     }
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
+        self.refresh_unwatched_configs().await;
         let position = params.text_document_position;
         let uri = position.text_document.uri;
-        let snapshot = self.state.lock().ok().and_then(|state| state.query_snapshot(&uri));
+        let snapshot = self.lock_state().query_snapshot(&uri);
         Ok(snapshot.and_then(|(source, compiler)| {
             completion_items(&compiler, &uri, &source, position.position)
                 .map(CompletionResponse::Array)
@@ -428,9 +509,10 @@ impl LanguageServer for Backend {
     }
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
+        self.refresh_unwatched_configs().await;
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
-        let snapshot = self.state.lock().ok().and_then(|state| state.query_snapshot(&uri));
+        let snapshot = self.lock_state().query_snapshot(&uri);
         let Some((source, compiler)) = snapshot else { return Ok(None) };
         let Some(word) = word_at_position(&source, position) else { return Ok(None) };
         let Some(info) = compiler.hover(&word) else { return Ok(None) };
@@ -639,7 +721,7 @@ impl LspExtractionError {
     fn offset(&self) -> Option<u32> {
         match self {
             Self::Swc(error) => error.offset(),
-            Self::Framework(_) => None,
+            Self::Framework(error) => error.offset(),
         }
     }
 }
@@ -750,38 +832,113 @@ fn class_list_for_document(uri: &Url, source: &str, position: Position) -> Optio
 fn class_list_at_position(source: &str, position: Position) -> Option<String> {
     let offset = offset_at(source, position)?;
     let bytes = source.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        for attribute in ["className", "v-bind:class", "class:list", ":class", "class"] {
-            let Some(rest) = source.get(index..) else {
-                break;
-            };
-            if !rest.starts_with(attribute) {
+    let mut cursor = 0;
+    while cursor < offset {
+        if bytes[cursor..].starts_with(b"<!--") {
+            cursor = source.get(cursor + 4..)?.find("-->")? + cursor + 7;
+            continue;
+        }
+        if bytes[cursor] != b'<' || !bytes.get(cursor + 1).is_some_and(|b| is_tag_name_start(*b)) {
+            cursor += 1;
+            continue;
+        }
+        cursor += 1;
+        while bytes.get(cursor).is_some_and(|b| is_tag_name_char(*b)) {
+            cursor += 1;
+        }
+        while cursor < offset {
+            cursor = skip_space(bytes, cursor);
+            match bytes.get(cursor) {
+                Some(b'>') => {
+                    cursor += 1;
+                    break;
+                }
+                Some(b'<') | None => break,
+                Some(b'/') => {
+                    cursor += 1;
+                    continue;
+                }
+                Some(b'{') => {
+                    cursor = braced_expression_end(bytes, cursor);
+                    continue;
+                }
+                _ => {}
+            }
+            let start = cursor;
+            while bytes.get(cursor).is_some_and(|byte| {
+                !byte.is_ascii_whitespace() && !matches!(byte, b'=' | b'>' | b'<' | b'/')
+            }) {
+                cursor += 1;
+            }
+            if start == cursor {
+                cursor += 1;
                 continue;
             }
-            let end = index + attribute.len();
-            if !has_attribute_boundaries(source, index, end) || !inside_tag_attribute(source, index)
+            let attribute = source.get(start..cursor)?;
+            if ["className", "v-bind:class", "class:list", ":class", "class"]
+                .iter()
+                .any(|name| attribute.eq_ignore_ascii_case(name))
             {
-                break;
+                if let Some((open, close, quote)) = quoted_attribute_value(source, cursor) {
+                    if open < offset && offset <= close {
+                        let content = source.get(open + 1..close)?;
+                        let dynamic_binding = attribute.starts_with(':')
+                            || attribute
+                                .get(..7)
+                                .is_some_and(|name| name.eq_ignore_ascii_case("v-bind:"));
+                        let content = if dynamic_binding {
+                            static_expression_string(content)?
+                        } else {
+                            content
+                        };
+                        if content.contains('\\') || (quote == b'`' && content.contains("${")) {
+                            return None;
+                        }
+                        return Some(content.to_owned());
+                    }
+                }
             }
-            let Some((open, close, quote)) = quoted_attribute_value(source, end) else {
-                break;
-            };
-            if offset <= open || offset > close {
-                break;
+            cursor = skip_space(bytes, cursor);
+            if bytes.get(cursor) == Some(&b'=') {
+                cursor = skip_attribute_value(bytes, skip_space(bytes, cursor + 1));
             }
-            let content = source.get(open + 1..close)?;
-            let dynamic_binding = attribute.starts_with(':') || attribute.starts_with("v-bind:");
-            let content =
-                if dynamic_binding { static_expression_string(content)? } else { content };
-            if content.contains('\\') || (quote == b'`' && content.contains("${")) {
-                return None;
-            }
-            return Some(content.to_owned());
         }
-        index += 1;
     }
     None
+}
+
+fn skip_space(bytes: &[u8], mut cursor: usize) -> usize {
+    while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+        cursor += 1;
+    }
+    cursor
+}
+
+fn skip_attribute_value(bytes: &[u8], mut cursor: usize) -> usize {
+    match bytes.get(cursor).copied() {
+        Some(quote @ (b'"' | b'\'' | b'`')) => {
+            cursor += 1;
+            while cursor < bytes.len() {
+                if quote == b'`' && bytes[cursor] == b'\\' {
+                    cursor += 2;
+                } else if bytes[cursor] == quote {
+                    return cursor + 1;
+                } else {
+                    cursor += 1;
+                }
+            }
+        }
+        Some(b'{') => return braced_expression_end(bytes, cursor),
+        _ => {
+            while bytes
+                .get(cursor)
+                .is_some_and(|byte| !byte.is_ascii_whitespace() && !matches!(byte, b'<' | b'>'))
+            {
+                cursor += 1;
+            }
+        }
+    }
+    cursor
 }
 
 fn static_expression_string(content: &str) -> Option<&str> {
@@ -795,97 +952,6 @@ fn static_expression_string(content: &str) -> Option<&str> {
         return None;
     }
     Some(inner)
-}
-
-fn has_attribute_boundaries(source: &str, start: usize, end: usize) -> bool {
-    let before = source.as_bytes().get(start.wrapping_sub(1));
-    let after = source.as_bytes().get(end);
-    before.is_none_or(|byte| byte.is_ascii_whitespace() || matches!(byte, b'<' | b'('))
-        && after.is_none_or(|byte| byte.is_ascii_whitespace() || *byte == b'=')
-}
-
-fn inside_tag_attribute(source: &str, attribute_start: usize) -> bool {
-    let bytes = source.as_bytes();
-    let mut scan = attribute_start.min(bytes.len());
-    let mut remaining = 8192;
-    while scan > 0 && remaining > 0 {
-        scan -= 1;
-        remaining -= 1;
-        if bytes[scan] == b'<' && tag_contains_attribute(bytes, scan, attribute_start) {
-            return true;
-        }
-    }
-    false
-}
-
-fn tag_contains_attribute(bytes: &[u8], tag_open: usize, attribute_start: usize) -> bool {
-    let mut cursor = tag_open + 1;
-    if !bytes.get(cursor).is_some_and(|byte| is_tag_name_start(*byte)) {
-        return false;
-    }
-    while cursor < bytes.len() && is_tag_name_char(bytes[cursor]) {
-        cursor += 1;
-    }
-    while cursor < bytes.len() {
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
-        if cursor >= bytes.len() || bytes[cursor] == b'>' || cursor > attribute_start {
-            return false;
-        }
-        if cursor == attribute_start {
-            return true;
-        }
-        if bytes[cursor] == b'/' {
-            cursor += 1;
-            continue;
-        }
-        while cursor < bytes.len()
-            && !bytes[cursor].is_ascii_whitespace()
-            && !matches!(bytes[cursor], b'=' | b'>' | b'/')
-        {
-            cursor += 1;
-        }
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
-        if bytes.get(cursor) != Some(&b'=') {
-            continue;
-        }
-        cursor += 1;
-        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
-        match bytes.get(cursor) {
-            Some(b'"' | b'\'' | b'`') => {
-                let quote = bytes[cursor];
-                cursor += 1;
-                while cursor < bytes.len() {
-                    if bytes[cursor] == b'\\' {
-                        cursor += 2;
-                        continue;
-                    }
-                    if bytes[cursor] == quote {
-                        cursor += 1;
-                        break;
-                    }
-                    cursor += 1;
-                }
-            }
-            Some(&b'{') => {
-                cursor = braced_expression_end(bytes, cursor);
-            }
-            _ => {
-                while cursor < bytes.len()
-                    && !bytes[cursor].is_ascii_whitespace()
-                    && bytes[cursor] != b'>'
-                {
-                    cursor += 1;
-                }
-            }
-        }
-    }
-    false
 }
 
 fn braced_expression_end(bytes: &[u8], start: usize) -> usize {
@@ -951,7 +1017,7 @@ fn quoted_attribute_value(source: &str, mut index: usize) -> Option<(usize, usiz
     let quote = *bytes.get(index).filter(|byte| matches!(byte, b'"' | b'\'' | b'`'))?;
     let mut close = index + 1;
     while close < bytes.len() {
-        if bytes[close] == b'\\' {
+        if (braced || quote == b'`') && bytes[close] == b'\\' {
             close += 2;
             continue;
         }
@@ -1110,6 +1176,7 @@ mod tests {
             (r#"<p>Don't</p><div class="flex p-4"></div>"#, "flex p-4"),
             (r#"<div title="Don't do it" class="flex p-4"></div>"#, "flex p-4"),
             (r#"<div title="a > b" class="flex p-4"></div>"#, "flex p-4"),
+            (r#"<div title="trail\" CLASS="flex p-4"></div>"#, "flex p-4"),
             (r#"<div data-note='he said "hi" > ok' class="flex p-4"></div>"#, "flex p-4"),
             (r#"const view = <_Button className="flex p-4" />;"#, "flex p-4"),
             (r#"const view = <div data-x={a < b} className="flex p-4" />;"#, "flex p-4"),
@@ -1143,6 +1210,17 @@ p-4`} />;"#,
             let offset = dynamic.find("flex").expect("class token exists") as u32;
             assert_eq!(class_list_at_position(dynamic, position_at(dynamic, offset)), None);
         }
+    }
+
+    #[test]
+    fn previews_classes_after_long_attribute_values() {
+        let prefix = "data-text='a <> ' ".repeat(1_000);
+        let source = format!(r#"<div {prefix} class="flex p-4"></div>"#);
+        let offset = source.find("p-4").unwrap() as u32;
+        assert_eq!(
+            class_list_at_position(&source, position_at(&source, offset)).as_deref(),
+            Some("flex p-4")
+        );
     }
 
     #[test]
@@ -1239,6 +1317,49 @@ p-4`} />;"#,
         let ((), result) = tokio::join!(close, publish);
         assert_eq!(result, JobResult::Closed);
         assert!(backend.state.lock().expect("state is available").documents.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reloads_config_without_client_file_watching() {
+        let (service, _socket) = LspService::new(Backend::new);
+        let backend = service.inner();
+        let root = std::env::temp_dir().join(format!("windrust-lsp-poll-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("workspace exists");
+        let config_path = root.join(super::WORKSPACE_CONFIG);
+        backend.lock_state().workspaces.insert(
+            root.clone(),
+            WorkspaceState { config_path: config_path.clone(), ..Default::default() },
+        );
+        let uri = Url::from_file_path(root.join("index.html")).expect("URI is valid");
+        std::fs::write(&config_path, r##"{"theme":{"colors":{"brand":"#123456"}}}"##)
+            .expect("configuration writes");
+
+        backend.refresh_unwatched_configs().await;
+        let compiler = Arc::clone(compiler_for_uri(&backend.lock_state(), &uri));
+        assert!(compiler.hover("bg-brand").and_then(|info| info.css).is_some());
+
+        std::fs::remove_file(&config_path).expect("configuration removes");
+        backend.refresh_unwatched_configs().await;
+        let compiler = Arc::clone(compiler_for_uri(&backend.lock_state(), &uri));
+        assert!(compiler.hover("bg-brand").and_then(|info| info.css).is_none());
+        std::fs::remove_dir(root).expect("workspace removes");
+    }
+
+    #[tokio::test]
+    async fn recovers_document_compilation_after_poisoned_lock() {
+        let (service, _socket) = LspService::new(Backend::new);
+        let backend = service.inner();
+        let uri = Url::parse("file:///src/index.html").expect("URI is valid");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut state = backend.state.lock().unwrap();
+            assert!(state.update_document(uri.clone(), "one".into(), 1, true));
+            assert!(state.diagnostic_job(&uri).is_some());
+            panic!("simulate interrupted state update");
+        }));
+        assert!(result.is_err());
+        assert!(backend.state.is_poisoned());
+        assert!(backend.lock_state().diagnostic_job(&uri).is_some());
+        assert!(!backend.state.is_poisoned());
     }
 
     #[test]
@@ -1370,6 +1491,8 @@ p-4`} />;"#,
             }),
             Some("syntax.empty-arbitrary-value".to_owned())
         );
-        assert_eq!(diagnostics[0].range.start.line, 0);
+        assert_eq!(diagnostics[0].range.start, Position::new(0, 15));
+        assert_eq!(diagnostics[0].range.start, diagnostics[0].range.end);
+        assert!(diagnostics[0].message.contains("byte 15"));
     }
 }

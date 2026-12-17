@@ -94,6 +94,19 @@ fn benchmark_scan_and_extraction(report: &mut Report) {
         }
     });
 
+    let compound = [
+        "text-underline-offset-4",
+        "outline-offset-2",
+        "ring-offset-red-500",
+        "inset-shadow-sm",
+        "line-clamp-3",
+        "p-4",
+        "flex",
+    ];
+    report.measure("parse-compound-families", 10_000, |index| {
+        black_box(parse(black_box(compound[index as usize % compound.len()])).is_ok());
+    });
+
     let large_html = (0..2_000)
         .map(|index| {
             format!(

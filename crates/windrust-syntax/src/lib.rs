@@ -671,16 +671,17 @@ impl ParseError {
     /// Converts the error into a source-aware diagnostic.
     #[must_use]
     pub fn to_diagnostic(&self, source: SourceId, span: Span) -> Diagnostic {
-        Diagnostic::error(self.kind.code(), self.to_string())
+        let relative = u32::try_from(self.offset).unwrap_or(u32::MAX);
+        let absolute = span.start() + relative.min(span.len());
+        let byte = if span.is_empty() { self.offset } else { absolute as usize };
+        Diagnostic::error(self.kind.code(), format!("{} at byte {byte}", self.description()))
             .with_source(source)
-            .with_span(span)
+            .with_span(Span::empty(absolute))
             .with_explanation("The candidate does not match the versioned native class grammar.")
     }
-}
 
-impl fmt::Display for ParseError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = match self.kind {
+    fn description(&self) -> &'static str {
+        match self.kind {
             ParseErrorKind::EmptyCandidate => "candidate is empty",
             ParseErrorKind::EmptyVariant => "variant segment is empty",
             ParseErrorKind::EmptyUtility => "utility segment is empty",
@@ -688,9 +689,7 @@ impl fmt::Display for ParseError {
             ParseErrorKind::MissingValue => "utility value is missing",
             ParseErrorKind::UnterminatedArbitraryValue => "arbitrary value is not closed",
             ParseErrorKind::EmptyArbitraryValue => "arbitrary value is empty",
-            ParseErrorKind::UnexpectedTrailingCharacters => {
-                "unexpected characters follow an arbitrary value"
-            }
+            ParseErrorKind::UnexpectedTrailingCharacters => "unexpected characters in candidate",
             ParseErrorKind::InvalidArbitraryProperty => {
                 "arbitrary property must contain a property and value separated by `:`"
             }
@@ -699,8 +698,13 @@ impl fmt::Display for ParseError {
             }
             ParseErrorKind::TooManyVariants => "variant nesting limit exceeded",
             ParseErrorKind::InvalidUtf8 => "candidate bytes are not valid UTF-8",
-        };
-        write!(formatter, "{message} at byte {}", self.offset)
+        }
+    }
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{} at byte {}", self.description(), self.offset)
     }
 }
 
@@ -710,6 +714,16 @@ impl std::error::Error for ParseError {}
 pub fn parse(candidate: &str) -> Result<CandidateAst<'_>, ParseError> {
     if candidate.is_empty() {
         return Err(ParseError::new(ParseErrorKind::EmptyCandidate, 0));
+    }
+
+    if candidate.starts_with("!!") {
+        return Err(ParseError::new(ParseErrorKind::UnexpectedTrailingCharacters, 1));
+    }
+    if candidate.ends_with("!!") {
+        return Err(ParseError::new(
+            ParseErrorKind::UnexpectedTrailingCharacters,
+            candidate.len() - 1,
+        ));
     }
 
     let (leading_important, body) =
@@ -735,7 +749,7 @@ pub fn parse(candidate: &str) -> Result<CandidateAst<'_>, ParseError> {
         offset += segment.len() + 1;
     }
     if utility_segment.is_empty() {
-        return Err(ParseError::new(ParseErrorKind::EmptyVariant, offset));
+        return Err(ParseError::new(ParseErrorKind::EmptyUtility, offset));
     }
     let utility = parse_utility(utility_segment).map_err(|error| error.shifted(offset))?;
 
@@ -925,15 +939,13 @@ fn split_utility(segment: &str) -> Result<(&str, Option<ValueAst<'_>>), ParseErr
         return Ok((family, Some(value)));
     }
 
-    for family in COMPOUND_UTILITY_FAMILIES {
-        if segment == *family {
-            return Ok((family, None));
-        }
-        if let Some(value_start) =
-            segment.strip_prefix(family).and_then(|rest| rest.strip_prefix('-'))
-        {
-            let start = segment.len() - value_start.len();
-            let value = parse_value_exact(segment, start)?;
+    if COMPOUND_UTILITY_FAMILIES.binary_search(&segment).is_ok() {
+        return Ok((segment, None));
+    }
+    for (boundary, _) in segment.rmatch_indices('-') {
+        let family = &segment[..boundary];
+        if COMPOUND_UTILITY_FAMILIES.binary_search(&family).is_ok() {
+            let value = parse_value_exact(segment, boundary + 1)?;
             return Ok((family, Some(value)));
         }
     }
@@ -950,76 +962,14 @@ fn split_utility(segment: &str) -> Result<(&str, Option<ValueAst<'_>>), ParseErr
     Ok((segment, None))
 }
 
+// Sorted for binary search. Delimiter boundaries are tried longest first.
 const COMPOUND_UTILITY_FAMILIES: &[&str] = &[
-    "aspect-ratio",
-    "break-after",
-    "break-before",
-    "break-inside",
-    "box-decoration",
-    "box-sizing",
-    "line-clamp",
-    "object-position",
-    "overflow-x",
-    "overflow-y",
-    "overscroll-x",
-    "overscroll-y",
-    "gap-x",
-    "gap-y",
-    "grid-flow",
-    "auto-cols",
-    "auto-rows",
-    "grid-cols",
-    "grid-rows",
-    "grid-column",
-    "grid-row",
-    "justify-items",
-    "justify-self",
     "align-content",
     "align-items",
     "align-self",
-    "place-content",
-    "place-items",
-    "place-self",
-    "font-family",
-    "font-size",
-    "font-style",
-    "font-weight",
-    "font-stretch",
-    "font-variant",
-    "line-height",
-    "letter-spacing",
-    "text-align",
-    "text-decoration",
-    "text-underline-offset",
-    "text-underline",
-    "text-overflow",
-    "text-indent",
-    "text-wrap",
-    "word-break",
-    "background-attachment",
-    "background-clip",
-    "background-origin",
-    "background-position",
-    "background-repeat",
-    "background-size",
-    "bg-linear",
-    "bg-radial",
-    "bg-conic",
-    "border-radius",
-    "border-width",
-    "border-style",
-    "border-spacing",
-    "divide-x",
-    "divide-y",
-    "outline-width",
-    "outline-offset",
-    "stroke-width",
-    "hue-rotate",
-    "drop-shadow",
-    "text-shadow",
-    "mix-blend",
-    "bg-blend",
-    "background-blend",
+    "aspect-ratio",
+    "auto-cols",
+    "auto-rows",
     "backdrop-blur",
     "backdrop-brightness",
     "backdrop-contrast",
@@ -1029,107 +979,168 @@ const COMPOUND_UTILITY_FAMILIES: &[&str] = &[
     "backdrop-opacity",
     "backdrop-saturate",
     "backdrop-sepia",
-    "transform-origin",
-    "transform-style",
-    "transition-property",
-    "transition-duration",
-    "transition-timing",
-    "transition-delay",
-    "scroll-margin",
-    "scroll-padding",
-    "scroll-snap",
-    "scroll-mx",
-    "scroll-my",
-    "scroll-mt",
-    "scroll-mr",
-    "scroll-mb",
-    "scroll-ml",
-    "scroll-m",
-    "scroll-px",
-    "scroll-py",
-    "scroll-pt",
-    "scroll-pr",
-    "scroll-pb",
-    "scroll-pl",
-    "scroll-p",
-    "touch-action",
-    "user-select",
-    "pointer-events",
-    "will-change",
+    "background-attachment",
+    "background-blend",
+    "background-clip",
+    "background-origin",
+    "background-position",
+    "background-repeat",
+    "background-size",
+    "bg-blend",
+    "bg-conic",
+    "bg-linear",
+    "bg-radial",
+    "border-b",
+    "border-e",
+    "border-l",
+    "border-r",
+    "border-radius",
+    "border-s",
+    "border-spacing",
+    "border-style",
+    "border-t",
+    "border-width",
+    "border-x",
+    "border-y",
+    "box-decoration",
+    "box-sizing",
+    "break-after",
+    "break-before",
+    "break-inside",
+    "col-end",
+    "col-span",
+    "col-start",
     "contain-intrinsic",
-    "mask-linear-from",
-    "mask-linear-to",
-    "mask-radial-from",
-    "mask-radial-to",
-    "mask-radial-at",
+    "divide-x",
+    "divide-y",
+    "drop-shadow",
+    "font-family",
+    "font-size",
+    "font-stretch",
+    "font-style",
+    "font-variant",
+    "font-weight",
+    "gap-x",
+    "gap-y",
+    "grid-cols",
+    "grid-column",
+    "grid-flow",
+    "grid-row",
+    "grid-rows",
+    "hue-rotate",
+    "inset-x",
+    "inset-y",
+    "justify-items",
+    "justify-self",
+    "letter-spacing",
+    "line-clamp",
+    "line-height",
+    "mask-b-from",
+    "mask-b-to",
+    "mask-clip",
+    "mask-composite",
+    "mask-conic",
     "mask-conic-from",
     "mask-conic-to",
+    "mask-l-from",
+    "mask-l-to",
+    "mask-linear",
+    "mask-linear-from",
+    "mask-linear-to",
+    "mask-mode",
+    "mask-origin",
+    "mask-position",
+    "mask-r-from",
+    "mask-r-to",
+    "mask-radial",
+    "mask-radial-at",
+    "mask-radial-from",
+    "mask-radial-to",
+    "mask-repeat",
+    "mask-size",
+    "mask-t-from",
+    "mask-t-to",
+    "mask-type",
     "mask-x-from",
     "mask-x-to",
     "mask-y-from",
     "mask-y-to",
-    "mask-t-from",
-    "mask-t-to",
-    "mask-r-from",
-    "mask-r-to",
-    "mask-b-from",
-    "mask-b-to",
-    "mask-l-from",
-    "mask-l-to",
-    "mask-linear",
-    "mask-conic",
-    "mask-radial",
-    "mask-clip",
-    "mask-composite",
-    "mask-mode",
-    "mask-origin",
-    "mask-position",
-    "mask-repeat",
-    "mask-size",
-    "mask-type",
-    "underline-offset",
-    "col-span",
-    "row-span",
-    "col-start",
-    "col-end",
-    "row-start",
-    "row-end",
-    "border-x",
-    "border-y",
-    "border-s",
-    "border-e",
-    "border-t",
-    "border-r",
-    "border-b",
-    "border-l",
-    "rounded-s",
-    "rounded-e",
-    "rounded-t",
-    "rounded-r",
-    "rounded-b",
-    "rounded-l",
-    "space-x",
-    "space-y",
-    "divide-x",
-    "divide-y",
-    "inset-x",
-    "inset-y",
-    "translate-x",
-    "translate-y",
-    "translate-z",
+    "max-h",
+    "max-w",
+    "min-h",
+    "min-w",
+    "mix-blend",
+    "object-position",
+    "outline-offset",
+    "outline-width",
+    "overflow-x",
+    "overflow-y",
+    "overscroll-x",
+    "overscroll-y",
+    "place-content",
+    "place-items",
+    "place-self",
+    "pointer-events",
+    "ring-offset",
     "rotate-x",
     "rotate-y",
     "rotate-z",
+    "rounded-b",
+    "rounded-e",
+    "rounded-l",
+    "rounded-r",
+    "rounded-s",
+    "rounded-t",
+    "row-end",
+    "row-span",
+    "row-start",
     "scale-x",
     "scale-y",
     "scale-z",
+    "scroll-m",
+    "scroll-margin",
+    "scroll-mb",
+    "scroll-ml",
+    "scroll-mr",
+    "scroll-mt",
+    "scroll-mx",
+    "scroll-my",
+    "scroll-p",
+    "scroll-padding",
+    "scroll-pb",
+    "scroll-pl",
+    "scroll-pr",
+    "scroll-pt",
+    "scroll-px",
+    "scroll-py",
+    "scroll-snap",
     "skew-x",
     "skew-y",
-    "ring-offset",
-    "max-w",
-    "min-w",
-    "max-h",
-    "min-h",
+    "space-x",
+    "space-y",
+    "stroke-width",
+    "text-align",
+    "text-decoration",
+    "text-indent",
+    "text-overflow",
+    "text-shadow",
+    "text-underline",
+    "text-underline-offset",
+    "text-wrap",
+    "touch-action",
+    "transform-origin",
+    "transform-style",
+    "transition-delay",
+    "transition-duration",
+    "transition-property",
+    "transition-timing",
+    "translate-x",
+    "translate-y",
+    "translate-z",
+    "underline-offset",
+    "user-select",
+    "will-change",
+    "word-break",
 ];
 
 fn split_modifier(segment: &str) -> (&str, Option<&str>) {
@@ -1789,7 +1800,21 @@ mod tests {
     }
 
     #[test]
+    fn reports_missing_utility_and_adjacent_important_markers() {
+        let missing = parse("md:").unwrap_err();
+        assert_eq!(missing.kind(), ParseErrorKind::EmptyUtility);
+        assert_eq!(missing.offset(), 3);
+
+        for (candidate, offset) in [("!!p-4", 1), ("p-4!!", 4)] {
+            let duplicate = parse(candidate).unwrap_err();
+            assert_eq!(duplicate.kind(), ParseErrorKind::UnexpectedTrailingCharacters);
+            assert_eq!(duplicate.offset(), offset);
+        }
+    }
+
+    #[test]
     fn compound_families_precede_shorter_prefixes() {
+        assert!(super::COMPOUND_UTILITY_FAMILIES.windows(2).all(|pair| pair[0] < pair[1]));
         for family in super::COMPOUND_UTILITY_FAMILIES {
             assert_eq!(parse(family).unwrap().utility().family(), *family);
         }
@@ -1817,6 +1842,9 @@ mod tests {
         );
         assert_eq!(diagnostic.code().as_str(), "syntax.unterminated-arbitrary-value");
         assert_eq!(diagnostic.source().map(SourceId::as_str), Some("src/app.html"));
+        let absolute = 4 + u32::try_from(error.offset()).unwrap();
+        assert_eq!(diagnostic.span(), Some(Span::empty(absolute)));
+        assert!(diagnostic.message().ends_with(&format!("at byte {absolute}")));
     }
 
     #[test]
@@ -1865,8 +1893,10 @@ mod tests {
 
     proptest! {
         #[test]
-        fn arbitrary_utf8_candidates_never_panic(candidate in any::<String>()) {
-            let _ = parse(&candidate);
+        fn arbitrary_utf8_candidate_errors_point_to_valid_offsets(candidate in any::<String>()) {
+            if let Err(error) = parse(&candidate) {
+                prop_assert!(candidate.is_char_boundary(error.offset()));
+            }
         }
 
         #[test]
