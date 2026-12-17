@@ -120,6 +120,11 @@ test("packed smoke requires the installed platform package even with a bundled n
   assert.equal(readFileSync(platformAddon, "utf8"), "separate");
 });
 
+function wasmBindgenPin() {
+  return readFileSync(join(root, "crates/windrust-wasm/Cargo.toml"), "utf8")
+    .match(/wasm-bindgen = "=([\d.]+)"/)?.[1];
+}
+
 function runReleaseCheck(t, options = {}) {
   const directory = commandFixture(t);
   const preload = join(directory, "commands.cjs");
@@ -133,7 +138,8 @@ function runReleaseCheck(t, options = {}) {
       appendFileSync(process.env.TEST_COMMAND_LOG, JSON.stringify([command, ...args]) + "\n");
       const stdout = command === "git" && process.env.TEST_DIRTY === "1"
         ? " M Cargo.toml\n"
-        : command === "rustup" ? "wasm32-unknown-unknown\n" : "";
+        : command === "rustup" ? "wasm32-unknown-unknown\n"
+          : command === "wasm-bindgen" ? process.env.TEST_WASM_BINDGEN_OUTPUT : "";
       return { status: failedInstall ? 1 : 0, stdout, stderr: "" };
     };
     require("node:module").syncBuiltinESMExports();
@@ -147,7 +153,8 @@ function runReleaseCheck(t, options = {}) {
       ...process.env,
       TEST_COMMAND_LOG: log,
       TEST_DIRTY: Number(Boolean(options.dirty)).toString(),
-      TEST_FAILED_INSTALL: Number(Boolean(options.failedInstall)).toString()
+      TEST_FAILED_INSTALL: Number(Boolean(options.failedInstall)).toString(),
+      TEST_WASM_BINDGEN_OUTPUT: options.wasmBindgenOutput ?? `wasm-bindgen ${wasmBindgenPin()}`
     }
   });
   assert.ok(!result.error, result.error?.message);
@@ -222,6 +229,162 @@ test("scoped packages declare public access and npm publishing stays outside Git
   const { scripts } = readJson("packages/windrust-napi/package.json");
   assert.equal(scripts.prepublishOnly, scripts["prepare:release"]);
   assert.match(scripts.prepublishOnly, /--no-gh-release --skip-optional-publish$/);
+});
+
+test("release-tag validation gates CI jobs without failing non-tag refs", () => {
+  const workflow = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8").replaceAll("\r\n", "\n");
+  const section = (job) => workflow.match(new RegExp(`\\n  ${job}:\\n([\\s\\S]*?)(?=\\n  [a-z0-9-]+:|$)`))?.[1] ?? "";
+  const releaseTag = section("release-tag");
+  assert.doesNotMatch(releaseTag, /^    if:/m, "release-tag has no job-level tag condition");
+  assert.equal((releaseTag.match(/^        if: github\.event_name == 'push' && github\.ref_type == 'tag'$/gm) ?? []).length, 2);
+  assert.match(releaseTag, /Skip release-tag validation outside tag pushes/);
+  assert.match(releaseTag, /\[\[ "\$GITHUB_REF_NAME" =~ \^v/);
+  assert.match(releaseTag, /git merge-base --is-ancestor HEAD refs\/remotes\/origin\/main/);
+
+  for (const job of ["rust-stable", "rust-msrv", "javascript", "bun", "wasm", "native-smoke", "license-validation"]) {
+    assert.match(section(job), /^    needs: release-tag$/m, `${job} waits for release-tag`);
+  }
+  const publishNeeds = workflow.match(/  publish-release:[\s\S]*?^    needs: \[([^\]]+)\]$/m)?.[1] ?? "";
+  for (const job of ["release-tag", "rust-stable", "rust-msrv", "javascript", "bun", "wasm", "native-package", "license-validation"]) {
+    assert.ok(publishNeeds.split(/,\s*/).includes(job), `publish-release needs ${job}`);
+  }
+});
+
+function workflowRunBlock(stepName) {
+  const workflow = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8").replaceAll("\r\n", "\n");
+  const step = workflow.indexOf(`- name: ${stepName}`);
+  assert.notEqual(step, -1, `${stepName} exists`);
+  const run = workflow.indexOf("run: |\n", step);
+  assert.notEqual(run, -1, `${stepName} has a literal run block`);
+  const lines = workflow.slice(run + "run: |\n".length).split("\n");
+  const content = [];
+  for (const line of lines) {
+    if (line.startsWith("          ")) {
+      content.push(line.slice(10));
+    } else if (line.trim() === "") {
+      content.push("");
+    } else {
+      break;
+    }
+  }
+  return content.join("\n");
+}
+
+function embeddedVersionCheck() {
+  const block = workflowRunBlock("Check the version and main ancestry");
+  const marker = "python3 - <<'PY'\n";
+  const start = block.indexOf(marker);
+  const end = block.indexOf("\nPY", start);
+  assert.notEqual(start, -1, "embedded Python check exists");
+  assert.notEqual(end, -1, "embedded Python check terminates");
+  return block.slice(start + marker.length, end);
+}
+
+function writeVersionFixture(directory, overrides = {}) {
+  const expected = "9.9.9";
+  mkdirSync(join(directory, "crates/windrust-a"), { recursive: true });
+  mkdirSync(join(directory, "crates/windrust-b"), { recursive: true });
+  mkdirSync(join(directory, "packages/windrust-demo"), { recursive: true });
+  mkdirSync(join(directory, "packages/windrust-napi/npm/linux-x64-gnu"), { recursive: true });
+  writeFileSync(join(directory, "Cargo.toml"), `[workspace]\nmembers = ["crates/windrust-a", "crates/windrust-b"]\n\n[workspace.package]\nversion = "${expected}"\n`);
+  writeFileSync(join(directory, "crates/windrust-a/Cargo.toml"), `[package]\nname = "windrust-a"\nversion.workspace = true\n\n[dependencies]\nwindrust-b = { version = "${overrides.sibling ?? expected}", path = "../windrust-b" }\nrenamed = { package = "windrust-b", version = "${expected}", path = "../windrust-b" }\n\n[target.'cfg(unix)'.build-dependencies]\ntarget-renamed = { package = "windrust-b", version = "${expected}", path = "../windrust-b" }\n`);
+  writeFileSync(join(directory, "crates/windrust-b/Cargo.toml"), `[package]\nname = "windrust-b"\nversion.workspace = true\n`);
+  writeFileSync(join(directory, "packages/windrust-demo/package.json"), JSON.stringify({
+    version: overrides.npm ?? expected,
+    dependencies: { "@windrust/node": overrides.npmDependency ?? expected },
+    devDependencies: { "@windrust/vite": expected },
+    optionalDependencies: { "@windrust/napi": expected },
+    peerDependencies: { "@windrust/wasm": expected }
+  }));
+  writeFileSync(join(directory, "packages/windrust-napi/npm/linux-x64-gnu/package.json"), JSON.stringify({ version: expected }));
+}
+
+function runEmbeddedVersionCheck(directory) {
+  return spawnSync("python3", ["-c", embeddedVersionCheck()], {
+    cwd: directory,
+    encoding: "utf8",
+    env: { ...process.env, GITHUB_REF_NAME: "v9.9.9" }
+  });
+}
+
+test("embedded release version check accepts matching manifests and reports stale Rust and npm versions", (t) => {
+  const python = spawnSync("python3", ["-c", "import tomllib"], { encoding: "utf8" });
+  if (python.error || python.status !== 0) return t.skip("python3 is unavailable");
+
+  let directory = commandFixture(t);
+  writeVersionFixture(directory);
+  assert.equal(runEmbeddedVersionCheck(directory).status, 0);
+
+  directory = commandFixture(t);
+  writeVersionFixture(directory, { sibling: "9.9.8" });
+  const staleSibling = runEmbeddedVersionCheck(directory);
+  assert.equal(staleSibling.status, 1);
+  assert.match(staleSibling.stderr.replaceAll("\\", "/"), /crates\/windrust-a\/Cargo\.toml/);
+  assert.match(staleSibling.stderr, /dependencies\.windrust-b version is '9\.9\.8', expected '9\.9\.9'/);
+
+  directory = commandFixture(t);
+  writeVersionFixture(directory, { npm: "9.9.8" });
+  const staleNpm = runEmbeddedVersionCheck(directory);
+  assert.equal(staleNpm.status, 1);
+  assert.match(staleNpm.stderr.replaceAll("\\", "/"), /packages\/windrust-demo\/package\.json/);
+  assert.match(staleNpm.stderr, /version is '9\.9\.8', expected '9\.9\.9'/);
+
+  directory = commandFixture(t);
+  writeVersionFixture(directory, { npmDependency: "9.9.8" });
+  const staleNpmDependency = runEmbeddedVersionCheck(directory);
+  assert.equal(staleNpmDependency.status, 1);
+  assert.match(staleNpmDependency.stderr, /dependencies\.@windrust\/node is '9\.9\.8', expected '9\.9\.9'/);
+});
+
+test("GitHub release publishing retries asset upload or creates a missing release", (t) => {
+  if (process.platform === "win32") return t.skip("the bash harness uses POSIX paths");
+  const bash = spawnSync("bash", ["--version"], { encoding: "utf8" });
+  if (bash.error || bash.status !== 0) return t.skip("bash is unavailable");
+  const script = workflowRunBlock("Publish verified GitHub release");
+  assert.match(script, /^set -euo pipefail$/m);
+  assert.match(script, /gh release upload .*--clobber/);
+
+  for (const exists of [true, false]) {
+    const directory = commandFixture(t);
+    writeFileSync(join(directory, "a.tgz"), "artifact");
+    writeFileSync(join(directory, "SHA256SUMS.txt"), "checksums");
+    const log = join(directory, "gh.log");
+    const harness = `
+gh() {
+  printf '%s\\n' "$*" >> "$TEST_GH_LOG"
+  if [[ "$1" == release && "$2" == view ]]; then
+    [[ "$TEST_RELEASE_EXISTS" == 1 ]]
+  fi
+}
+${script}
+`;
+    const result = spawnSync("bash", ["-c", harness], {
+      cwd: directory,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        GITHUB_REF_NAME: "v9.9.9",
+        GITHUB_REPOSITORY: "owner/windrust",
+        TEST_GH_LOG: log,
+        TEST_RELEASE_EXISTS: exists ? "1" : "0"
+      }
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const calls = readFileSync(log, "utf8");
+    assert.match(calls, /release view v9\.9\.9 --repo owner\/windrust/);
+    assert.equal(calls.includes("release upload v9.9.9"), exists, calls);
+    assert.equal(calls.includes("release create v9.9.9"), !exists, calls);
+    if (exists) assert.match(calls, /--clobber -- \.\/a\.tgz SHA256SUMS\.txt/);
+  }
+});
+
+test("release check rejects wrong or malformed wasm-bindgen CLI output before generation", (t) => {
+  for (const output of ["wasm-bindgen 0.0.1", "malformed"]) {
+    const result = runReleaseCheck(t, { strict: true, wasmBindgenOutput: output });
+    assert.equal(result.status, 1, output);
+    assert.match(result.stderr, /FAIL WASM binding tool version/);
+    assert.ok(!result.commands.some((command) => command.includes("build:bindings")), output);
+  }
 });
 
 test("hosted benchmark comparison tolerates noise and gates significant regressions", (t) => {

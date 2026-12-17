@@ -5,6 +5,16 @@ versions MAY contain breaking API or grammar changes until 1.0.
 
 ## [Unreleased]
 
+### Changed
+
+- Preserve authored composition order, follow static Vue class expressions, validate adapter responses, and verify packed native binaries before release.
+
+### Fixed
+
+- Correct negative padding policy, parse diagnostic positions, important-marker
+  validation, mixed-case static class extraction, compatibility fixture strictness,
+  warning-only validation, and benchmark median-noise comparison.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added
