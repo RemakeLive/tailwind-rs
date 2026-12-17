@@ -130,8 +130,11 @@ impl Compiler {
     ) -> Result<Self> {
         let config = config_source.as_deref().map(parse_config_source).transpose()?;
         let browser_target = match browser_target.as_deref() {
-            Some(target) => BrowserTarget::parse(target).ok_or_else(|| {
-                Error::new(Status::InvalidArg, format!("unknown browser target `{target}`"))
+            Some(target) => BrowserTarget::parse(target).map_err(|error| {
+                Error::new(
+                    Status::InvalidArg,
+                    format!("unknown browser target `{}`", error.input()),
+                )
             })?,
             None => {
                 config.as_ref().map(ConfigFile::browser_target).unwrap_or(BrowserTarget::Modern)
@@ -169,7 +172,7 @@ impl Compiler {
 
     /// Inserts or replaces one source unit.
     #[napi(
-        ts_args_type = "id: string, content: string, path?: string | null, candidates?: JsCandidate[] | null"
+        ts_args_type = "id: string, content: string, path?: string | undefined | null, candidates?: Array<JsCandidate> | undefined | null"
     )]
     pub fn update_source(
         &mut self,

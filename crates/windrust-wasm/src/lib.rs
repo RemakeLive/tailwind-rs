@@ -353,7 +353,7 @@ fn build_compiler(
     let config = config_source.map(parse_config_source).transpose()?;
     let target = match browser_target {
         Some(target) => BrowserTarget::parse(target)
-            .ok_or_else(|| format!("unknown browser target `{target}`"))?,
+            .map_err(|error| format!("unknown browser target `{}`", error.input()))?,
         None => config.as_ref().map(ConfigFile::browser_target).unwrap_or(BrowserTarget::Modern),
     };
     let mode = pretty.map_or_else(
