@@ -75,7 +75,7 @@ jobs:
       - name: Run Clippy
         run: forge clippy --locked --no-store --workspace --all-targets --all-features -- -D warnings
       - name: Run workspace tests
-        run: forge test --locked --no-store --workspace --all-features
+        run: forge test --locked --no-store --workspace --all-features --no-fail-fast
       - name: Measure compiler and merge benchmarks
         id: benchmark
         timeout-minutes: 12
@@ -196,7 +196,7 @@ jobs:
           cargo --version
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      - run: cargo test --locked --workspace --all-features
+      - run: cargo test --locked --workspace --all-features --no-fail-fast
 
   javascript:
     name: JavaScript adapters

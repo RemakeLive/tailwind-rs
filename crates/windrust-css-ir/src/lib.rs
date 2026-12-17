@@ -1082,9 +1082,13 @@ fn supports_features(
         return;
     }
     while let Ok(token) = parser.next() {
-        if matches!(token, Token::ParenthesisBlock) {
+        // An arbitrary variant can spell `not(...)` without whitespace, which
+        // CSS tokenization reports as a function rather than an identifier.
+        let negated_block =
+            matches!(token, Token::Function(name) if name.eq_ignore_ascii_case("not"));
+        if negated_block || matches!(token, Token::ParenthesisBlock) {
             let _ = parser.parse_nested_block(|nested| {
-                supports_features(nested, depth + 1, positive, features);
+                supports_features(nested, depth + 1, positive != negated_block, features);
                 Ok::<_, cssparser::ParseError<'_, ()>>(())
             });
         } else if positive && matches!(token, Token::Function(_)) {
