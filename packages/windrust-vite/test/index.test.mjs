@@ -580,3 +580,77 @@ test("builds once per source revision and reports aggregate diagnostics at the C
     console.warn = originalWarn;
   }
 });
+
+for (const loadVirtualCss of [false, true]) {
+  test(`reports production source errors at build end with ${loadVirtualCss ? "an early" : "no"} virtual CSS load`, async () => {
+    const { plugin, context, warnings, builds } = diagnosticPlugin("build");
+    await plugin.transform.call(context, "<div />", "src/entry.tsx");
+    if (loadVirtualCss) {
+      const cssId = plugin.resolveId("virtual:windrust.css");
+      const originalWarn = console.warn;
+      console.warn = context.warn;
+      try {
+        assert.equal(plugin.load(cssId), "");
+      } finally {
+        console.warn = originalWarn;
+      }
+    }
+    await plugin.transform.call(context, "<div />", "src/late.tsx");
+
+    assert.equal(builds(), loadVirtualCss ? 1 : 0);
+    assert.throws(() => plugin.buildEnd.call(context), /src\/late\.tsx: invalid candidate/);
+    assert.equal(builds(), loadVirtualCss ? 2 : 1);
+    assert.deepEqual(warnings, ["src/entry.tsx: candidate warning [w.fixture]"]);
+  });
+}
+
+test("reports development source errors and reuses diagnostics when a transform retries", async () => {
+  const { plugin, context, warnings, builds } = diagnosticPlugin("serve");
+  await plugin.transform.call(context, "<div />", "src/entry.tsx");
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(
+      plugin.transform.call(context, "<div />", "src/late.tsx"),
+      /src\/late\.tsx: invalid candidate/
+    );
+  }
+  assert.equal(builds(), 2);
+  assert.deepEqual(warnings, ["src/entry.tsx: candidate warning [w.fixture]"]);
+});
+
+function diagnosticPlugin(command) {
+  let builds = 0;
+  const warnings = [];
+  const diagnostics = [{ severity: "warning", code: "w.fixture", message: "candidate warning", source: "src/entry.tsx" }];
+  class DiagnosticCompiler {
+    updateSource(id) {
+      if (id === "src/late.tsx") {
+        diagnostics.push({ severity: "error", code: "e.fixture", message: "invalid candidate", source: id });
+      }
+    }
+    build() {
+      builds++;
+      return {
+        css: "",
+        diagnostics,
+        stats: {
+          sourcesScanned: 0,
+          bytesScanned: 0,
+          candidatesFound: 0,
+          uniqueCandidates: 0,
+          candidatesParsed: 0,
+          cacheHits: 0,
+          rulesGenerated: 0,
+          rulesRemoved: 0
+        }
+      };
+    }
+  }
+  const plugin = windrust({ native: DiagnosticCompiler });
+  plugin.configResolved({ root: ".", publicDir: false, build: { outDir: "dist" }, command });
+  const context = {
+    warn: (message) => warnings.push(message),
+    error: (message) => { throw new Error(message); }
+  };
+  return { plugin, context, warnings, builds: () => builds };
+}

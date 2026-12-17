@@ -59,8 +59,14 @@ export interface ViteTransformResult {
 export interface WindRustVitePlugin {
   readonly name: "windrust";
   readonly enforce: "pre";
-  configResolved(config: { root: string; publicDir: string | false; build: { outDir: string } }): void;
+  configResolved(config: {
+    root: string;
+    publicDir: string | false;
+    build: { outDir: string };
+    command?: "build" | "serve";
+  }): void;
   buildStart(this: { addWatchFile(file: string): void }): Promise<void>;
+  buildEnd(this: VitePluginContext, error?: Error): void;
   resolveId(id: string): string | undefined;
   load(id: string): string | undefined;
   transform(this: VitePluginContext, code: string, id: string): Promise<ViteTransformResult | null>;
@@ -82,6 +88,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
   const include = options.include ?? [/\.(?:html?|astro|(?:m|c)?jsx?|(?:m|c)?tsx?|vue|svelte)$/i];
 
   let root = "";
+  let serving = false;
   let excludedDirectories = new Set<string>();
   let vueSources = new Set<string>();
 
@@ -97,7 +104,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
 
   const sourceContents = new Map<string, string>();
   let cachedBuild: BuildResult | undefined;
-  let reportedWarnings: BuildResult | undefined;
+  let reportedWarnings = new Set<string>();
 
   const updateSource = (id: string, source: string): void => {
     if (sourceContents.get(id) === source) {
@@ -118,9 +125,9 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
   const buildCss = (logger?: { warn(message: string): void; error(message: string): void }): string => {
     const result = cachedBuild ??= compiler.build();
     const { errors, warnings } = formatDiagnostics(result.diagnostics);
-    if (reportedWarnings !== result) {
-      reportedWarnings = result;
-      for (const warning of warnings) {
+    const currentWarnings = new Set(warnings);
+    for (const warning of currentWarnings) {
+      if (!reportedWarnings.has(warning)) {
         if (logger) {
           logger.warn(warning);
         } else {
@@ -128,6 +135,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
         }
       }
     }
+    reportedWarnings = currentWarnings;
     if (errors.length > 0) {
       const message = errors.join("\n");
       logger?.error(message);
@@ -141,6 +149,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
     enforce: "pre",
     configResolved(config): void {
       root = config.root;
+      serving = config.command === "serve";
       excludedDirectories = new Set([resolve(root, config.build.outDir)]);
       if (config.publicDir) {
         excludedDirectories.add(resolve(root, config.publicDir));
@@ -165,6 +174,12 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
         }
       }
       vueSources = nextVueSources;
+    },
+    buildEnd(this: VitePluginContext, error?: Error): void {
+      // Production can batch source diagnostics until the module graph is complete.
+      if (!serving && !error && sourceContents.size > 0) {
+        buildCss(this);
+      }
     },
     resolveId(id: string): string | undefined {
       if (id === virtualModuleId || (options.virtualModuleId === undefined && id === "virtual:utilitycss.css")) {
@@ -194,6 +209,9 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
       // Vue submodules contain compiled JavaScript and share the SFC's normalized ID.
       if (shouldInclude(normalizedId) && !(/\.vue$/i.test(normalizedId) && /[?#]/.test(id))) {
         updateSource(normalizedId, code);
+        if (serving) {
+          buildCss(this);
+        }
       }
       return null;
     },
