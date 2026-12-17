@@ -195,16 +195,28 @@ impl WasmCompiler {
         if !candidates.is_array() {
             return Err(js_error("candidate list must be an array"));
         }
-        let count = candidates.unchecked_ref::<js_sys::Array>().length() as usize;
-        if count > MAX_ADAPTER_CANDIDATES {
+        let candidates: &js_sys::Array = candidates.unchecked_ref();
+        if candidates.length() as usize > MAX_ADAPTER_CANDIDATES {
             return Err(js_error(format_args!(
                 "source update exceeds {MAX_ADAPTER_CANDIDATES} candidates"
             )));
         }
-        let inputs = serde_wasm_bindgen::from_value::<Vec<WasmCandidateInput>>(candidates)
-            .map_err(|error| js_error(format_args!("invalid candidate list: {error}")))?
-            .into_iter()
-            .map(|candidate| {
+        let inputs = candidates
+            .iter()
+            .map(|value| {
+                if !value.is_object() || value.is_array() {
+                    return Err("each candidate must be an object".to_owned());
+                }
+                // serde-wasm-bindgen reads known struct fields directly, so unknown keys
+                // must be checked on the object before deserializing it.
+                let object: &js_sys::Object = value.unchecked_ref();
+                for key in js_sys::Object::keys(object).iter().filter_map(|key| key.as_string()) {
+                    if !matches!(key.as_str(), "raw" | "start" | "end" | "extractionMode") {
+                        return Err(format!("unknown field `{key}` in candidate"));
+                    }
+                }
+                let candidate: WasmCandidateInput = serde_wasm_bindgen::from_value(value)
+                    .map_err(|error| format!("invalid candidate: {error}"))?;
                 let span = Span::new(candidate.start, candidate.end)
                     .ok_or_else(|| "candidate start must not exceed candidate end".to_owned())?;
                 let input = CandidateInput::new(candidate.raw, span);

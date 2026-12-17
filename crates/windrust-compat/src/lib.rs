@@ -106,7 +106,6 @@ pub fn parse_fixtures_json(input: &str) -> Result<Vec<CompatibilityFixture>, ser
 }
 
 /// Runs portable compatibility fixtures against one compiler configuration.
-#[must_use]
 pub fn run_fixtures(
     compiler: &windrust_compiler::Compiler,
     fixtures: &[CompatibilityFixture],
