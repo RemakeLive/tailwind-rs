@@ -2248,14 +2248,8 @@ fn serialize_node(
     match node {
         Node::Statement(raw) => canonical_statement(raw, mode, indent),
         Node::Block { prelude, body, generated } => {
-            let keyframes = prelude.trim_start().starts_with('@')
-                && prelude
-                    .trim_start()
-                    .trim_start_matches('@')
-                    .to_ascii_lowercase()
-                    .replace("-webkit-", "")
-                    .starts_with("keyframes");
             let at_rule = prelude.trim_start().starts_with('@');
+            let keyframes = at_rule && is_keyframes_at_rule(prelude.trim_start());
             if keyframes {
                 context.keyframes_depth += 1;
             }
@@ -2523,6 +2517,23 @@ mod tests {
             StylesheetInput::new(SourceId::new("styles.css"), ".button { color: red; }"),
         );
         assert!(output.css().contains("[data-plugin-scope=\"a\"] .button"), "{}", output.css());
+    }
+
+    #[test]
+    fn scoping_preserves_authored_keyframe_offsets_for_all_supported_prefixes() {
+        for name in ["keyframes", "-webkit-keyframes", "-moz-keyframes", "-MOZ-Keyframes"] {
+            let mut compiler = Compiler::new(CompilerConfig::new().with_scope(".host"));
+            let css = format!(
+                "@{name} fade {{ 0% {{ opacity: 0; }} to {{ opacity: 1; }} }} .item {{ color: red; }}"
+            );
+            let output = transform_stylesheet(
+                &mut compiler,
+                StylesheetInput::new(SourceId::new("styles.css"), css),
+            );
+            assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+            assert!(output.css().contains(".host .item"), "{}", output.css());
+            assert_eq!(output.css().matches(".host").count(), 1, "{}", output.css());
+        }
     }
 
     #[test]
