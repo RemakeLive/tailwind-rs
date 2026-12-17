@@ -3,13 +3,13 @@
 ## Purpose and versioning
 
 Utility class names are a versioned language, not opaque strings. The native implementation is
-grammar version `2`; its normative production list is in [`CLASS_DSL.ebnf`](./CLASS_DSL.ebnf), and
+grammar version `2`; its normative production list is in [`CLASS_DSL.ebnf`](https://github.com/RemakeLive/windrust/blob/main/docs/CLASS_DSL.ebnf), and
 the exported `windrust-syntax::GRAMMAR_VERSION` constant is the machine-readable value.
 Compatibility profiles MAY accept additional spellings, but native semantics MUST remain explicit.
 
 ## Candidate structure
 
-```ebnf
+```text
 candidate       = [important], variant_chain, utility, [important] ;
 variant_chain   = { variant, ":" } ;
 variant         = variant_name, ["-", value], [variant_modifier]

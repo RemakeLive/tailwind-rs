@@ -28,7 +28,7 @@ crates/
   windrust-bench/
 ```
 
-The tree lists every member of the [Cargo workspace](../Cargo.toml).
+The tree lists every member of the [Cargo workspace](https://github.com/RemakeLive/windrust/blob/main/Cargo.toml).
 
 ## Responsibilities
 

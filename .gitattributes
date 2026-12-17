@@ -2,3 +2,4 @@
 # LF in Windows checkouts too so native builds do not produce line-ending-only diffs.
 packages/windrust-napi/index.js text eol=lf
 packages/windrust-napi/index.d.ts text eol=lf
+docs/REFERENCE.md text eol=lf

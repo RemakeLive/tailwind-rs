@@ -1,5 +1,9 @@
 # Runtime and Build Tool Adapters
 
+This page describes integration requirements and proposed adapter behavior.
+For working examples, see [Node.js](./NODE.md), [Vite](./VITE.md), [Bun](./BUN.md)
+and [WebAssembly](./WASM.md). Consult the [JavaScript API](./JS_API.md) for shipped signatures.
+
 ## Principle
 
 Adapters integrate host lifecycle APIs with the compiler.
@@ -93,7 +97,7 @@ The default virtual specifier is `windrust`; callers MAY override it with `speci
 exports the configurable `windrust()` factory and a zero-options plugin object as its default
 export, which lets Bun load it directly from `bunfig.toml`.
 
-The repository example in [`examples/bun`](../examples/bun/) uses Preact for its browser UI. Preact
+The repository example in [`examples/bun`](https://github.com/RemakeLive/windrust/tree/main/examples/bun/) uses Preact for its browser UI. Preact
 is an application dependency, not part of the Bun adapter: `@windrust/node` remains the generic
 compiler lifecycle API, while `@windrust/bun` supplies Bun bundler/fullstack/HMR hooks. The
 example demonstrates authored `@apply` CSS alongside generated utility CSS.

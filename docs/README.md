@@ -1,14 +1,22 @@
 # WindRust documentation
 
+[Open the documentation site](https://remakelive.github.io/windrust/) or [run it locally](./DOCUMENTATION.md).
+
 ## Start here
 
 | I want to | Guide |
 | --- | --- |
+| Try classes in a browser | [Playground](https://remakelive.github.io/windrust/PLAYGROUND.html) and [generated reference](./REFERENCE.md) |
+| Learn the syntax | [Utilities](./UTILITIES.md), [variants](./VARIANTS.md) and [recipes](./RECIPES.md) |
+| Understand missing CSS | [Source extraction](./EXTRACTION.md) and [troubleshooting](./TROUBLESHOOTING.md) |
+| Look up commands and flags | [CLI](./CLI.md) |
+| Integrate a tool or editor | [JavaScript API](./JS_API.md) and [protocol and editor tools](./PROTOCOL.md) |
+| Embed the compiler | [Rust](./RUST.md), [Node.js](./NODE.md) and [WebAssembly](./WASM.md) |
 | Compile a source file or watch a directory | [CLI quickstart](./GETTING_STARTED.md) |
 | Build the Node or Bun bindings locally | [JavaScript setup](./JAVASCRIPT_SETUP.md) |
 | Generate Vue utility CSS in Vite | [Vite integration](./VITE.md) |
 | Upgrade from v0.1.0 | [WindRust migration](./MIGRATION_WINDRUST.md) |
-| Run the component gallery | [Bun and Preact example](../examples/bun/README.md) |
+| Bundle HTML or run the gallery | [Bun](./BUN.md) and [Bun and Preact example](https://github.com/RemakeLive/windrust/blob/main/examples/bun/README.md) |
 | Validate or release a change | [Test matrix](./PRODUCTION_TEST_MATRIX.md) and [release guide](./RELEASE.md) |
 
 Start with a runnable guide, then use the reference sections to look up compiler behavior or
@@ -16,10 +24,10 @@ contribution requirements.
 
 ## Repository guidance
 
-- [`README.md`](../README.md) — project overview and quickstart.
-- [`AGENTS.md`](../AGENTS.md) — repository rules for contributors and coding agents.
-- [`LLMS.md`](../LLMS.md) — instructions and priorities for autonomous coding agents.
-- [`MANIFEST.json`](../MANIFEST.json) — machine-readable inventory of git-tracked repository files (see its `manifest_scope`; freshness is enforced by `scripts/repo-consistency.test.mjs`).
+- [`README.md`](https://github.com/RemakeLive/windrust/blob/main/README.md) — project overview and quickstart.
+- [`AGENTS.md`](https://github.com/RemakeLive/windrust/blob/main/AGENTS.md) — repository rules for contributors and coding agents.
+- [`LLMS.md`](https://github.com/RemakeLive/windrust/blob/main/LLMS.md) — instructions and priorities for autonomous coding agents.
+- [`MANIFEST.json`](https://github.com/RemakeLive/windrust/blob/main/MANIFEST.json) — machine-readable inventory of git-tracked repository files (see its `manifest_scope`; freshness is enforced by `scripts/repo-consistency.test.mjs`).
 
 ## Compiler reference
 
@@ -27,7 +35,7 @@ contribution requirements.
 - [`SPECS.md`](./SPECS.md) — functional and non-functional requirements.
 - [`ARCHITECTURE.md`](./ARCHITECTURE.md) — layers and responsibilities.
 - [`CLASS_DSL_SPEC.md`](./CLASS_DSL_SPEC.md) — candidate grammar and parsing rules.
-- [`CLASS_DSL.ebnf`](./CLASS_DSL.ebnf) — normative versioned grammar productions.
+- [`CLASS_DSL.ebnf`](https://github.com/RemakeLive/windrust/blob/main/docs/CLASS_DSL.ebnf) — normative versioned grammar productions.
 - [`COMPILER_PIPELINE.md`](./COMPILER_PIPELINE.md) — scan-to-CSS pipeline.
 - [`CONFIGURATION.md`](./CONFIGURATION.md) — configuration, merging, and validation.
 - [`CAPABILITIES.md`](./CAPABILITIES.md) — generated manifests and LLM/IDE metadata.

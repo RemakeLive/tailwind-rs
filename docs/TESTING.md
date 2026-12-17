@@ -9,7 +9,7 @@ conformance cases and property tests, including those in the stylesheet crate.
 CI checks the same workspace on two independent compiler paths. The minimum supported
 Rust job pins 1.88.0 and runs Cargo directly. The Forge job pins its host toolchain and
 verifies the downloaded backend archive against the per-platform SHA-256 values in
-[the setup action](../.github/actions/forge/action.yml) before extracting it.
+[the setup action](https://github.com/RemakeLive/windrust/blob/main/.github/actions/forge/action.yml) before extracting it.
 The action selects the binary from the [Forge v0.2.2 release](https://github.com/0xtlt/forge/releases/tag/v0.2.2).
 Review the upstream source and archive checksums together on upgrades. The checksum
 establishes the artifact identity. It cannot establish what code the upstream built.

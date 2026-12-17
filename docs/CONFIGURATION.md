@@ -1,33 +1,43 @@
-# Configuration Specification
+# Configure a project
 
-## Goals
+Pass a CSS or JSON file to the [CLI](./CLI.md) with `--config`. Use CSS to add design tokens
+and simple rules. Choose JSON to select a preset or browser target and define typed utilities.
+Keep the configuration file separate from the authored stylesheet you pass to `--stylesheet`.
 
-Configuration should be:
+## Change a color and a spacing step
 
-- deterministic,
-- runtime-independent,
-- cacheable,
-- serializable where practical,
-- usable from CSS-first workflows,
-- extensible without arbitrary code execution in core.
+Save this as `brand.css`.
 
-## Configuration layers
+```css
+@theme {
+  --color-brand-500: #ca4218;
+  --spacing-4: 1.125rem;
+}
+```
 
-Suggested precedence:
+Create `index.html` with `<main class="p-4 bg-brand-500"></main>` and run the build.
 
-1. built-in defaults,
-2. preset(s),
-3. project configuration,
-4. inline compiler options,
-5. command-specific overrides.
+```sh
+windrust build --config brand.css --pretty index.html
+```
 
-Later layers override earlier layers according to field-specific rules.
+The compiler uses your values for the padding and background color.
+
+```css
+.p-4 {
+  padding: 1.125rem;
+}
+.bg-brand-500 {
+  background-color: #ca4218;
+}
+```
+
+Use `windrust explain --config brand.css bg-brand-500` to inspect just the new utility.
+To explore the standard values, see the [default theme](./REFERENCE.md#theme-tokens).
 
 ## CSS-first configuration
 
-A CSS-based configuration format is attractive because it works across runtimes.
-
-Conceptual example:
+Override a color, a base unit and a breakpoint in the same block.
 
 ```css
 @theme {
@@ -37,7 +47,7 @@ Conceptual example:
 }
 ```
 
-The parser should lower this into a typed compiled theme. Numeric spacing values outside the
+The parser produces a typed theme. Numeric spacing values outside the
 explicit scale use `var(--spacing, fallback)`, so a project-defined `--spacing` still wins while the
 compiled fallback (`0.25rem` or the configured base token) keeps the declaration effective.
 `--text-<key>` configures font sizes, and `--font-weight-<key>` can override built-in font
@@ -95,9 +105,7 @@ build, and watches newly discovered dependencies so repairing them can trigger a
 
 ## Structured configuration
 
-A serializable JSON/TOML configuration MAY also exist.
-
-Example:
+Save the following as `windrust.json` and use `--config windrust.json` with your build command.
 
 ```json
 {
@@ -156,7 +164,7 @@ without evaluating host code.
 generated CSS deterministic and reports unsupported modern features as structured warnings. The
 target participates in configuration fingerprints so changing browser policy invalidates cached
 semantic results. `safari-15` pins Safari 15.0 (September 2021) as the 15.x series floor; see
-`COMPATIBILITY.md` for the per-feature support table.
+[browser support](./COMPATIBILITY.md#browser-support) for the per-feature support table.
 
 JSON and CSS configuration inputs MUST be at most 1 MiB and contain at most 16,384 authored
 entries. The entry limit includes theme tokens, utility definitions, declarations within utilities,
@@ -166,13 +174,17 @@ The CLI `watch` command watches the file supplied through `--config` and reloads
 without restarting. If a changed configuration is invalid, the watcher reports the diagnostic and
 retains the last valid configuration until the file is fixed.
 
-## JavaScript configuration
+## Design considerations
+
+The following sections describe design goals and potential extensions. For available options, use the CSS and JSON formats above.
+
+### JavaScript configuration
 
 Core MUST NOT require executing JavaScript.
 
 A Node adapter may offer an optional JS configuration bridge later, but it must resolve JS objects into a plain serialized config before entering core.
 
-## Compiled config
+### Compiled config
 
 Hot paths should use immutable compiled config.
 
@@ -188,13 +200,13 @@ pub struct CompiledConfig {
 }
 ```
 
-## Fingerprinting
+### Fingerprinting
 
 The fingerprint should change when semantic output can change.
 
 It should not depend on unstable memory addresses or unordered serialization.
 
-## Validation
+### Validation
 
 Configuration errors should be detected before compiling many candidates.
 
@@ -206,7 +218,7 @@ Examples:
 - conflicting registry entry,
 - unsupported feature combination.
 
-## Extension policy
+### Extension policy
 
 Extension points should prefer declarative descriptions.
 
