@@ -6493,6 +6493,8 @@ fn static_theme_value(raw: &str, property: &str, fallback: &str, theme: &Theme) 
         raw.strip_prefix("text-").and_then(|key| theme.token("font-size", key))
     } else if property == "font-family" {
         raw.strip_prefix("font-").and_then(|key| theme.token("font-family", key))
+    } else if property == "font-weight" {
+        raw.strip_prefix("font-").and_then(|key| theme.token("font-weight", key))
     } else if property == "line-height" {
         raw.strip_prefix("leading-").and_then(|key| theme.token("line-height", key))
     } else if property == "box-shadow" {
@@ -6507,7 +6509,8 @@ fn static_theme_value(raw: &str, property: &str, fallback: &str, theme: &Theme) 
 
 fn drop_shadow_function_value(value: &str) -> String {
     let value = value.trim();
-    if value.is_empty() {
+    if value.is_empty() || value.eq_ignore_ascii_case("none") {
+        // A blank custom property removes this function without dropping the other filters.
         return " ".to_owned();
     }
     if value.get(..12).is_some_and(|prefix| prefix.eq_ignore_ascii_case("drop-shadow(")) {
@@ -7803,6 +7806,16 @@ mod tests {
     fn preserves_non_ascii_identifier_characters() {
         assert_eq!(escape_class_selector("café"), ".café");
         assert_eq!(escape_class_selector("日本語"), ".日本語");
+    }
+
+    #[test]
+    fn configured_font_weight_overrides_the_built_in_font_class() {
+        let theme = Theme::builder().token("font-weight", "bold", "650").build();
+        let registry = UtilityRegistry::default();
+        let resolved = resolve(&parse("font-bold").expect("valid font utility"), &theme, &registry)
+            .expect("font weight resolves");
+        assert_eq!(resolved.declarations()[0].property(), "font-weight");
+        assert_eq!(resolved.declarations()[0].value(), "650");
     }
 
     #[test]

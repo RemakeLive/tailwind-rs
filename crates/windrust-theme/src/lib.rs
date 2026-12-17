@@ -38,25 +38,22 @@ pub struct ThemeToken {
     pub value: String,
 }
 
-/// A theme token that cannot be safely embedded in generated CSS.
+/// A blank or unsafe theme token.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ThemeValidationError {
     namespace: String,
     key: String,
+    reason: &'static str,
 }
 
 impl ThemeValidationError {
-    fn new(namespace: impl Into<String>, key: impl Into<String>) -> Self {
-        Self { namespace: namespace.into(), key: key.into() }
-    }
-
-    /// Returns the token namespace containing the unsafe value.
+    /// Returns the namespace of the invalid token.
     #[must_use]
     pub fn namespace(&self) -> &str {
         &self.namespace
     }
 
-    /// Returns the token key containing the unsafe value.
+    /// Returns the key of the invalid token.
     #[must_use]
     pub fn key(&self) -> &str {
         &self.key
@@ -65,11 +62,7 @@ impl ThemeValidationError {
 
 impl fmt::Display for ThemeValidationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "theme token `{}:{}` contains an unsafe CSS fragment",
-            self.namespace, self.key
-        )
+        write!(formatter, "theme token `{}:{}` {}", self.namespace, self.key, self.reason)
     }
 }
 
@@ -170,7 +163,8 @@ impl Theme {
         }
     }
 
-    /// Returns every token with its namespace, sorted by namespace and key.
+    /// Returns tokens in built-in namespace order, then custom namespaces in
+    /// lexical order. Keys within each namespace are sorted lexically.
     #[must_use]
     pub fn tokens(&self) -> Vec<ThemeToken> {
         let mut tokens = Vec::new();
@@ -208,16 +202,30 @@ impl Theme {
         tokens
     }
 
-    /// Validates every configured value against the compiler's structural CSS safety policy.
+    /// Rejects blank token namespaces, keys and values and validates values
+    /// against the compiler's structural CSS safety policy.
     ///
     /// This check is intentionally conservative. Theme values are untrusted configuration and
     /// are eventually embedded in declarations, selectors, or at-rule preludes. Individual
     /// semantic sinks still validate values as defense in depth.
     pub fn validate(&self) -> Result<(), ThemeValidationError> {
         for token in self.tokens() {
-            if unsafe_css_fragment(&token.value) {
-                return Err(ThemeValidationError::new(token.namespace, token.key));
-            }
+            let reason = if token.namespace.trim().is_empty() {
+                "has a blank namespace"
+            } else if token.key.trim().is_empty() {
+                "has a blank key"
+            } else if token.value.trim().is_empty() {
+                "has a blank value"
+            } else if unsafe_css_fragment(&token.value) {
+                "contains an unsafe CSS fragment"
+            } else {
+                continue;
+            };
+            return Err(ThemeValidationError {
+                namespace: token.namespace,
+                key: token.key,
+                reason,
+            });
         }
         Ok(())
     }
@@ -505,7 +513,7 @@ impl ThemeBuilder {
             ("lg", "0 10px 8px rgb(0 0 0 / 0.04)"),
             ("xl", "0 20px 13px rgb(0 0 0 / 0.03)"),
             ("2xl", "0 25px 25px rgb(0 0 0 / 0.15)"),
-            ("none", ""),
+            ("none", "none"),
         ] {
             builder = builder.token("drop-shadow", key, value);
         }
@@ -654,7 +662,7 @@ impl ThemeBuilder {
         self
     }
 
-    /// Inserts or replaces a token in a custom namespace.
+    /// Inserts or replaces a token in a named namespace, including built-in aliases.
     #[must_use]
     pub fn token(
         mut self,
@@ -662,7 +670,25 @@ impl ThemeBuilder {
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> Self {
-        self.custom.entry(namespace.into()).or_default().insert(key.into(), value.into());
+        let namespace = namespace.into();
+        let tokens = match namespace.as_str() {
+            "color" | "colors" => &mut self.colors,
+            "spacing" => &mut self.spacing,
+            "breakpoint" | "breakpoints" => &mut self.breakpoints,
+            "radius" | "radii" => &mut self.radii,
+            "width" | "widths" => &mut self.widths,
+            "height" | "heights" => &mut self.heights,
+            "font" | "font-family" => &mut self.font_families,
+            "font-size" => &mut self.font_sizes,
+            "line-height" => &mut self.line_heights,
+            "letter-spacing" => &mut self.letter_spacings,
+            "shadow" | "shadows" => &mut self.shadows,
+            "duration" | "durations" => &mut self.durations,
+            "ease" | "easings" => &mut self.easings,
+            "z" | "z-index" => &mut self.z_indices,
+            _ => self.custom.entry(namespace).or_default(),
+        };
+        tokens.insert(key.into(), value.into());
         self
     }
 
@@ -758,6 +784,34 @@ mod tests {
         assert_eq!(theme.color("red-500"), None);
         assert_eq!(theme.spacing("4"), None);
         assert_eq!(theme.breakpoint("md"), None);
+    }
+
+    #[test]
+    fn token_listing_preserves_built_in_namespace_order_and_sorts_custom_entries() {
+        let theme = super::ThemeBuilder::empty()
+            .token("z-custom", "a", "1")
+            .token("a-custom", "z", "2")
+            .token("a-custom", "a", "3")
+            .breakpoint("sm", "640px")
+            .spacing("2", "0.5rem")
+            .color("indigo", "blue")
+            .build();
+        let tokens = theme.tokens();
+        let keys = tokens
+            .iter()
+            .map(|token| (token.namespace.as_str(), token.key.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            [
+                ("color", "indigo"),
+                ("spacing", "2"),
+                ("breakpoint", "sm"),
+                ("a-custom", "a"),
+                ("a-custom", "z"),
+                ("z-custom", "a"),
+            ]
+        );
     }
 
     #[test]

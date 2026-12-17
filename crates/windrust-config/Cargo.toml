@@ -17,5 +17,8 @@ windrust-utilities = { version = "0.1.0", path = "../windrust-utilities" }
 windrust-variants = { version = "0.1.0", path = "../windrust-variants" }
 windrust-theme = { version = "0.1.0", path = "../windrust-theme" }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
 [lints]
 workspace = true

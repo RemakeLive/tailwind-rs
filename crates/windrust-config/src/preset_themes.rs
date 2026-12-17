@@ -796,7 +796,7 @@ const V3_DROP_SHADOWS: &[(&str, &str)] = &[
     ("lg", "0 10px 8px rgb(0 0 0 / 0.04), 0 4px 3px rgb(0 0 0 / 0.1)"),
     ("xl", "0 20px 13px rgb(0 0 0 / 0.03), 0 8px 5px rgb(0 0 0 / 0.08)"),
     ("2xl", "0 25px 25px rgb(0 0 0 / 0.15)"),
-    ("none", ""),
+    ("none", "none"),
 ];
 
 const V4_DROP_SHADOWS: &[(&str, &str)] = &[
@@ -807,7 +807,7 @@ const V4_DROP_SHADOWS: &[(&str, &str)] = &[
     ("lg", "0 4px 4px rgb(0 0 0 / 0.15)"),
     ("xl", "0 9px 7px rgb(0 0 0 / 0.1)"),
     ("2xl", "0 25px 25px rgb(0 0 0 / 0.15)"),
-    ("none", ""),
+    ("none", "none"),
 ];
 
 const V4_INSET_SHADOWS: &[(&str, &str)] = &[

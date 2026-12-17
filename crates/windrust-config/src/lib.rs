@@ -172,10 +172,11 @@ impl ConfigFile {
     /// Merges a declarative plugin configuration into this configuration.
     ///
     /// Plugin utilities and variants replace same-named entries. Only theme tokens explicitly
-    /// authored in the plugin are overlaid; the plugin's preset, output mode, and browser target
-    /// are intentionally ignored so a plugin cannot silently change project-wide policy.
+    /// authored in the plugin or its extensions are overlaid. The receiving configuration
+    /// retains its own preset, output mode, and browser target.
     pub fn extend_with_plugin(&mut self, plugin: &Self) {
         self.theme = merge_theme(&self.theme, &plugin.theme_overlay);
+        self.theme_overlay = merge_theme(&self.theme_overlay, &plugin.theme_overlay);
         for (name, definition) in plugin.utilities.definitions() {
             self.utilities.register(name, definition.clone());
         }
@@ -393,7 +394,7 @@ pub fn parse_css(input: &str) -> Result<ConfigFile, ConfigError> {
     validate_css_surface(&input)?;
     let mut builder = Theme::builder();
     let mut overlay = ThemeBuilder::empty();
-    for block in named_blocks(&input, "theme")? {
+    for (_, block) in named_named_blocks(&input, "theme")? {
         for (property, value) in css_declarations(block)? {
             let Some(property) = property.strip_prefix("--") else {
                 return Err(ConfigError::InvalidCss(
@@ -401,8 +402,8 @@ pub fn parse_css(input: &str) -> Result<ConfigFile, ConfigError> {
                 ));
             };
             let (namespace, key) = theme_variable(property);
-            builder = set_theme_token(builder, &namespace, &key, &value);
-            overlay = set_theme_token(overlay, &namespace, &key, &value);
+            builder = builder.token(namespace.clone(), key.clone(), value.clone());
+            overlay = overlay.token(namespace, key, value);
         }
     }
 
@@ -467,21 +468,32 @@ pub fn parse_css(input: &str) -> Result<ConfigFile, ConfigError> {
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 fn read_config_file(path: &Path) -> Result<String, ConfigError> {
-    let file = fs::File::open(path).map_err(|error| ConfigError::Io {
+    let io_error = |error: std::io::Error| ConfigError::Io {
         path: path.display().to_string(),
         message: error.to_string(),
-    })?;
-    let metadata = file.metadata().map_err(|error| ConfigError::Io {
-        path: path.display().to_string(),
-        message: error.to_string(),
-    })?;
-    if !metadata.is_file() {
-        return Err(ConfigError::NotRegularFile { path: path.display().to_string() });
+    };
+    let not_regular = || ConfigError::NotRegularFile { path: path.display().to_string() };
+    if !fs::metadata(path).map_err(io_error)?.is_file() {
+        return Err(not_regular());
+    }
+    // On Unix a path can be swapped for a FIFO between the metadata check
+    // and open. Open non-blocking and validate the opened file itself too.
+    #[cfg(unix)]
+    let file = fs::File::from(
+        rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|error| io_error(error.into()))?,
+    );
+    #[cfg(not(unix))]
+    let file = fs::File::open(path).map_err(io_error)?;
+    if !file.metadata().map_err(io_error)?.is_file() {
+        return Err(not_regular());
     }
     let mut input = String::new();
-    file.take(MAX_CONFIG_BYTES.saturating_add(1)).read_to_string(&mut input).map_err(|error| {
-        ConfigError::Io { path: path.display().to_string(), message: error.to_string() }
-    })?;
+    file.take(MAX_CONFIG_BYTES.saturating_add(1)).read_to_string(&mut input).map_err(io_error)?;
     if u64::try_from(input.len()).unwrap_or(u64::MAX) > MAX_CONFIG_BYTES {
         return Err(ConfigError::TooLarge {
             path: path.display().to_string(),
@@ -515,35 +527,16 @@ pub fn load(path: impl AsRef<Path>) -> Result<ConfigFile, ConfigError> {
 fn merge_theme(base: &Theme, overlay: &Theme) -> Theme {
     let mut builder = ThemeBuilder::empty();
     for token in base.tokens().into_iter().chain(overlay.tokens()) {
-        builder = set_theme_token(builder, &token.namespace, &token.key, &token.value);
+        builder = builder.token(token.namespace, token.key, token.value);
     }
     builder.build()
-}
-
-fn set_theme_token(builder: ThemeBuilder, namespace: &str, key: &str, value: &str) -> ThemeBuilder {
-    match namespace {
-        "color" => builder.color(key, value),
-        "spacing" => builder.spacing(key, value),
-        "breakpoint" => builder.breakpoint(key, value),
-        "radius" => builder.radius(key, value),
-        "width" => builder.width(key, value),
-        "height" => builder.height(key, value),
-        "font-family" => builder.font_family(key, value),
-        "font-size" => builder.font_size(key, value),
-        "line-height" => builder.line_height(key, value),
-        "letter-spacing" => builder.letter_spacing(key, value),
-        "shadow" => builder.shadow(key, value),
-        "duration" => builder.duration(key, value),
-        "ease" => builder.ease(key, value),
-        "z-index" => builder.z_index(key, value),
-        _ => builder.token(namespace, key, value),
-    }
 }
 
 fn theme_variable(variable: &str) -> (String, String) {
     let prefixes = [
         ("font-family-", "font-family"),
         ("font-size-", "font-size"),
+        ("font-weight-", "font-weight"),
         ("line-height-", "line-height"),
         ("letter-spacing-", "letter-spacing"),
         ("breakpoint-", "breakpoint"),
@@ -558,6 +551,7 @@ fn theme_variable(variable: &str) -> (String, String) {
         ("drop-shadow-", "drop-shadow"),
         ("inset-shadow-", "inset-shadow"),
         ("text-shadow-", "text-shadow"),
+        ("text-", "font-size"),
         ("shadow-", "shadow"),
         ("ease-", "ease"),
         ("font-", "font-family"),
@@ -632,10 +626,6 @@ fn strip_css_comments(input: &str) -> Result<String, ConfigError> {
         return Err(ConfigError::InvalidCss("unterminated comment".to_owned()));
     }
     Ok(output)
-}
-
-fn named_blocks<'a>(input: &'a str, directive: &str) -> Result<Vec<&'a str>, ConfigError> {
-    Ok(named_named_blocks(input, directive)?.into_iter().map(|(_, block)| block).collect())
 }
 
 fn named_named_blocks<'a>(
@@ -797,6 +787,11 @@ fn validate_css_surface(input: &str) -> Result<(), ConfigError> {
             open += 1;
         }
         if bytes.get(open) != Some(&b'{') {
+            if name == "theme" && bytes.get(open).is_some() {
+                return Err(ConfigError::InvalidCss(
+                    "unsupported @theme modifier; expected @theme { ... }".to_owned(),
+                ));
+            }
             return Err(ConfigError::InvalidCss(format!("@{name} requires a block")));
         }
         cursor = balanced_block(input, open)?.saturating_add(1);
@@ -1186,11 +1181,14 @@ fn parse_namespace(value: &str) -> Option<ValueNamespace> {
         "line-height" => ValueNamespace::LineHeight,
         "letter-spacing" => ValueNamespace::LetterSpacing,
         "shadow" => ValueNamespace::Shadow,
+        "inset-shadow" => ValueNamespace::InsetShadow,
+        "text-shadow" => ValueNamespace::TextShadow,
         "duration" => ValueNamespace::Duration,
         "ease" => ValueNamespace::Ease,
         "z-index" => ValueNamespace::ZIndex,
         "number" => ValueNamespace::Number,
         "length" => ValueNamespace::Length,
+        "pixel-length" => ValueNamespace::PixelLength,
         "percentage" => ValueNamespace::Percentage,
         "integer" => ValueNamespace::Integer,
         "keyword" => ValueNamespace::Keyword,
@@ -1238,6 +1236,122 @@ mod tests {
     use windrust_css_ir::{BrowserTarget, CssSerializationMode};
 
     use super::{parse_json, CompatibilityPreset, ConfigError};
+
+    #[test]
+    fn custom_aliases_write_the_same_typed_theme_tokens_as_primary_fields() {
+        let config = parse_json(
+            r#"{"theme":{"colors":{"brand":"blue"},"custom":{"colors":{"brand":"red"},"font":{"brand":"Inter"}}}}"#,
+        )
+        .expect("theme aliases are valid");
+        assert_eq!(config.theme().color("brand"), Some("red"));
+        assert_eq!(config.theme().token("colors", "brand"), Some("red"));
+        assert_eq!(config.theme().font_family("brand"), Some("Inter"));
+        assert_eq!(config.theme().tokens().iter().filter(|token| token.key == "brand").count(), 2);
+
+        let mut combined = parse_json("{}").expect("base configuration is valid");
+        combined.extend_with_plugin(&config);
+        assert_eq!(combined.theme().color("brand"), config.theme().color("brand"));
+        assert_eq!(combined.theme().font_family("brand"), config.theme().font_family("brand"));
+    }
+
+    #[test]
+    fn css_theme_routes_font_weight_and_text_size_to_their_namespaces() {
+        let config = super::parse_css(
+            "@theme { --font-weight-bold: 650; --text-lg: 2rem; --text-shadow-lg: 0 1px 2px red; }",
+        )
+        .expect("theme configuration is valid");
+        assert_eq!(config.theme().token("font-weight", "bold"), Some("650"));
+        assert_eq!(config.theme().font_family("weight-bold"), None);
+        assert_eq!(config.theme().font_size("lg"), Some("2rem"));
+        assert_eq!(config.theme().token("text-shadow", "lg"), Some("0 1px 2px red"));
+    }
+
+    #[test]
+    fn functional_and_match_utilities_accept_shadow_and_pixel_length_namespaces() {
+        use windrust_utilities::ValueNamespace;
+
+        let config = parse_json(r#"
+            {"utilities":{
+                "frame": {"type":"functional","property":"box-shadow","namespace":"inset-shadow","required":true,"negative":false,"order":100},
+                "glow": {"type":"match","declarations":{"text-shadow":"{{value}}"},"namespace":"text-shadow","required":true,"negative":false,"order":101},
+                "rim": {"type":"functional","property":"outline-width","namespace":"pixel-length","required":true,"negative":false,"order":102}
+            }}
+        "#).expect("built-in value namespaces are available to JSON plugins");
+        for (name, namespace) in [
+            ("frame", ValueNamespace::InsetShadow),
+            ("glow", ValueNamespace::TextShadow),
+            ("rim", ValueNamespace::PixelLength),
+        ] {
+            let descriptor = config.utilities().descriptor(name).expect("utility is registered");
+            assert_eq!(descriptor.value_schema.namespace, namespace);
+        }
+    }
+
+    #[test]
+    fn extending_a_plugin_includes_its_merged_theme_overlays_without_its_preset() {
+        let mut plugin = parse_json(
+            r#"{
+            "preset":"tailwind-v4-subset","theme":{"colors":{"brand":"blue","accent":"purple"}}
+        }"#,
+        )
+        .expect("plugin configuration is valid");
+        let extension = parse_json(r#"{"theme":{"colors":{"brand":"red"}}}"#)
+            .expect("extension configuration is valid");
+        let mut project = parse_json("{}").expect("project configuration is valid");
+        let original_red =
+            project.theme().color("red-500").expect("native token is present").to_owned();
+        plugin.extend_with_plugin(&extension);
+        project.extend_with_plugin(&plugin);
+        assert_eq!(project.theme().color("brand"), Some("red"));
+        assert_eq!(project.theme().color("accent"), Some("purple"));
+        assert_eq!(project.theme().color("red-500"), Some(original_red.as_str()));
+    }
+
+    #[test]
+    fn css_configuration_rejects_every_theme_modifier() {
+        for modifier in ["banana", "inline", "reference", "inline reference"] {
+            let input = format!("@theme {modifier} {{ --color-brand: red; }}");
+            assert!(matches!(
+                super::parse_css(&input),
+                Err(ConfigError::InvalidCss(message)) if message.contains("unsupported @theme modifier")
+            ));
+        }
+    }
+
+    #[test]
+    fn blank_theme_tokens_are_rejected_before_compilation() {
+        for (input, expected) in [
+            (r#"{"theme":{"colors":{"":"red"}}}"#, "blank key"),
+            (r#"{"theme":{"colors":{"brand":"  "}}}"#, "blank value"),
+            (r#"{"theme":{"custom":{" ":{"brand":"red"}}}}"#, "blank namespace"),
+        ] {
+            assert!(matches!(
+                parse_json(input),
+                Err(ConfigError::InvalidTheme(error)) if error.to_string().contains(expected)
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn loading_a_fifo_returns_a_file_type_error_without_waiting_for_a_writer() {
+        use rustix::fs::{mknodat, FileType, Mode, CWD};
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let path =
+            std::env::temp_dir().join(format!("windrust-config-{}.fifo", std::process::id()));
+        mknodat(CWD, &path, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0)
+            .expect("test FIFO is created");
+        let (send, receive) = mpsc::channel();
+        let worker_path = path.clone();
+        let reader = thread::spawn(move || {
+            let _ = send.send(super::load(worker_path));
+        });
+        let result = receive.recv_timeout(Duration::from_secs(5));
+        std::fs::remove_file(path).expect("test FIFO is removed");
+        assert!(matches!(result, Ok(Err(ConfigError::NotRegularFile { .. }))));
+        reader.join().expect("reader exits after returning the error");
+    }
 
     #[test]
     fn parses_typed_theme_overrides_and_mode() {
