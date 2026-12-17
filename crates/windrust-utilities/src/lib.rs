@@ -545,7 +545,7 @@ fn register_extended_utilities(registry: &mut UtilityRegistry) {
         ("align-self", "align-self", ValueNamespace::Raw, false, 85),
         ("list-image", "list-style-image", ValueNamespace::Raw, false, 137),
         ("content", "content", ValueNamespace::Raw, false, 240),
-        ("contain", "contain", ValueNamespace::Raw, true, 242),
+        ("contain", "contain", ValueNamespace::Raw, false, 242),
         ("filter", "filter", ValueNamespace::Raw, false, 181),
         ("backdrop-filter", "backdrop-filter", ValueNamespace::Raw, false, 182),
         ("zoom", "zoom", ValueNamespace::Number, false, 196),
@@ -567,6 +567,7 @@ fn register_extended_utilities(registry: &mut UtilityRegistry) {
         ("tab", "tab-size", ValueNamespace::Raw, false, 132),
         ("font-features", "font-feature-settings", ValueNamespace::Raw, false, 125),
         ("text-decoration", "text-decoration-color", ValueNamespace::Color, false, 142),
+        ("text-underline-offset", "text-underline-offset", ValueNamespace::Raw, false, 143),
         ("text-underline", "text-underline-offset", ValueNamespace::Raw, false, 143),
         ("decoration", "text-decoration-thickness", ValueNamespace::Raw, false, 142),
         ("underline-offset", "text-underline-offset", ValueNamespace::Raw, false, 143),
@@ -3902,6 +3903,13 @@ pub fn resolve(
         }
         UtilityDefinition::AlignItems { .. } => {
             ensure_no_modifier(utility.modifier(), family)?;
+            if utility.is_negative() {
+                return Err(UtilityError::new(
+                    UtilityErrorKind::UnsupportedNegative,
+                    family,
+                    value_text,
+                ));
+            }
             let value = named_choice(
                 effective_value,
                 family,
@@ -3912,6 +3920,13 @@ pub fn resolve(
         }
         UtilityDefinition::JustifyContent { .. } => {
             ensure_no_modifier(utility.modifier(), family)?;
+            if utility.is_negative() {
+                return Err(UtilityError::new(
+                    UtilityErrorKind::UnsupportedNegative,
+                    family,
+                    value_text,
+                ));
+            }
             let value = named_choice(
                 effective_value,
                 family,
@@ -4813,7 +4828,7 @@ pub fn resolve(
                 }
             }
             let zoom_bare_numeric = family == "zoom"
-                && matches!(value, ValueAst::Named(key) if key.parse::<f64>().is_ok());
+                && matches!(value, ValueAst::Named(key) if finite_number(key).is_some());
             let mut value = match resolve_namespace_value(value, theme, namespace, family) {
                 Ok(value) => value,
                 Err(_) if !has_explicit_value => {
@@ -4827,7 +4842,7 @@ pub fn resolve(
             if family == "zoom"
                 && !zoom_bare_numeric
                 && !value.ends_with('%')
-                && value.parse::<f64>().is_err()
+                && finite_number(&value).is_none()
                 && !is_css_function_value(&value)
             {
                 return Err(UtilityError::new(
@@ -4933,7 +4948,7 @@ fn mask_angle_value(
         ValueAst::Arbitrary { content, .. } | ValueAst::TypedArbitrary { content, .. } => {
             safe_arbitrary(content, family)?
         }
-        ValueAst::Named(number) if number.parse::<f64>().is_ok() => {
+        ValueAst::Named(number) if finite_number(number).is_some() => {
             if number == "0" {
                 "0deg".to_owned()
             } else if number == "1" {
@@ -4958,7 +4973,7 @@ fn mask_position_value(
     family: &str,
 ) -> Result<String, UtilityError> {
     if let ValueAst::Named(key) = value {
-        if key.strip_suffix('%').is_some_and(|number| number.parse::<f64>().is_ok()) {
+        if key.strip_suffix('%').is_some_and(|number| finite_number(number).is_some()) {
             return Ok(key.to_owned());
         }
     }
@@ -5197,7 +5212,7 @@ fn ring_declarations(property: &str, value: &str, important: bool) -> Vec<CssDec
 
 fn ring_value_is_width(value: ValueAst<'_>, theme: &Theme) -> bool {
     match value {
-        ValueAst::Named(key) => key.parse::<f64>().is_ok() && theme.color(key).is_none(),
+        ValueAst::Named(key) => finite_number(key).is_some() && theme.color(key).is_none(),
         ValueAst::Arbitrary { content, .. } => {
             safe_arbitrary(content, "ring").is_ok_and(|value| valid_length_value(&value, true))
         }
@@ -5758,7 +5773,7 @@ fn transform_scale_value(value: ValueAst<'_>, family: &str) -> Result<String, Ut
                 .map(|components| components.join(" "))
         }
         ValueAst::CustomProperty { name, .. } => Ok(custom_property_reference(name)),
-        ValueAst::Fraction { numerator, denominator } => {
+        ValueAst::Fraction { numerator, denominator, .. } => {
             let percentage = fraction_percentage(numerator, denominator, family)?;
             let numeric = percentage
                 .strip_suffix('%')
@@ -6048,6 +6063,10 @@ fn ensure_no_modifier(modifier: Option<ValueAst<'_>>, family: &str) -> Result<()
     })
 }
 
+fn finite_number(value: &str) -> Option<f64> {
+    value.parse::<f64>().ok().filter(|number| number.is_finite())
+}
+
 fn numeric_spacing_value(theme: &Theme, key: &str, family: &str) -> Result<String, UtilityError> {
     let base = validated_theme_value(theme.spacing("DEFAULT").unwrap_or("0.25rem"), family)?;
     Ok(format!("calc(var(--spacing, {base}) * {key})"))
@@ -6059,13 +6078,13 @@ fn spacing_value(value: ValueAst<'_>, theme: &Theme, family: &str) -> Result<Str
             safe_arbitrary(content, family)
         }
         ValueAst::CustomProperty { name, .. } => Ok(custom_property_reference(name)),
-        ValueAst::Fraction { numerator, denominator } => {
+        ValueAst::Fraction { numerator, denominator, .. } => {
             fraction_percentage(numerator, denominator, family)
         }
         ValueAst::Named(key) => {
             if let Some(value) = theme.spacing(key) {
                 validated_theme_value(value, family)
-            } else if key.parse::<f64>().is_ok() {
+            } else if finite_number(key).is_some() {
                 numeric_spacing_value(theme, key, family)
             } else {
                 Err(UtilityError::new(UtilityErrorKind::UnknownThemeValue, family, Some(key)))
@@ -6085,7 +6104,7 @@ fn size_value(
             safe_arbitrary(content, family)
         }
         ValueAst::CustomProperty { name, .. } => Ok(custom_property_reference(name)),
-        ValueAst::Fraction { numerator, denominator } => {
+        ValueAst::Fraction { numerator, denominator, .. } => {
             fraction_percentage(numerator, denominator, family)
         }
         ValueAst::Named(key) => {
@@ -6109,7 +6128,7 @@ fn size_value(
             };
             if let Some(token) = token {
                 validated_theme_value(token, family)
-            } else if key.parse::<f64>().is_ok() {
+            } else if finite_number(key).is_some() {
                 numeric_spacing_value(theme, key, family)
             } else {
                 Err(UtilityError::new(UtilityErrorKind::UnknownThemeValue, family, Some(key)))
@@ -6129,7 +6148,7 @@ fn color_value(
             safe_arbitrary(content, family)
         }
         ValueAst::CustomProperty { name, .. } => Ok(custom_property_reference(name)),
-        ValueAst::Fraction { numerator, denominator } => {
+        ValueAst::Fraction { numerator, denominator, .. } => {
             fraction_percentage(numerator, denominator, family)
         }
         ValueAst::Named(key) => {
@@ -6177,7 +6196,7 @@ fn radius_value(value: ValueAst<'_>, theme: &Theme, family: &str) -> Result<Stri
             safe_arbitrary(content, family)
         }
         ValueAst::CustomProperty { name, .. } => Ok(custom_property_reference(name)),
-        ValueAst::Fraction { numerator, denominator } => {
+        ValueAst::Fraction { numerator, denominator, .. } => {
             fraction_percentage(numerator, denominator, family)
         }
         ValueAst::Named(key) => {
@@ -6215,7 +6234,7 @@ fn grid_columns_value(value: ValueAst<'_>, family: &str) -> Result<String, Utili
             safe_arbitrary(content, family)
         }
         ValueAst::CustomProperty { name, .. } => Ok(custom_property_reference(name)),
-        ValueAst::Fraction { numerator, denominator: _ } => {
+        ValueAst::Fraction { numerator, .. } => {
             Err(UtilityError::new(UtilityErrorKind::InvalidValue, family, Some(numerator)))
         }
         ValueAst::Named(columns) if columns.parse::<u16>().is_ok() => {
@@ -6253,8 +6272,8 @@ fn fraction_percentage(
     denominator: &str,
     family: &str,
 ) -> Result<String, UtilityError> {
-    let numerator = numerator.parse::<f64>().ok();
-    let denominator = denominator.parse::<f64>().ok();
+    let numerator = finite_number(numerator);
+    let denominator = finite_number(denominator);
     let Some((numerator, denominator)) = numerator.zip(denominator) else {
         return Err(UtilityError::new(UtilityErrorKind::InvalidValue, family, Some("fraction")));
     };
@@ -6266,6 +6285,9 @@ fn fraction_percentage(
         ));
     }
     let percentage = numerator / denominator * 100.0;
+    if !percentage.is_finite() {
+        return Err(UtilityError::new(UtilityErrorKind::InvalidValue, family, Some("fraction")));
+    }
     let rendered_number = if percentage.fract() == 0.0 {
         format!("{percentage:.0}")
     } else {
@@ -6287,7 +6309,7 @@ fn color_modifier(
             })?
         }
         ValueAst::CustomProperty { name, .. } => custom_property_reference(name),
-        ValueAst::Fraction { numerator, denominator: _ } => {
+        ValueAst::Fraction { numerator, .. } => {
             return Err(UtilityError::new(
                 UtilityErrorKind::InvalidModifier,
                 family,
@@ -6420,10 +6442,10 @@ fn named_theme_value(
 
 fn pixel_length_value(value: ValueAst<'_>, family: &str) -> Result<String, UtilityError> {
     match value {
-        ValueAst::Named(value) if value.parse::<f64>().is_ok() => Ok(format!("{value}px")),
+        ValueAst::Named(value) if finite_number(value).is_some() => Ok(format!("{value}px")),
         ValueAst::TypedArbitrary { hint: "number", content, .. } => {
             let content = safe_arbitrary(content, family)?;
-            if content.parse::<f64>().is_ok() {
+            if finite_number(&content).is_some() {
                 Ok(format!("{content}px"))
             } else {
                 Err(UtilityError::new(UtilityErrorKind::InvalidValue, family, Some(&content)))
@@ -6457,7 +6479,7 @@ fn primitive_value(
             safe_arbitrary(content, family)?
         }
         ValueAst::CustomProperty { name, .. } => custom_property_reference(name),
-        ValueAst::Fraction { numerator, denominator } => format!("{numerator}/{denominator}"),
+        ValueAst::Fraction { numerator, denominator, .. } => format!("{numerator}/{denominator}"),
     };
     if unsafe_css_fragment(&content) {
         return Err(UtilityError::new(UtilityErrorKind::InvalidValue, family, Some(&content)));
@@ -6466,7 +6488,9 @@ fn primitive_value(
         ValueNamespace::Integer => {
             content.parse::<i32>().is_ok() || is_css_function_value(&content)
         }
-        ValueNamespace::Number => content.parse::<f64>().is_ok() || is_css_function_value(&content),
+        ValueNamespace::Number => {
+            finite_number(&content).is_some() || is_css_function_value(&content)
+        }
         ValueNamespace::Percentage => {
             is_css_function_value(&content)
                 || content
@@ -6581,7 +6605,7 @@ fn calc_multiplicable(value: &str) -> bool {
     if ["calc(", "var(", "min(", "max(", "clamp("].iter().any(|prefix| lower.starts_with(prefix)) {
         return true;
     }
-    if value.parse::<f64>().is_ok() {
+    if finite_number(value).is_some() {
         return true;
     }
     const LENGTH_UNITS: &[&str] = &[
@@ -6589,9 +6613,9 @@ fn calc_multiplicable(value: &str) -> bool {
         "vmax", "vmin", "vw", "vh", "svw", "svh", "lvw", "lvh", "dvw", "dvh", "cqw", "cqh", "cqi",
         "cqb", "cqmin", "cqmax", "px", "cm", "mm", "q", "in", "pc", "pt", "%",
     ];
-    LENGTH_UNITS
-        .iter()
-        .any(|unit| lower.strip_suffix(unit).is_some_and(|numeric| numeric.parse::<f64>().is_ok()))
+    LENGTH_UNITS.iter().any(|unit| {
+        lower.strip_suffix(unit).is_some_and(|numeric| finite_number(numeric).is_some())
+    })
 }
 
 fn has_explicit_object_position_value(value: Option<ValueAst<'_>>) -> bool {
@@ -6612,7 +6636,9 @@ fn raw_value(value: ValueAst<'_>, family: &str) -> Result<String, UtilityError> 
             safe_arbitrary(content, family)
         }
         ValueAst::CustomProperty { name, .. } => Ok(custom_property_reference(name)),
-        ValueAst::Fraction { numerator, denominator } => Ok(format!("{numerator}/{denominator}")),
+        ValueAst::Fraction { numerator, denominator, .. } => {
+            Ok(format!("{numerator}/{denominator}"))
+        }
     }
 }
 
@@ -6893,7 +6919,7 @@ fn gradient_image_value(
     let prelude = match value {
         None => None,
         Some(ValueAst::Named(name)) if family != "bg-radial" => {
-            let angle = if name.parse::<f64>().is_ok() {
+            let angle = if finite_number(name).is_some() {
                 format!("{name}deg")
             } else if valid_angle_value(name) {
                 name.to_owned()
@@ -8449,6 +8475,83 @@ mod tests {
     }
 
     #[test]
+    fn rejects_negation_of_alignment_and_containment() {
+        let theme = Theme::default();
+        let registry = UtilityRegistry::default();
+
+        for (positive, property, expected) in [
+            ("items-center", "align-items", "center"),
+            ("justify-between", "justify-content", "space-between"),
+            ("contain-[size]", "contain", "size"),
+        ] {
+            let resolved =
+                resolve(&parse(positive).expect("candidate syntax is valid"), &theme, &registry)
+                    .expect("positive utility resolves");
+            assert_eq!(resolved.declarations()[0].property(), property);
+            assert_eq!(resolved.declarations()[0].value(), expected);
+
+            let negative = format!("-{positive}");
+            let error =
+                resolve(&parse(&negative).expect("candidate syntax is valid"), &theme, &registry)
+                    .expect_err("utility does not support negatives");
+            assert_eq!(error.kind(), UtilityErrorKind::UnsupportedNegative, "{negative}");
+        }
+    }
+
+    #[test]
+    fn rejects_non_finite_numbers_in_numeric_utilities() {
+        let theme = Theme::default();
+        let registry = UtilityRegistry::default();
+
+        for candidate in [
+            "p-inf",
+            "w-NaN",
+            "inset-x-1e999",
+            "outline-offset-1e999",
+            "outline-width-[number:inf]",
+            "grow-NaN",
+            "grow-[number:1e999]",
+            "bg-linear-NaN",
+            "mask-linear-inf",
+            "mask-linear-from-inf%",
+        ] {
+            assert!(
+                resolve(&parse(candidate).expect("candidate syntax is valid"), &theme, &registry)
+                    .is_err(),
+                "{candidate} should reject non-finite values"
+            );
+        }
+
+        for candidate in ["p-2.5", "w-1/2", "outline-offset-[number:1.5]", "grow-[number:0.5]"] {
+            assert!(
+                resolve(&parse(candidate).expect("candidate syntax is valid"), &theme, &registry)
+                    .is_ok(),
+                "{candidate} should accept finite values"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_non_finite_fraction_operands_and_results() {
+        let theme = Theme::default();
+        let registry = UtilityRegistry::default();
+        let overflowing_operand = "9".repeat(400);
+        // This decimal is finite when parsed as f64, but multiplying by 100 overflows it.
+        let overflowing_percentage = "9".repeat(308);
+
+        for candidate in [
+            format!("w-{overflowing_operand}/1"),
+            format!("w-1/{overflowing_operand}"),
+            format!("w-{overflowing_percentage}/1"),
+        ] {
+            let error =
+                resolve(&parse(&candidate).expect("candidate syntax is valid"), &theme, &registry)
+                    .expect_err("non-finite fraction should fail to resolve");
+            assert_eq!(error.kind(), UtilityErrorKind::InvalidValue, "{candidate}");
+        }
+    }
+
+    #[test]
     fn rejects_negative_non_angle_filters() {
         let registry = UtilityRegistry::default();
         let theme = Theme::default();
@@ -8480,6 +8583,7 @@ mod tests {
             ("indent-4", "text-indent", "1rem"),
             ("outline-width-2", "outline-width", "2px"),
             ("outline-offset-2", "outline-offset", "2px"),
+            ("text-underline-offset-4", "text-underline-offset", "4"),
             ("stroke-width-2", "stroke-width", "2px"),
             ("box-decoration-clone", "box-decoration-break", "clone"),
         ] {

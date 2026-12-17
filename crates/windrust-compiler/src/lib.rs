@@ -1069,7 +1069,7 @@ impl Compiler {
             collect_animation_names(rule, &mut animation_names);
         }
         rules.extend(animation_keyframe_rules(&animation_names));
-        rules.sort_by_key(|rule| rule.order());
+        rules.sort_by(CssRule::compare_order);
         CompositionOutput {
             rules,
             diagnostics,
@@ -2948,6 +2948,62 @@ mod tests {
                 r#".list[data-value="["][data-state=open] > :not(:last-child) ~ *,.grid[data-state=open] > :not(:last-child) ~ *"#
             )
         );
+    }
+
+    #[test]
+    fn stacked_variant_ranks_break_ties_before_utility_and_candidate_order() {
+        let mut compiler = Compiler::new(
+            CompilerConfig::new().with_serialization_mode(CssSerializationMode::Minified),
+        );
+        // All rules have the same highest rank and viewport width. Order
+        // secondary ranks from highest to lowest for stacks of the same depth.
+        compiler
+            .update_source(SourceInput::new(
+                SourceId::new("src/app.html"),
+                r#"<div class="md:active:focus:p-4 md:hover:active:p-4 md:focus:p-4 md:hover:p-2 md:p-4"></div>"#,
+            ))
+            .expect("source ID is valid");
+
+        let css = compiler.build().css().to_owned();
+        let rules = [
+            r".md\:p-4",
+            r".md\:focus\:p-4",
+            r".md\:hover\:p-2",
+            r".md\:active\:focus\:p-4",
+            r".md\:hover\:active\:p-4",
+        ];
+        for pair in rules.windows(2) {
+            assert!(
+                css.find(pair[0]).expect("first rule present")
+                    < css.find(pair[1]).expect("second rule present"),
+                "{} should sort before {}",
+                pair[0],
+                pair[1],
+            );
+        }
+    }
+
+    #[test]
+    fn unlabelled_container_shorthands_order_by_width_in_both_directions() {
+        let mut compiler = Compiler::new(
+            CompilerConfig::new().with_serialization_mode(CssSerializationMode::Minified),
+        );
+        compiler
+            .update_source(SourceInput::new(
+                SourceId::new("src/app.html"),
+                r#"<div class="@lg:p-6 @md:p-2 @max-lg:m-2 @max-md:m-6"></div>"#,
+            ))
+            .expect("source ID is valid");
+
+        let css = compiler.build().css().to_owned();
+        assert!(css.contains(r"@container (min-width: 768px){.\@md\:p-2"));
+        assert!(css.contains(r"@container (width < 768px){.\@max-md\:m-6"));
+        let first_min = css.find(r".\@md\:p-2").expect("medium minimum emitted");
+        let last_min = css.find(r".\@lg\:p-6").expect("large minimum emitted");
+        let first_max = css.find(r".\@max-lg\:m-2").expect("large maximum emitted");
+        let last_max = css.find(r".\@max-md\:m-6").expect("medium maximum emitted");
+        assert!(first_min < last_min);
+        assert!(first_max < last_max);
     }
 
     #[test]

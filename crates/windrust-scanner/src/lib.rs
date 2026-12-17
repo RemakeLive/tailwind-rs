@@ -119,6 +119,7 @@ pub fn scan_checked(source: &str) -> Result<Vec<CandidateToken<'_>>, SourceSizeE
 fn scan_candidate_end(source: &str, start: usize) -> usize {
     let mut cursor = start;
     let mut bracket_depth = 0_u32;
+    let mut parentheses = 0_u32;
     let mut escaped = false;
     let mut quote = None;
 
@@ -151,7 +152,9 @@ fn scan_candidate_end(source: &str, start: usize) -> usize {
         if bracket_depth > 0 {
             match character {
                 '[' => bracket_depth = bracket_depth.saturating_add(1),
-                ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                '(' => parentheses = parentheses.saturating_add(1),
+                ')' => parentheses = parentheses.saturating_sub(1),
+                ']' if parentheses == 0 => bracket_depth = bracket_depth.saturating_sub(1),
                 '\'' | '"' => quote = Some(character),
                 _ => {}
             }
@@ -237,6 +240,15 @@ mod tests {
     #[test]
     fn escaped_delimiters_stay_inside_one_candidate() {
         assert!(contains(r#"class="hover\:bg-red-500""#, r"hover\:bg-red-500"));
+    }
+
+    #[test]
+    fn brackets_inside_a_function_do_not_end_the_arbitrary_value() {
+        let tokens = scan("w-[foo(bar]baz)] p-4");
+        assert_eq!(
+            tokens.iter().map(|token| token.raw()).collect::<Vec<_>>(),
+            ["w-[foo(bar]baz)]", "p-4"]
+        );
     }
 
     #[test]

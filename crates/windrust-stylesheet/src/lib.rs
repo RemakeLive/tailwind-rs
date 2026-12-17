@@ -551,18 +551,6 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
         || !build_directives.sources.is_empty()
         || !build_directives.references.is_empty();
 
-    // Keep the common no-apply path allocation-free and preserve authored formatting exactly.
-    if !content.as_bytes().windows("@apply".len()).any(|window| window == b"@apply")
-        && !has_build_directives
-        && scope.is_none()
-    {
-        if had_bom {
-            return StylesheetOutput::new(format!("\u{feff}{}", &content[3..]), diagnostics)
-                .with_build_directives(build_directives);
-        }
-        return StylesheetOutput::new(content, diagnostics).with_build_directives(build_directives);
-    }
-
     if let Err(error) = validate_css_tokens(&content) {
         diagnostics.push(stylesheet_diagnostic(
             "stylesheet.invalid-syntax",
@@ -651,6 +639,18 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
         diagnostics.extend(reference_transformer.diagnostics);
         remaining_budget = reference_transformer.expansion_budget;
         inherited_classes = reference_transformer.custom_classes;
+    }
+
+    // Keep the common no-apply path free of AST construction and preserve authored formatting exactly.
+    if !content.as_bytes().windows("@apply".len()).any(|window| window == b"@apply")
+        && !has_build_directives
+        && scope.is_none()
+    {
+        if had_bom {
+            return StylesheetOutput::new(format!("\u{feff}{}", &content[3..]), diagnostics)
+                .with_build_directives(build_directives);
+        }
+        return StylesheetOutput::new(content, diagnostics).with_build_directives(build_directives);
     }
 
     let mut transformer = Transformer {
@@ -822,12 +822,7 @@ enum Body {
 enum BodyItem {
     Statement(String),
     Nested(Node),
-    Apply {
-        declarations: Vec<CssDeclaration>,
-        generated: Vec<CssRule>,
-        candidates: Vec<ApplyCandidate>,
-        important: bool,
-    },
+    Apply { declarations: Vec<CssDeclaration>, candidates: Vec<ApplyCandidate>, important: bool },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1374,6 +1369,10 @@ fn next_boundary(input: &str, start: usize, end: usize) -> Result<Boundary, Pars
     Ok(Boundary::End)
 }
 
+// Check the whole block during the first iterative scan, before descending into
+// any body. This bounds the parse, transform, serialization and drop stacks alike.
+const MAX_BLOCK_DEPTH: u32 = 32;
+
 fn matching_brace(input: &str, open: usize, end: usize) -> Result<usize, ParseFailure> {
     let mut cursor = open + 1;
     let mut depth = 1_u32;
@@ -1418,7 +1417,12 @@ fn matching_brace(input: &str, open: usize, end: usize) -> Result<usize, ParseFa
             ')' if parentheses > 0 => parentheses -= 1,
             '[' => square = square.saturating_add(1),
             ']' if square > 0 => square -= 1,
-            '{' if parentheses == 0 && square == 0 => depth = depth.saturating_add(1),
+            '{' if parentheses == 0 && square == 0 => {
+                if depth >= MAX_BLOCK_DEPTH {
+                    return Err(ParseFailure::new(cursor, "CSS block nesting limit exceeded"));
+                }
+                depth += 1;
+            }
             '}' if parentheses == 0 && square == 0 => {
                 depth -= 1;
                 if depth == 0 {
@@ -1455,9 +1459,48 @@ fn is_keyframes_at_rule(prelude: &str) -> bool {
 fn validate_css_tokens(content: &str) -> Result<(), ParseFailure> {
     let mut input = ParserInput::new(content);
     let mut parser = Parser::new(&mut input);
-    parser.expect_no_error_token().map_err(|error| {
-        ParseFailure::new(0, format!("CSS tokenizer rejected the stylesheet: {error:?}"))
-    })
+    validate_block(&mut parser, 0)
+}
+
+// cssparser's expect_no_error_token recurses without a depth budget and
+// accepts EOF as an implicit close. Require explicit closing delimiters.
+fn validate_block(parser: &mut Parser<'_, '_>, depth: u32) -> Result<(), ParseFailure> {
+    use cssparser::Token;
+    loop {
+        let start = parser.position().byte_index();
+        match parser.next_including_whitespace_and_comments() {
+            Ok(
+                Token::Function(_)
+                | Token::ParenthesisBlock
+                | Token::SquareBracketBlock
+                | Token::CurlyBracketBlock,
+            ) => {
+                if depth >= MAX_BLOCK_DEPTH {
+                    return Err(ParseFailure::new(start, "CSS block nesting limit exceeded"));
+                }
+                let end = parser
+                    .parse_nested_block(|nested| {
+                        validate_block(nested, depth + 1)
+                            .map_err(|error| nested.new_custom_error(error))?;
+                        Ok(nested.position())
+                    })
+                    .map_err(|error| match error.kind {
+                        cssparser::ParseErrorKind::Custom(failure) => failure,
+                        cssparser::ParseErrorKind::Basic(_) => {
+                            ParseFailure::new(start, "invalid CSS block")
+                        }
+                    })?;
+                if parser.position() == end {
+                    return Err(ParseFailure::new(start, "unterminated CSS block"));
+                }
+            }
+            Ok(token) if token.is_parse_error() => {
+                return Err(ParseFailure::new(start, "invalid CSS token"))
+            }
+            Ok(_) => {}
+            Err(_) => return Ok(()),
+        }
+    }
 }
 
 fn transform_style_body(
@@ -1533,7 +1576,6 @@ fn transform_style_body(
                             generated.extend(rules);
                             items.push(BodyItem::Apply {
                                 declarations,
-                                generated: Vec::new(),
                                 candidates: parsed.candidates.clone(),
                                 important: parsed.important,
                             });
@@ -1770,12 +1812,7 @@ fn expand_candidates_with_customs(
                 let (declarations, rules) =
                     compose_apply_batch(transformer, selector, &batch, important);
                 push_rules_dropping_keyframes(generated, rules, recomposing);
-                items.push(BodyItem::Apply {
-                    declarations,
-                    generated: Vec::new(),
-                    candidates: batch.clone(),
-                    important,
-                });
+                items.push(BodyItem::Apply { declarations, candidates: batch.clone(), important });
                 batch.clear();
             }
             let candidate_count = definition
@@ -1869,12 +1906,7 @@ fn expand_candidates_with_customs(
     if !batch.is_empty() {
         let (declarations, rules) = compose_apply_batch(transformer, selector, &batch, important);
         push_rules_dropping_keyframes(generated, rules, recomposing);
-        items.push(BodyItem::Apply {
-            declarations,
-            generated: Vec::new(),
-            candidates: batch,
-            important,
-        });
+        items.push(BodyItem::Apply { declarations, candidates: batch, important });
     }
 }
 
@@ -1906,14 +1938,7 @@ fn drop_keyframes_rule(rule: CssRule) -> Option<CssRule> {
     if rule.at_rule_name().is_some_and(|name| name.to_ascii_lowercase().ends_with("keyframes")) {
         return None;
     }
-    let (name, prelude, children) = match (rule.at_rule_name(), rule.prelude(), rule.children()) {
-        (Some(name), Some(prelude), Some(children)) => {
-            (name.to_owned(), prelude.to_owned(), children.to_vec())
-        }
-        _ => return Some(rule),
-    };
-    let children = children.into_iter().filter_map(drop_keyframes_rule).collect::<Vec<_>>();
-    Some(CssRule::at_rule(rule.order(), name, prelude, children))
+    Some(rule.filter_map_children(drop_keyframes_rule))
 }
 
 fn expand_variant_custom(
@@ -2097,10 +2122,7 @@ fn eligible_custom_items(body: &Body) -> Option<(&[BodyItem], bool)> {
     for item in items {
         match item {
             BodyItem::Nested(_) => return None,
-            BodyItem::Apply { declarations, generated, .. } => {
-                if !generated.is_empty() {
-                    return None;
-                }
+            BodyItem::Apply { declarations, .. } => {
                 has_declarations |= !declarations.is_empty();
             }
             BodyItem::Statement(raw) => {
@@ -2261,32 +2283,11 @@ fn serialize_items(
         .map(|item| match item {
             BodyItem::Statement(raw) => canonical_statement(raw, mode, indent),
             BodyItem::Nested(node) => serialize_node(node, mode, indent, context),
-            BodyItem::Apply { declarations, generated, .. } => {
-                let mut output = declarations
-                    .iter()
-                    .map(|declaration| serialize_declaration(declaration, mode, indent))
-                    .collect::<Vec<_>>()
-                    .join(separator);
-                if !generated.is_empty() {
-                    let mut document = CssDocument::new();
-                    for rule in generated {
-                        document.push(rule.clone());
-                    }
-                    let generated_css = document.to_css(context.mode);
-                    if !generated_css.is_empty() {
-                        if !output.is_empty() && mode == CssSerializationMode::Pretty {
-                            output.push('\n');
-                        }
-                        if mode == CssSerializationMode::Pretty {
-                            output
-                                .push_str(&indent_block(&generated_css, indent.saturating_sub(2)));
-                        } else {
-                            output.push_str(&generated_css);
-                        }
-                    }
-                }
-                output
-            }
+            BodyItem::Apply { declarations, .. } => declarations
+                .iter()
+                .map(|declaration| serialize_declaration(declaration, mode, indent))
+                .collect::<Vec<_>>()
+                .join(separator),
         })
         .filter(|item| !item.is_empty())
         .collect::<Vec<_>>()
@@ -2687,6 +2688,36 @@ mod tests {
     fn rejects_malformed_build_directives() {
         assert!(extract_build_directives("@plugin ./plugin.json;").is_err());
         assert!(extract_build_directives("@source not \"../src\";").is_err());
+    }
+
+    #[test]
+    fn validates_plain_css_and_references_while_preserving_authored_formatting() {
+        for text in [".x{color:red", "/* @apply */ .x{color:red", ".x{color:var(--x}"] {
+            let output = transform(text);
+            assert_eq!(output.css(), text);
+            assert_eq!(output.diagnostics()[0].code().as_str(), "stylesheet.invalid-syntax");
+        }
+        let original = "/* comment */ .x  { color: red }  ";
+        let output = transform_with_references(original, &[".broken {"]);
+        assert_eq!(output.css(), original);
+        assert_eq!(output.diagnostics()[0].code().as_str(), "stylesheet.invalid-syntax");
+    }
+
+    #[test]
+    fn checks_block_depth_before_parsing_conditional_and_style_bodies() {
+        for prefix in ["@media a{", ".a{"] {
+            let text = format!("{}color:red;{}", prefix.repeat(10_000), "}".repeat(10_000));
+            let result = transform(&text);
+            assert_eq!(result.css(), text);
+            assert!(result
+                .diagnostics()
+                .iter()
+                .any(|error| error.message().contains("nesting limit")));
+        }
+        let depth = super::MAX_BLOCK_DEPTH as usize;
+        let text =
+            format!("{}/* @apply */content:'{{';/*{{*/{}", ".a{".repeat(depth), "}".repeat(depth));
+        assert!(transform(&text).diagnostics().is_empty());
     }
 
     #[test]

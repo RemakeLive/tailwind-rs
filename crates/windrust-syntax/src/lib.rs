@@ -464,6 +464,8 @@ pub enum ValueAst<'source> {
     },
     /// A numeric fraction such as `1/2`.
     Fraction {
+        /// The original numerator, slash and denominator.
+        raw: &'source str,
         /// Fraction numerator.
         numerator: &'source str,
         /// Fraction denominator.
@@ -480,7 +482,7 @@ impl<'source> ValueAst<'source> {
             Self::Arbitrary { raw, .. } => raw,
             Self::TypedArbitrary { raw, .. } => raw,
             Self::CustomProperty { raw, .. } => raw,
-            Self::Fraction { numerator, .. } => numerator,
+            Self::Fraction { raw, .. } => raw,
         }
     }
 
@@ -492,7 +494,7 @@ impl<'source> ValueAst<'source> {
             Self::Arbitrary { content, .. } => content,
             Self::TypedArbitrary { content, .. } => content,
             Self::CustomProperty { name, .. } => name,
-            Self::Fraction { numerator, .. } => numerator,
+            Self::Fraction { raw, .. } => raw,
         }
     }
 
@@ -519,7 +521,7 @@ impl<'source> ValueAst<'source> {
     #[must_use]
     pub const fn fraction(self) -> Option<(&'source str, &'source str)> {
         match self {
-            Self::Fraction { numerator, denominator } => Some((numerator, denominator)),
+            Self::Fraction { numerator, denominator, .. } => Some((numerator, denominator)),
             _ => None,
         }
     }
@@ -542,7 +544,7 @@ impl<'source> ValueAst<'source> {
                 hint: hint.map(str::to_owned),
                 name: name.to_owned(),
             },
-            Self::Fraction { numerator, denominator } => ValueAstOwned::Fraction {
+            Self::Fraction { numerator, denominator, .. } => ValueAstOwned::Fraction {
                 numerator: numerator.to_owned(),
                 denominator: denominator.to_owned(),
             },
@@ -612,6 +614,8 @@ pub enum ParseErrorKind {
     InvalidArbitraryProperty,
     /// A parenthesized value was not a valid custom-property reference.
     InvalidCustomProperty,
+    /// The candidate has more nested variants than can be rendered safely.
+    TooManyVariants,
     /// The input bytes were not valid UTF-8.
     InvalidUtf8,
 }
@@ -629,6 +633,7 @@ impl ParseErrorKind {
             Self::UnexpectedTrailingCharacters => "syntax.unexpected-trailing-characters",
             Self::InvalidArbitraryProperty => "syntax.invalid-arbitrary-property",
             Self::InvalidCustomProperty => "syntax.invalid-custom-property",
+            Self::TooManyVariants => "syntax.too-many-variants",
             Self::InvalidUtf8 => "syntax.invalid-utf8",
         };
         DiagnosticCode::new(code)
@@ -645,6 +650,10 @@ pub struct ParseError {
 impl ParseError {
     const fn new(kind: ParseErrorKind, offset: usize) -> Self {
         Self { kind, offset }
+    }
+
+    fn shifted(self, base: usize) -> Self {
+        Self::new(self.kind, base + self.offset)
     }
 
     /// Returns the parser error category.
@@ -688,6 +697,7 @@ impl fmt::Display for ParseError {
             ParseErrorKind::InvalidCustomProperty => {
                 "parenthesized values must reference a custom property such as `(--brand)`"
             }
+            ParseErrorKind::TooManyVariants => "variant nesting limit exceeded",
             ParseErrorKind::InvalidUtf8 => "candidate bytes are not valid UTF-8",
         };
         write!(formatter, "{message} at byte {}", self.offset)
@@ -711,22 +721,23 @@ pub fn parse(candidate: &str) -> Result<CandidateAst<'_>, ParseError> {
         return Err(ParseError::new(ParseErrorKind::EmptyUtility, candidate.len()));
     }
 
-    let segments = split_top_level(body, ':');
-    if segments.iter().any(|segment| segment.is_empty()) {
-        let offset = segments.iter().position(|segment| segment.is_empty()).unwrap_or_default();
+    let mut offset = usize::from(leading_important);
+    let segments = split_variants(body).map_err(|error| error.shifted(offset))?;
+    let Some((utility_segment, variant_segments)) = segments.split_last() else {
+        return Err(ParseError::new(ParseErrorKind::EmptyUtility, offset));
+    };
+    let mut variants = Vec::with_capacity(variant_segments.len());
+    for segment in variant_segments {
+        if segment.is_empty() {
+            return Err(ParseError::new(ParseErrorKind::EmptyVariant, offset));
+        }
+        variants.push(parse_variant(segment).map_err(|error| error.shifted(offset))?);
+        offset += segment.len() + 1;
+    }
+    if utility_segment.is_empty() {
         return Err(ParseError::new(ParseErrorKind::EmptyVariant, offset));
     }
-
-    let utility_segment = segments.last().copied().unwrap_or_default();
-    if utility_segment.is_empty() {
-        return Err(ParseError::new(ParseErrorKind::EmptyUtility, body.len()));
-    }
-
-    let variants = segments[..segments.len().saturating_sub(1)]
-        .iter()
-        .map(|segment| parse_variant(segment))
-        .collect::<Result<Vec<_>, _>>()?;
-    let utility = parse_utility(utility_segment)?;
+    let utility = parse_utility(utility_segment).map_err(|error| error.shifted(offset))?;
 
     Ok(CandidateAst { raw: candidate, important, variants, utility })
 }
@@ -809,8 +820,11 @@ fn parse_utility(segment: &str) -> Result<UtilityAst<'_>, ParseError> {
         return Err(ParseError::new(ParseErrorKind::MissingName, 0));
     }
 
-    let (family, mut value) = split_utility(unsigned)?;
-    let mut modifier = modifier_text.map(|text| parse_value_exact(text, 0)).transpose()?;
+    let (family, mut value) =
+        split_utility(unsigned).map_err(|error| error.shifted(usize::from(negative)))?;
+    let mut modifier = modifier_text
+        .map(|text| parse_value_exact(text, 0).map_err(|error| error.shifted(base.len() + 1)))
+        .transpose()?;
 
     if let (Some(ValueAst::Named(numerator)), Some(ValueAst::Named(denominator))) =
         (value, modifier)
@@ -819,7 +833,8 @@ fn parse_utility(segment: &str) -> Result<UtilityAst<'_>, ParseError> {
             && is_fraction_part(numerator)
             && is_fraction_part(denominator)
         {
-            value = Some(ValueAst::Fraction { numerator, denominator });
+            let raw = &segment[base.len() - numerator.len()..];
+            value = Some(ValueAst::Fraction { raw, numerator, denominator });
             modifier = None;
         }
     }
@@ -975,6 +990,7 @@ const COMPOUND_UTILITY_FAMILIES: &[&str] = &[
     "letter-spacing",
     "text-align",
     "text-decoration",
+    "text-underline-offset",
     "text-underline",
     "text-overflow",
     "text-indent",
@@ -1133,7 +1149,10 @@ fn parse_value_exact(input: &str, start: usize) -> Result<ValueAst<'_>, ParseErr
         return Err(ParseError::new(ParseErrorKind::MissingValue, start));
     }
 
-    let first = input[start..].chars().next().expect("start is a valid non-end byte offset");
+    let Some(value) = input.get(start..) else {
+        return Err(ParseError::new(ParseErrorKind::InvalidUtf8, start));
+    };
+    let first = value.chars().next().expect("the value is nonempty");
     if first == '[' {
         let closing = matching_bracket(input, start)?;
         if closing == start + 1 {
@@ -1171,10 +1190,10 @@ fn parse_value_exact(input: &str, start: usize) -> Result<ValueAst<'_>, ParseErr
         return Ok(ValueAst::CustomProperty { raw: &input[start..=closing], hint, name });
     }
 
-    if input[start..].contains('[') || input[start..].contains(']') {
+    if value.contains(['[', ']']) {
         return Err(ParseError::new(ParseErrorKind::UnterminatedArbitraryValue, start));
     }
-    Ok(ValueAst::Named(&input[start..]))
+    Ok(ValueAst::Named(value))
 }
 
 fn valid_custom_property_name(name: &str) -> bool {
@@ -1264,7 +1283,11 @@ fn matching_bracket(input: &str, open: usize) -> Result<usize, ParseError> {
     Err(ParseError::new(ParseErrorKind::UnterminatedArbitraryValue, open))
 }
 
-fn split_top_level(input: &str, delimiter: char) -> Vec<&str> {
+// Each variant can introduce another nested CSS rule. Bound the chain before
+// allocating the AST so every consumer can traverse and drop it safely.
+const MAX_VARIANTS: usize = 32;
+
+fn split_variants(input: &str) -> Result<Vec<&str>, ParseError> {
     let mut pieces = Vec::new();
     let mut start = 0;
     let mut bracket_depth = 0_u32;
@@ -1293,7 +1316,10 @@ fn split_top_level(input: &str, delimiter: char) -> Vec<&str> {
             ']' => bracket_depth = bracket_depth.saturating_sub(1),
             '(' => parentheses = parentheses.saturating_add(1),
             ')' => parentheses = parentheses.saturating_sub(1),
-            character if character == delimiter && bracket_depth == 0 && parentheses == 0 => {
+            ':' if bracket_depth == 0 && parentheses == 0 => {
+                if pieces.len() == MAX_VARIANTS {
+                    return Err(ParseError::new(ParseErrorKind::TooManyVariants, start));
+                }
                 pieces.push(&input[start..index]);
                 start = index + character.len_utf8();
             }
@@ -1301,7 +1327,7 @@ fn split_top_level(input: &str, delimiter: char) -> Vec<&str> {
         }
     }
     pieces.push(&input[start..]);
-    pieces
+    Ok(pieces)
 }
 
 fn find_top_level_char(input: &str, target: char) -> Option<usize> {
@@ -1521,8 +1547,8 @@ mod tests {
     use windrust_span::{SourceId, Span};
 
     use super::{
-        decode_arbitrary, parse, parse_bytes, selector_subject_end, ParseErrorKind, ValueAst,
-        VariantKind,
+        decode_arbitrary, parse, parse_bytes, parse_value_at, selector_subject_end, ParseErrorKind,
+        ValueAst, VariantKind,
     };
 
     #[test]
@@ -1703,6 +1729,64 @@ mod tests {
         );
         assert_eq!(decode_arbitrary("'hello\\_world'").expect("decode succeeds"), "'hello_world'");
         assert!(decode_arbitrary("'unterminated").is_err());
+    }
+
+    #[test]
+    fn caps_only_top_level_variants() {
+        let limit = "md:".repeat(super::MAX_VARIANTS);
+        assert!(parse(&format!("{limit}content-['::::']")).is_ok());
+        let error = parse(&format!("!{}p-4", "md:".repeat(100_000))).unwrap_err();
+        assert_eq!(error.kind(), ParseErrorKind::TooManyVariants);
+        assert_eq!(error.offset(), 1 + limit.len());
+    }
+
+    #[test]
+    fn reports_offsets_in_the_original_candidate() {
+        for (candidate, expected) in [
+            ("md::p-4", 3),
+            ("!md::p-4", 4),
+            ("é:hover:[]:p-4", 10),
+            ("hover:w-[]", 9),
+            ("!hover:-w-[]!", 11),
+            ("!md:bg-red/[]", 12),
+            ("md:bg-red/", 10),
+            ("md:w-[", 5),
+        ] {
+            assert_eq!(parse(candidate).unwrap_err().offset(), expected, "{candidate}");
+        }
+    }
+
+    #[test]
+    fn parse_value_at_requires_a_utf8_boundary() {
+        let error = parse_value_at("é", 1).unwrap_err();
+        assert_eq!(error.kind(), ParseErrorKind::InvalidUtf8);
+        assert_eq!(error.offset(), 1);
+        assert_eq!(parse_value_at("é4", 2).unwrap().raw(), "4");
+        assert_eq!(
+            parse_value_at("é", usize::MAX).unwrap_err().kind(),
+            ParseErrorKind::MissingValue
+        );
+    }
+
+    #[test]
+    fn fractions_retain_the_exact_source_without_the_prefix_or_important_marker() {
+        for (candidate, expected) in [("w-1/2", "1/2"), ("md:-translate-x-03/10!", "03/10")] {
+            let parsed = parse(candidate).unwrap();
+            let value = parsed.utility().value().unwrap();
+            assert_eq!(value.raw(), expected);
+            assert_eq!(value.content(), expected);
+            assert_eq!(value.fraction(), expected.split_once('/'));
+        }
+    }
+
+    #[test]
+    fn compound_families_precede_shorter_prefixes() {
+        for family in super::COMPOUND_UTILITY_FAMILIES {
+            assert_eq!(parse(family).unwrap().utility().family(), *family);
+        }
+        let candidate = parse("text-underline-offset-4").unwrap();
+        assert_eq!(candidate.utility().family(), "text-underline-offset");
+        assert_eq!(candidate.utility().value().unwrap().raw(), "4");
     }
 
     #[test]
