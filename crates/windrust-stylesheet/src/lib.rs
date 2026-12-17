@@ -373,16 +373,16 @@ fn extract_keyframes_blocks(css: &str) -> Vec<(String, String)> {
             cursor += 1;
             continue;
         }
-        if bytes[cursor..].starts_with(b"/*") {
-            comment = true;
-            cursor += 2;
-            continue;
-        }
         if let Some(active) = quote {
             if byte == active {
                 quote = None;
             }
             cursor += 1;
+            continue;
+        }
+        if bytes[cursor..].starts_with(b"/*") {
+            comment = true;
+            cursor += 2;
             continue;
         }
         if byte == b'"' || byte == b'\'' {
@@ -416,23 +416,12 @@ fn extract_keyframes_blocks(css: &str) -> Vec<(String, String)> {
                 cursor = after;
                 continue;
             }
-            let name_start = after + css[after..].len() - css[after..].trim_start().len();
-            let name_len = bytes[name_start..]
-                .iter()
-                .take_while(|next| {
-                    next.is_ascii_alphanumeric()
-                        || **next == b'-'
-                        || **next == b'_'
-                        || **next >= 0x80
-                })
-                .count();
-            if name_len == 0 {
-                cursor += 1;
+            let Some((name, consumed)) = keyframes_animation_name(&css[after..]) else {
+                cursor = after;
                 continue;
-            }
-            let name_end = name_start + name_len;
+            };
             let mut inner_depth = 0_u32;
-            let mut end_cursor = name_end;
+            let mut end_cursor = after + consumed;
             let mut inner_quote: Option<u8> = None;
             let mut inner_escaped = false;
             while end_cursor < bytes.len() {
@@ -447,6 +436,11 @@ fn extract_keyframes_blocks(css: &str) -> Vec<(String, String)> {
                     }
                 } else if current == b'"' || current == b'\'' {
                     inner_quote = Some(current);
+                } else if bytes[end_cursor..].starts_with(b"/*") {
+                    let rest = &css[end_cursor + 2..];
+                    end_cursor =
+                        rest.find("*/").map_or(bytes.len(), |offset| end_cursor + 4 + offset);
+                    continue;
                 } else if current == b'{' {
                     inner_depth += 1;
                 } else if current == b'}' {
@@ -458,13 +452,20 @@ fn extract_keyframes_blocks(css: &str) -> Vec<(String, String)> {
                 }
                 end_cursor += 1;
             }
-            blocks.push((css[name_start..name_end].to_owned(), css[cursor..end_cursor].to_owned()));
+            blocks.push((name, css[cursor..end_cursor].to_owned()));
             cursor = end_cursor;
             continue;
         }
         cursor += 1;
     }
     blocks
+}
+
+fn keyframes_animation_name(rest: &str) -> Option<(String, usize)> {
+    let mut input = ParserInput::new(rest);
+    let mut parser = Parser::new(&mut input);
+    let name = parser.expect_ident_or_string().ok()?.to_string();
+    Some((name, parser.position().byte_index()))
 }
 
 /// Collects the last top-level keyframes definition for each rule kind and name.
@@ -483,7 +484,11 @@ fn collect_keyframes(serialized: &str, keyframes: &mut Vec<(String, String)>) {
 }
 
 fn keyframes_rule_name(block: &str) -> &str {
-    block.trim_start_matches('@').split(char::is_whitespace).next().unwrap_or_default()
+    block
+        .trim_start_matches('@')
+        .split([' ', '\t', '\n', '\r', '\u{000c}', '/', '('])
+        .next()
+        .unwrap_or_default()
 }
 
 /// Reports whether serialized CSS already contains this kind of keyframes with this name.
@@ -1488,12 +1493,7 @@ fn is_declaration_at_rule(prelude: &str) -> bool {
 }
 
 fn is_keyframes_at_rule(prelude: &str) -> bool {
-    let name = prelude
-        .trim_start_matches('@')
-        .split(|character: char| character.is_whitespace() || character == '(')
-        .next()
-        .unwrap_or_default();
-    is_keyframes_name(name)
+    is_keyframes_name(keyframes_rule_name(prelude))
 }
 
 fn is_keyframes_name(name: &str) -> bool {
@@ -2233,7 +2233,7 @@ fn serialize_nodes(
     nodes: &[Node],
     mode: CssSerializationMode,
     indent: usize,
-    context: &mut CssSerializationContext<'_>,
+    context: &mut CssSerializationContext,
 ) -> String {
     let separator = if mode == CssSerializationMode::Pretty { "\n" } else { "" };
     nodes
@@ -2246,21 +2246,23 @@ fn serialize_nodes(
 
 // Generated animations are fallbacks. Inspect all top-level definitions before
 // serialization so their position relative to @apply does not affect precedence.
-fn authored_keyframes(nodes: &[Node]) -> std::collections::BTreeSet<&str> {
+fn authored_keyframes(nodes: &[Node]) -> std::collections::BTreeSet<String> {
     nodes
         .iter()
         .filter_map(|node| {
             let Node::Block { prelude, .. } = node else { return None };
-            let (at_rule, name) = prelude.trim().split_once(char::is_whitespace)?;
-            at_rule
-                .eq_ignore_ascii_case("@keyframes")
-                .then(|| name.trim().trim_matches(['\'', '"']))
+            let prelude = prelude.trim_start().strip_prefix('@')?;
+            let rule = keyframes_rule_name(prelude);
+            if !rule.eq_ignore_ascii_case("keyframes") {
+                return None;
+            }
+            keyframes_animation_name(&prelude[rule.len()..]).map(|(name, _)| name)
         })
         .collect()
 }
 
-struct CssSerializationContext<'a> {
-    authored_keyframes: std::collections::BTreeSet<&'a str>,
+struct CssSerializationContext {
+    authored_keyframes: std::collections::BTreeSet<String>,
     mode: CssSerializationMode,
     scope: Option<String>,
     keyframes_depth: u32,
@@ -2271,7 +2273,7 @@ fn serialize_node(
     node: &Node,
     mode: CssSerializationMode,
     indent: usize,
-    context: &mut CssSerializationContext<'_>,
+    context: &mut CssSerializationContext,
 ) -> String {
     match node {
         Node::Statement(raw) => canonical_statement(raw, mode, indent),
@@ -2366,7 +2368,7 @@ fn serialize_items(
     items: &[BodyItem],
     mode: CssSerializationMode,
     indent: usize,
-    context: &mut CssSerializationContext<'_>,
+    context: &mut CssSerializationContext,
 ) -> String {
     let separator = if mode == CssSerializationMode::Pretty { "\n" } else { "" };
     items
@@ -2692,6 +2694,77 @@ mod tests {
         assert!(css.contains("@keyframes spin"), "{css}");
         assert!(css.contains("@-webkit-keyframes spin"), "{css}");
         assert!(css.contains("@-moz-keyframes spin"), "{css}");
+    }
+
+    #[test]
+    fn reference_keyframes_preserve_comments_quotes_and_following_rules() {
+        let reference = r#"
+            .marker { content: "/*"; }
+            .spinner { @apply animate-spin; }
+            @KEYFRAMES first { /* } */ to { content: "/*"; opacity: 0.1; } }
+            @-moz-keyframes second { /* } */ to { opacity: 0.2; } }
+            @-webkit-keyframes third { /* } */ to { opacity: 0.3; } }
+            @keyframes fourth { to { opacity: 0.4; } }
+        "#;
+        let output = transform_with_references(".x { @apply spinner; }", &[reference]);
+        assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+        let blocks = super::extract_keyframes_blocks(output.css());
+        for (name, opacity) in
+            [("first", "0.1"), ("second", "0.2"), ("third", "0.3"), ("fourth", "0.4")]
+        {
+            let (_, block) = blocks.iter().find(|(found, _)| found == name).unwrap();
+            assert!(block.contains(opacity), "{name}: {block}");
+            assert!(block.ends_with('}'), "{name}: {block}");
+        }
+
+        let serialized = r#".marker{content:"/*"}@KEYFRAMES first{/* } */to{content:"/*";opacity:1}}@keyframes later{to{opacity:0}}"#;
+        let blocks = super::extract_keyframes_blocks(serialized);
+        assert_eq!(
+            blocks.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+            ["first", "later"]
+        );
+        assert!(blocks[0].1.ends_with("opacity:1}}"), "{}", blocks[0].1);
+    }
+
+    #[test]
+    fn authored_keyframes_with_comments_and_quoted_names_override_references() {
+        let reference =
+            ".spinner { @apply animate-spin; } @keyframes spin { to { transform: rotate(90deg); } }";
+        for prelude in [
+            " /* c */ spin",
+            "/*c*/spin",
+            r#" /* c */ "spin""#,
+            r#"/*c*/'spin'"#,
+            r#" /* c */ "sp\69 n""#,
+        ] {
+            let source =
+                format!(".x {{ @apply spinner animate-spin; }} @keyframes{prelude} {{ to {{ opacity: 0.9; }} }}");
+            let output = transform_with_references(&source, &[reference]);
+            assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+            let css = output.css();
+            assert!(css.contains("opacity:0.9"), "{prelude}: {css}");
+            assert!(!css.contains("rotate(90deg)"), "{prelude}: {css}");
+            assert!(!css.contains("rotate(360deg)"), "{prelude}: {css}");
+            assert_eq!(
+                super::extract_keyframes_blocks(css)
+                    .iter()
+                    .filter(|(name, _)| name == "spin")
+                    .count(),
+                1,
+                "{prelude}: {css}"
+            );
+        }
+
+        let output = transform_with_references(
+            ".x { @apply spinner; } @keyframes spin { to { opacity: 0.9; } }",
+            &[
+                r#".spinner { @apply animate-spin; } @keyframes/*c*/"spin" { to { transform: rotate(90deg); } }"#,
+            ],
+        );
+        assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+        assert!(output.css().contains("opacity:0.9"), "{}", output.css());
+        assert!(!output.css().contains("rotate(90deg)"), "{}", output.css());
+        assert!(!output.css().contains("rotate(360deg)"), "{}", output.css());
     }
 
     #[test]

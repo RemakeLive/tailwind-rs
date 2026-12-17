@@ -239,7 +239,7 @@ export async function createBundledWasmCompiler(options: WasmCompilerOptions = {
     const snapshot = identity instanceof Uint8Array ? identity.slice() : identity;
     initializedSource = snapshot;
     const initialSource = snapshot instanceof Uint8Array ? snapshot
-      : moduleSource instanceof URL ? new URL(moduleSource.href) : moduleSource;
+      : moduleSource instanceof URL && typeof snapshot === "string" ? new URL(snapshot) : moduleSource;
     initializedBindings = import("./bindings/windrust_wasm.js").then(async (bindings) => {
       const source = await runtimeSource(initialSource);
       await bindings.default(source === undefined ? undefined : { module_or_path: source });

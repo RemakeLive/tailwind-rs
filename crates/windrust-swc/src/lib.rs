@@ -383,7 +383,7 @@ fn preflight<'a>(
                 if text.as_bytes()[0] == close || (text == "}" && close == b'`') {
                     stack.pop();
                     operators = if context == DelimiterContext::ControlBlock { 0 } else { outer };
-                    expression_end = context != DelimiterContext::ControlBlock;
+                    expression_end = context == DelimiterContext::Expression;
                     if context == DelimiterContext::ControlHeader {
                         control_block_depth = Some(stack.len());
                     }
@@ -1353,6 +1353,26 @@ mod tests {
             <><span className="flex" /></>
         </main>;"#;
         assert_eq!(raws(mixed, SourceKind::Tsx), ["p-4", "p-2", "flex"]);
+    }
+
+    #[test]
+    fn preflight_accepts_flat_jsx_after_control_headers() {
+        let attributes = (0..65).map(|index| format!(" prop{index}=\"x\"")).collect::<String>();
+        let source = format!("if(flag) <div{attributes} />; cn('p-4');");
+        for kind in [SourceKind::Jsx, SourceKind::Tsx] {
+            assert_eq!(raws(&source, kind), ["p-4"], "{kind:?}");
+        }
+        for source in [
+            format!("const x = fn{};", "()".repeat(80)),
+            format!("const x = {}0{};", "(".repeat(80), ")".repeat(80)),
+        ] {
+            for kind in [SourceKind::Jsx, SourceKind::Tsx] {
+                assert_eq!(
+                    extract(&source, kind).unwrap_err().kind(),
+                    &super::ExtractionErrorKind::NestingLimit
+                );
+            }
+        }
     }
 
     #[test]

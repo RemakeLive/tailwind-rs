@@ -3,11 +3,12 @@ use std::ops::Range;
 
 use swc_common::{BytePos, Span};
 use swc_ecma_ast::{
-    ArrowFunctionBody, BinaryOp, CallExpr, Callee, Decl, Expr, Function, ImportSpecifier, Lit,
-    MemberProp, ModuleDecl, ModuleItem, Pat, Program, Prop, PropName, PropOrSpread, Stmt,
+    ArrowExpr, ArrowFunctionBody, BinaryOp, CallExpr, Callee, Class, Decl, Expr, Function,
+    ImportSpecifier, Lit, MemberProp, ModuleDecl, ModuleItem, Pat, Program, Prop, PropName,
+    PropOrSpread, Stmt, TsModuleDecl, VarDecl, VarDeclKind,
 };
 
-use swc_ecma_visit::VisitWith;
+use swc_ecma_visit::{Visit, VisitWith};
 
 use crate::{
     parse_program, strip_literal_delimiters, Bindings, CandidateVisitor, ExtractedCandidate,
@@ -64,12 +65,12 @@ pub struct VueSetupExtraction<'s> {
     pub ranges: Vec<Range<usize>>,
 }
 
-/// Parses a Vue setup script once to extract helper candidates and referenced class literals.
+/// Extracts Vue setup classes, trying TSX first and TypeScript on parse errors.
 pub fn extract_vue_setup<'s, 'b>(
     script: &'s str,
     template_bindings: impl IntoIterator<Item = &'b str>,
 ) -> Result<VueSetupExtraction<'s>, VueClassExtractionError> {
-    extract_vue_setup_with_kind(script, template_bindings, SourceKind::TypeScript)
+    extract_vue_setup_impl(script, template_bindings, SourceKind::Tsx, Some(SourceKind::TypeScript))
 }
 
 /// Parses a Vue setup script using its declared source kind.
@@ -79,14 +80,20 @@ pub fn extract_vue_setup_with_kind<'s, 'b>(
     template_bindings: impl IntoIterator<Item = &'b str>,
     kind: SourceKind,
 ) -> Result<VueSetupExtraction<'s>, VueClassExtractionError> {
+    let fallback = (kind == SourceKind::TypeScript).then_some(SourceKind::Tsx);
+    extract_vue_setup_impl(script, template_bindings, kind, fallback)
+}
+
+fn extract_vue_setup_impl<'s, 'b>(
+    script: &'s str,
+    template_bindings: impl IntoIterator<Item = &'b str>,
+    kind: SourceKind,
+    fallback: Option<SourceKind>,
+) -> Result<VueSetupExtraction<'s>, VueClassExtractionError> {
     let (program, base) = parse_program(script, kind)
-        .or_else(|error| {
-            if kind == SourceKind::TypeScript && error.kind() == &crate::ExtractionErrorKind::Parse
-            {
-                parse_program(script, SourceKind::Tsx)
-            } else {
-                Err(error)
-            }
+        .or_else(|error| match (error.kind(), fallback) {
+            (crate::ExtractionErrorKind::Parse, Some(fallback)) => parse_program(script, fallback),
+            _ => Err(error),
         })
         .map_err(|error| VueClassExtractionError { source: VueClassSource::Script, error })?;
     let mut visitor = CandidateVisitor::new(script, base, Bindings::collect(&program), false);
@@ -531,6 +538,7 @@ impl<'s> Resolver<'s> {
                 }
                 if let ArrowFunctionBody::FunctionBody(body) = arrow.body.as_ref() {
                     collect_local_declarations(&body.stmts, &mut locals);
+                    body.stmts.visit_with(&mut HoistedVars(&mut locals));
                 }
                 self.local_scopes.push(locals);
                 match arrow.body.as_ref() {
@@ -587,6 +595,7 @@ impl<'s> Resolver<'s> {
                     collect_pattern_names(&parameter.pat, &mut locals);
                 }
                 collect_local_declarations(&body.stmts, &mut locals);
+                body.stmts.visit_with(&mut HoistedVars(&mut locals));
                 self.local_scopes.push(locals);
                 for statement in &body.stmts {
                     self.visit_return(statement, depth + 1, from_script);
@@ -661,7 +670,7 @@ impl<'s> Resolver<'s> {
         collect_local_declarations(statements, &mut locals);
         self.local_scopes.push(locals);
         for statement in statements {
-            self.visit_return(statement, depth + 1, from_script);
+            self.visit_return(statement, depth, from_script);
         }
         self.local_scopes.pop();
     }
@@ -712,6 +721,28 @@ fn collect_pattern_names(pattern: &Pat, names: &mut BTreeSet<String>) {
         }
         _ => {}
     }
+}
+
+struct HoistedVars<'a>(&'a mut BTreeSet<String>);
+
+impl Visit for HoistedVars<'_> {
+    fn visit_var_decl(&mut self, node: &VarDecl) {
+        if node.kind == VarDeclKind::Var {
+            for binding in &node.decls {
+                collect_pattern_names(&binding.name, self.0);
+            }
+        }
+    }
+
+    fn visit_function(&mut self, _: &Function) {}
+
+    fn visit_arrow_expr(&mut self, _: &ArrowExpr) {}
+
+    fn visit_class(&mut self, _: &Class) {}
+
+    fn visit_expr(&mut self, _: &Expr) {}
+
+    fn visit_ts_module_decl(&mut self, _: &TsModuleDecl) {}
 }
 
 fn collect_local_declarations(statements: &[Stmt], names: &mut BTreeSet<String>) {
@@ -914,6 +945,45 @@ mod tests {
         assert_eq!(values, ["p-4"]);
         let script = "const {ref} = other; const x = ref('p-99');";
         assert!(vue_class_literal_ranges(script, ["x"]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn nested_var_declarations_shadow_helpers_only_in_their_function() {
+        let script = r#"
+            import { ref as r } from 'vue';
+            function blocked() { if (flag) { var r = other; } return r('p-99'); }
+            const arrow = () => { if (flag) { var {r} = other; } return r('m-99'); };
+            function nested() { function inner() { var r = other; } return r('flex'); }
+            const nestedArrow = () => { const inner = () => { var r = other; }; return r('grid'); };
+            function lexical() { if (flag) { let r = other; } return r('p-4'); }
+            function nestedClass() { class C { method() { var r = other; } } return r('m-2'); }
+        "#;
+        let ranges = vue_class_literal_ranges(
+            script,
+            ["[blocked(), arrow(), nested(), nestedArrow(), lexical(), nestedClass()]"],
+        )
+        .unwrap();
+        let values = ranges.iter().map(|range| &script[range.clone()]).collect::<Vec<_>>();
+        assert_eq!(values, ["flex", "grid", "p-4", "m-2"]);
+    }
+
+    #[test]
+    fn nested_blocks_consume_one_depth_level_and_remain_bounded() {
+        let nested = format!("{}return 'p-4';{}", "{".repeat(31), "}".repeat(31));
+        for body in [
+            nested.clone(),
+            format!("try {{{nested}}} catch (error) {{ return 'grid'; }}"),
+            format!("try {{ throw error; }} catch (error) {{{nested}}}"),
+            format!("try {{}} finally {{{nested}}}"),
+        ] {
+            let script = format!("function classes() {{{body}}}");
+            let ranges = vue_class_literal_ranges(&script, ["classes()"]).unwrap();
+            let values = ranges.iter().map(|range| &script[range.clone()]).collect::<Vec<_>>();
+            assert!(values.contains(&"p-4"), "{body}");
+        }
+        let deep =
+            format!("function classes() {{{}return 'p-4';{}}}", "{".repeat(62), "}".repeat(62));
+        assert!(vue_class_literal_ranges(&deep, ["classes()"]).unwrap().is_empty());
     }
 
     #[test]

@@ -229,15 +229,21 @@ fn extract_source(
         for script in &template.scripts {
             let Some(body) = source.get(script.body.clone()) else { continue };
             if script.setup {
-                let setup = windrust_swc::extract_vue_setup_with_kind(
-                    body,
-                    bindings.iter().map(|(_, binding)| *binding),
-                    if script.tsx {
-                        windrust_swc::SourceKind::Tsx
-                    } else {
-                        windrust_swc::SourceKind::TypeScript
-                    },
-                )
+                let setup = match script.tsx {
+                    Some(tsx) => windrust_swc::extract_vue_setup_with_kind(
+                        body,
+                        bindings.iter().map(|(_, binding)| *binding),
+                        if tsx {
+                            windrust_swc::SourceKind::Tsx
+                        } else {
+                            windrust_swc::SourceKind::TypeScript
+                        },
+                    ),
+                    None => windrust_swc::extract_vue_setup(
+                        body,
+                        bindings.iter().map(|(_, binding)| *binding),
+                    ),
+                }
                 .map_err(|failure| {
                     let base = match failure.source {
                         windrust_swc::VueClassSource::Script => script.body.start,
@@ -348,7 +354,7 @@ struct TemplateRegions {
 struct ScriptRegion {
     body: Range<usize>,
     setup: bool,
-    tsx: bool,
+    tsx: Option<bool>,
 }
 
 fn template_regions(
@@ -456,7 +462,7 @@ fn astro_template_start(source: &str) -> usize {
 struct ScriptAttributes {
     executable: bool,
     setup: bool,
-    tsx: bool,
+    tsx: Option<bool>,
 }
 
 fn read_attributes(
@@ -468,7 +474,7 @@ fn read_attributes(
 ) -> (usize, bool, ScriptAttributes) {
     let bytes = source.as_bytes();
     let mut cursor = start;
-    let mut script = ScriptAttributes { executable: true, setup: false, tsx: false };
+    let mut script = ScriptAttributes { executable: true, setup: false, tsx: None };
     while cursor < bytes.len() {
         cursor = skip_while(bytes, cursor, |byte| byte.is_ascii_whitespace());
         match bytes.get(cursor) {
@@ -510,7 +516,8 @@ fn read_attributes(
             if name.eq_ignore_ascii_case(b"type") {
                 script.executable = is_javascript_type(value);
             } else {
-                script.tsx = value.eq_ignore_ascii_case("jsx") || value.eq_ignore_ascii_case("tsx");
+                script.tsx =
+                    Some(value.eq_ignore_ascii_case("jsx") || value.eq_ignore_ascii_case("tsx"));
             }
         }
         if !closing {
@@ -1032,7 +1039,7 @@ const helper = cn('flex');
     #[test]
     fn vue_setup_respects_declared_jsx_and_tsx_source_kinds() {
         let attributes = (0..65).map(|index| format!(" prop{index}=\"x\"")).collect::<String>();
-        for lang in ["lang=tsx", "LANG='TSX'", "lang=\"jsx\""] {
+        for lang in ["", "lang=tsx", "LANG='TSX'", "lang=\"jsx\""] {
             for binding in ["", r#"<div :class="styles" />"#] {
                 let source = format!(
                     "<script setup {lang}>const view = <div{attributes} />; \
@@ -1049,13 +1056,34 @@ const helper = cn('flex');
 
     #[cfg(feature = "script-extraction")]
     #[test]
+    fn vue_setup_falls_back_to_typescript_for_angle_assertions() {
+        for lang in ["", "lang=ts"] {
+            let source =
+                format!("<script setup {lang}>const value = <string>input; cn('p-4');</script>");
+            let candidates = extract_for_framework(&source, Framework::Vue).unwrap();
+            assert!(candidates.iter().any(|candidate| candidate.raw() == "p-4"), "{lang}");
+        }
+        let source = "<script setup lang=tsx>const value = <string>input; cn('p-4');</script>";
+        let error = extract_for_framework(source, Framework::Vue).unwrap_err();
+        let super::ExtractionError::Script { error, .. } = error else {
+            panic!("expected script parse error");
+        };
+        assert_eq!(*error.kind(), windrust_swc::ExtractionErrorKind::Parse);
+    }
+
+    #[cfg(feature = "script-extraction")]
+    #[test]
     fn vue_setup_without_lang_accepts_jsx() {
-        let source = r#"<script setup>const view = <span />; const styles = ref('flex');
-            cn('p-4');</script><template><div :class="styles" /></template>"#;
-        let candidates = extract_for_framework(source, Framework::Vue).unwrap();
-        let classes = candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>();
-        assert!(classes.contains(&"p-4"), "{classes:?}");
-        assert!(classes.contains(&"flex"), "{classes:?}");
+        for lang in ["", "lang=ts"] {
+            let source = format!(
+                r#"<script setup {lang}>const view = <span />; const styles = ref('flex');
+                cn('p-4');</script><template><div :class="styles" /></template>"#
+            );
+            let candidates = extract_for_framework(&source, Framework::Vue).unwrap();
+            let classes = candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>();
+            assert!(classes.contains(&"p-4"), "{classes:?}");
+            assert!(classes.contains(&"flex"), "{classes:?}");
+        }
     }
 
     #[cfg(feature = "script-extraction")]

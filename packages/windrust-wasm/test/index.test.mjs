@@ -92,6 +92,34 @@ test("initialization snapshots foreign buffers and mutable URLs", async (t) => {
   secondCompiler.free();
 });
 
+test("concurrent initialization uses the first observed URL identity", async (t) => {
+  const root = isolatedPackage(t);
+  const bindingPath = join(root, "dist", "bindings", "windrust_wasm.js");
+  writeFileSync(bindingPath, stubBindings);
+  const otherPath = join(root, "dist", "bindings", "other.wasm");
+  writeFileSync(otherPath, new Uint8Array([9, 9]));
+  const defaultHref = pathToFileURL(join(root, "dist", "bindings", "windrust_wasm_bg.wasm")).href;
+  const otherHref = pathToFileURL(otherPath).href;
+  class SwitchingURL extends URL {
+    reads = 0;
+    get href() {
+      this.reads++;
+      return this.reads === 1 ? defaultHref : otherHref;
+    }
+  }
+  const source = new SwitchingURL(defaultHref);
+  const api = await import(pathToFileURL(join(root, "dist", "index.js")).href);
+  const bindings = await import(pathToFileURL(bindingPath).href);
+  const first = api.createBundledWasmCompiler({ moduleSource: source });
+  const second = api.createBundledWasmCompiler();
+  const [one, two] = await Promise.all([first, second]);
+  assert.equal(source.reads, 1);
+  assert.equal(bindings.calls.length, 1);
+  assert.deepEqual([...bindings.calls[0].module_or_path], [0, 97, 115, 109, 1, 0, 0, 0]);
+  one.free();
+  two.free();
+});
+
 test("implicit and explicit default URLs share initialization and failures reset identity", async (t) => {
   const root = isolatedPackage(t);
   const bindingPath = join(root, "dist", "bindings", "windrust_wasm.js");
