@@ -67,6 +67,16 @@ export interface CandidateInput {
 export interface StylesheetResult {
   readonly css: string;
   readonly diagnostics: readonly Diagnostic[];
+  /** Declarative plugin configuration paths declared by the stylesheet. */
+  readonly plugins: readonly string[];
+  /** Explicit source-discovery directives declared by the stylesheet. */
+  readonly sources: readonly SourceDirective[];
+}
+
+/** A source-discovery directive parsed by the stylesheet transformer. */
+export interface SourceDirective {
+  readonly kind: "path" | "inline";
+  readonly value: string;
 }
 
 /** A diagnostic returned by the WASM stylesheet transformer. */
@@ -81,6 +91,69 @@ export interface Diagnostic {
   readonly explanation?: string;
   readonly suggestions?: readonly string[];
 }
+
+/**
+ * JSON-compatible payloads from the compiler bindings. The documented keys here
+ * match the existing compiler schema, including its snake_case fields.
+ */
+export type IntrospectionResult = Readonly<Record<string, unknown>>;
+
+export type ResolutionStatus =
+  | "Valid" | "InvalidSyntax" | "Unresolved"
+  | "UnsupportedBrowser" | "Deprecated" | "CompatibilityOnly";
+
+export interface RankedSuggestion {
+  readonly candidate: string;
+  readonly score: number;
+  readonly reason: string;
+}
+
+export interface IntrospectionDiagnostic {
+  readonly severity: NonNullable<Diagnostic["severity"]>;
+  readonly code: string;
+  readonly message: string;
+  readonly span: { readonly start: number; readonly end: number } | null;
+  readonly help: string | null;
+  readonly explanation: string | null;
+  readonly suggestions: readonly RankedSuggestion[];
+}
+
+export type ExplanationResult = IntrospectionResult & {
+  readonly candidate: string;
+  readonly grammar_version: number;
+  readonly parsed: Readonly<Record<string, unknown>> | null;
+  readonly normalized: string;
+  readonly status: ResolutionStatus;
+  readonly css: string | null;
+  readonly diagnostics: readonly IntrospectionDiagnostic[];
+  readonly alternatives: readonly RankedSuggestion[];
+  readonly provenance: readonly { readonly kind: string; readonly key: string; readonly detail: string | null }[];
+  readonly compatibility: string;
+  readonly browser_target: string;
+};
+
+export type ValidationResult = IntrospectionResult & {
+  readonly candidate: string;
+  readonly valid: boolean;
+  readonly status: ResolutionStatus;
+  readonly diagnostics: readonly IntrospectionDiagnostic[];
+  readonly alternatives: readonly RankedSuggestion[];
+};
+
+export type CapabilityResult = IntrospectionResult & {
+  readonly schema_version: number;
+  readonly grammar_version: number;
+  readonly grammar: string;
+  readonly compiler_version: string;
+  readonly active_preset: string;
+  readonly utilities: readonly { readonly id: string; readonly names: readonly string[] }[];
+  readonly variants: readonly { readonly id: string; readonly names: readonly string[] }[];
+  readonly theme: readonly { readonly namespace: string; readonly key: string; readonly value: string }[];
+  readonly diagnostics: readonly { readonly code: string; readonly severity: string; readonly explanation: string }[];
+  readonly compatibility_profiles: readonly string[];
+  readonly extraction_modes: readonly string[];
+  readonly browser_target: string;
+};
 
 /** A generated WASM module containing the compiler constructor. */
 export interface WasmModule {
@@ -98,4 +171,126 @@ export function createWasmCompiler(
     throw new Error("WASM module does not export WasmCompiler");
   }
   return new module.WasmCompiler(pretty, configSource ?? undefined, browserTarget ?? undefined);
+}
+
+/** Options for initializing the bundled runtime and constructing a compiler. */
+export interface WasmCompilerOptions {
+  readonly pretty?: boolean | null;
+  readonly config?: string | null;
+  readonly browserTarget?: string | null;
+  /** Override the bundled URL on the first initialization, for example with bytes read from disk in Node. */
+  readonly moduleSource?: BufferSource | WebAssembly.Module | Request | Response | URL | string;
+}
+
+let initializedBindings: Promise<WasmModule> | undefined;
+
+/** Initializes the packaged WASM module and creates a separate compiler instance. */
+export async function createBundledWasmCompiler(options: WasmCompilerOptions = {}): Promise<WasmCompiler> {
+  initializedBindings ??= import("./bindings/windrust_wasm.js").then(async (bindings) => {
+    const source = options.moduleSource;
+    await bindings.default(source === undefined ? undefined : { module_or_path: source });
+    return bindings;
+  }).catch((error: unknown) => {
+    initializedBindings = undefined;
+    throw error;
+  });
+
+  return createWasmCompiler(
+    await initializedBindings,
+    options.pretty === undefined ? false : options.pretty,
+    options.config,
+    options.browserTarget
+  );
+}
+
+/** WASM compiler facade with the same source and introspection calls as the Node adapter. */
+export class WasmCompilerAdapter {
+  private compiler: WasmCompiler | undefined;
+
+  public constructor(compiler: WasmCompiler) {
+    this.compiler = compiler;
+  }
+
+  /** Uses host-language extraction unless the caller supplied candidate spans. */
+  public updateSource(
+    id: string,
+    content: string,
+    path?: string | null,
+    candidates?: readonly CandidateInput[]
+  ): void {
+    const compiler = this.activeCompiler();
+    const extracted = candidates ?? compiler.extractCandidates(content, path);
+    compiler.updateSourceWithCandidates(id, content, path, extracted);
+  }
+
+  public extractCandidates(content: string, path?: string | null): readonly CandidateInput[] {
+    return this.activeCompiler().extractCandidates(content, path);
+  }
+
+  public removeSource(id: string): boolean {
+    return this.activeCompiler().removeSource(id);
+  }
+
+  public build(): BuildResult {
+    return this.activeCompiler().build();
+  }
+
+  public explain(candidate: string): ExplanationResult {
+    return parseIntrospection(this.activeCompiler().explain(candidate)) as ExplanationResult;
+  }
+
+  public validate(candidate: string): ValidationResult {
+    return parseIntrospection(this.activeCompiler().validate(candidate)) as ValidationResult;
+  }
+
+  public capabilities(): CapabilityResult {
+    return parseIntrospection(this.activeCompiler().capabilities()) as CapabilityResult;
+  }
+
+  public mergeClasses(classes: string): string {
+    return this.activeCompiler().mergeClasses(classes);
+  }
+
+  public transformStylesheet(id: string, content: string, path?: string | null): StylesheetResult {
+    return this.activeCompiler().transformStylesheet(id, content, path);
+  }
+
+  /** Releases this compiler. It can safely be disposed more than once. */
+  public dispose(): void {
+    const compiler = this.compiler;
+    this.compiler = undefined;
+    compiler?.free();
+  }
+
+  private activeCompiler(): WasmCompiler {
+    if (!this.compiler) {
+      throw new Error("compiler has been disposed");
+    }
+    return this.compiler;
+  }
+}
+
+/** Wraps an initialized wasm-bindgen module with the Node-compatible compiler methods. */
+export function createWasmCompilerAdapter(
+  module: WasmModule,
+  pretty: boolean | null = false,
+  configSource?: string | null,
+  browserTarget?: string | null
+): WasmCompilerAdapter {
+  return new WasmCompilerAdapter(createWasmCompiler(module, pretty, configSource, browserTarget));
+}
+
+/** Initializes the bundled runtime and returns the Node-compatible compiler facade. */
+export async function createBundledWasmCompilerAdapter(
+  options: WasmCompilerOptions = {}
+): Promise<WasmCompilerAdapter> {
+  return new WasmCompilerAdapter(await createBundledWasmCompiler(options));
+}
+
+function parseIntrospection(value: string): IntrospectionResult {
+  const parsed: unknown = JSON.parse(value);
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error("WASM compiler returned an invalid introspection result");
+  }
+  return { ...parsed };
 }

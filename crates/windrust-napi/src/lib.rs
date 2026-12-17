@@ -388,3 +388,97 @@ fn source_kind(path: Option<&str>) -> SourceKind {
         _ => SourceKind::Framework(Framework::Html),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{js_diagnostic, Compiler, JsCandidate};
+    use napi::Status;
+    use windrust_diagnostics::{Diagnostic, DiagnosticCode, DiagnosticSuggestion, Severity};
+    use windrust_span::{SourceId, Span};
+
+    #[test]
+    fn preserves_diagnostic_metadata_at_the_native_boundary() {
+        for (severity, name) in [
+            (Severity::Error, "error"),
+            (Severity::Warning, "warning"),
+            (Severity::Note, "note"),
+            (Severity::Help, "help"),
+        ] {
+            let diagnostic = Diagnostic::new(severity, DiagnosticCode::new("test.code"), "message")
+                .with_source(SourceId::new("src/App.vue"))
+                .with_span(Span::new(7, 11).expect("ordered span"))
+                .with_help("repair")
+                .with_explanation("reason")
+                .with_suggestion(DiagnosticSuggestion::new("p-4", "use a spacing value"));
+            let output = js_diagnostic(&diagnostic);
+
+            assert_eq!(output.severity, name);
+            assert_eq!(output.code, "test.code");
+            assert_eq!(output.message, "message");
+            assert_eq!(output.source.as_deref(), Some("src/App.vue"));
+            assert_eq!((output.start, output.end), (Some(7), Some(11)));
+            assert_eq!(output.help.as_deref(), Some("repair"));
+            assert_eq!(output.explanation.as_deref(), Some("reason"));
+            assert_eq!(output.suggestions, ["p-4"]);
+        }
+
+        let unlocated =
+            js_diagnostic(&Diagnostic::error(DiagnosticCode::new("test.global"), "message"));
+        assert_eq!((unlocated.source, unlocated.start, unlocated.end), (None, None, None));
+        assert!(unlocated.suggestions.is_empty());
+    }
+
+    #[test]
+    fn extracted_candidates_preserve_utf8_offsets_and_adapter_mode() {
+        let compiler = Compiler::new(None, None, None).expect("default compiler");
+        for (source, path, mode) in [
+            (r#"const element = <div title="é" className="p-4" />;"#, "App.tsx", "ast"),
+            (r#"<div title="é" :class="'p-4'"></div>"#, "App.vue", "static"),
+        ] {
+            let candidates = compiler
+                .extract_candidates(source.to_owned(), Some(path.to_owned()))
+                .expect("fixture extracts");
+            assert_eq!(candidates.len(), 1);
+            let candidate = &candidates[0];
+            let start = usize::try_from(candidate.start).expect("start fits usize");
+            let end = usize::try_from(candidate.end).expect("end fits usize");
+            assert_eq!(candidate.raw, "p-4");
+            assert_eq!(&source[start..end], candidate.raw);
+            assert_eq!(candidate.extraction_mode.as_deref(), Some(mode));
+        }
+    }
+
+    #[test]
+    fn invalid_supplied_candidates_leave_the_last_valid_source_active() {
+        let mut compiler = Compiler::new(None, None, None).expect("default compiler");
+        let id = String::from("src/app.html");
+        compiler.update_source(id.clone(), "p-4".to_owned(), None, None).expect("initial source");
+
+        for (raw, start, end, mode, expected) in [
+            ("p-8", 3, 0, "static", "not ordered"),
+            ("p-8", 0, 3, "unknown", "unknown extraction mode"),
+            ("p-2", 0, 3, "static", "does not match"),
+        ] {
+            let error = compiler
+                .update_source(
+                    id.clone(),
+                    "p-8".to_owned(),
+                    None,
+                    Some(vec![JsCandidate {
+                        raw: raw.to_owned(),
+                        start,
+                        end,
+                        extraction_mode: Some(mode.to_owned()),
+                    }]),
+                )
+                .expect_err("invalid candidate is rejected");
+
+            assert_eq!(error.status, Status::InvalidArg);
+            assert!(error.reason.contains(expected), "{}", error.reason);
+        }
+
+        let output = compiler.build();
+        assert!(output.css.contains(".p-4{"));
+        assert!(!output.css.contains(".p-8{"));
+    }
+}

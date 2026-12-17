@@ -190,3 +190,43 @@ test("dispose releases the native handle and blocks further use", () => {
   assert.throws(() => compiler.transformStylesheet("a.css", "b"), /has been disposed/);
   assert.deepEqual(calls, ["updateSource"]);
 });
+
+test("requests host extraction when candidates are not supplied", () => {
+  const calls = [];
+  class ExtractingCompiler {
+    extractCandidates(content, path) {
+      assert.equal(path, "src/App.tsx");
+      assert.match(content, /className/);
+      return [{ raw: "flex", start: 24, end: 28 }];
+    }
+
+    updateSource(...args) {
+      calls.push(args);
+    }
+
+    removeSource() {
+      return false;
+    }
+
+    build() {
+      return {
+        css: "",
+        diagnostics: [],
+        stats: {
+          sourcesScanned: 1,
+          bytesScanned: 0,
+          candidatesFound: 1,
+          uniqueCandidates: 1,
+          candidatesParsed: 1,
+          cacheHits: 0,
+          rulesGenerated: 0,
+          rulesRemoved: 0
+        }
+      };
+    }
+  }
+
+  const compiler = createCompiler({ native: ExtractingCompiler });
+  compiler.updateSource("src/App.tsx", '<div className="flex" />', "src/App.tsx");
+  assert.deepEqual(calls[0][3], [{ raw: "flex", start: 24, end: 28 }]);
+});

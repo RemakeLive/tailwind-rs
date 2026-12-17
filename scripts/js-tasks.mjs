@@ -49,14 +49,11 @@ const tasks = {
     runCommand(nodeExecutable(), ["--test", "scripts/repo-consistency.test.mjs"], {
       cwd: repositoryRoot
     });
-    run("@windrust/node", "build");
-    run("@windrust/vite", "build");
-    run("@windrust/wasm", "build");
-    run("@windrust/node", "test");
-    run("@windrust/vite", "test");
-    run("@windrust/wasm", "test");
+    runEach("build", TS_PACKAGES);
+    runEach("test", TS_PACKAGES);
   },
   "test:bun"() {
+    runEach("build", ["@windrust/node", "@windrust/bun"]);
     run("@windrust/bun", "test");
   },
   "example-setup"() {

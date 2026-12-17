@@ -1,9 +1,10 @@
 import {
+  BROWSER_TARGETS,
   createCompiler,
   type BrowserTarget,
   type CompileStats,
   type Diagnostic
-} from "../../../../packages/windrust-node/src/index.ts";
+} from "@windrust/node";
 import { loadLabConfig } from "./load-config.ts" with { type: "macro" };
 
 /** Lab compilation modes: utility extraction from markup, or `@apply` stylesheets. */
@@ -40,7 +41,6 @@ export interface LabCompileResult {
   readonly reports: readonly LabCandidateReport[];
 }
 
-const BROWSER_TARGETS: readonly BrowserTarget[] = ["modern", "evergreen", "safari-15", "legacy"];
 const MAX_SOURCE_CHARS = 32_768;
 const MAX_REPORTS = 32;
 
@@ -69,15 +69,16 @@ export function parseLabInput(value: unknown): LabCompileRequest {
   if (value.source.length === 0 || value.source.length > MAX_SOURCE_CHARS) {
     throw new LabInputError(`field \`source\` must be 1..${MAX_SOURCE_CHARS} characters`);
   }
-  const browserTarget = value.browserTarget ?? "modern";
-  if (typeof browserTarget !== "string" || !BROWSER_TARGETS.includes(browserTarget as BrowserTarget)) {
+  const requestedTarget = value.browserTarget ?? "modern";
+  const browserTarget = BROWSER_TARGETS.find((target) => target === requestedTarget);
+  if (!browserTarget) {
     throw new LabInputError(`field \`browserTarget\` must be one of ${BROWSER_TARGETS.join(", ")}`);
   }
   const mode = value.mode ?? "markup";
   if (mode !== "markup" && mode !== "stylesheet") {
     throw new LabInputError("field `mode` must be `markup` or `stylesheet`");
   }
-  return { source: value.source, browserTarget: browserTarget as BrowserTarget, mode };
+  return { source: value.source, browserTarget, mode };
 }
 
 function toAlternatives(value: unknown): readonly string[] {

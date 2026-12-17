@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "bun:test";
-import windrustDefault, { windrust } from "../src/index";
+import windrustDefault, { windrust } from "../dist/index.js";
 
 type SourceMap = Map<string, string>;
 
@@ -518,4 +518,142 @@ async function build(root: string, plugin: ReturnType<typeof windrust>, entry: s
   const outputs = await Promise.all(result.outputs.map((artifact) => artifact.text()));
   const css = outputs.find((contents, index) => result.outputs[index].path.endsWith(".css")) ?? "";
   return { result, css };
+}
+
+test("retains cached modules reached through compact imports and re-exports", async () => {
+  const root = await makeProject({
+    "entry.ts": 'import{classes}from"./barrel.ts"; import "./old.ts"; import "windrust"; console.log(classes);',
+    "barrel.ts": 'export{classes}from"./widget.ts";',
+    "widget.ts": 'export const classes = "flex";',
+    "old.ts": 'export const unused = "p-8";'
+  });
+  try {
+    const entry = join(root, "entry.ts");
+    const hooks = captureHooks(windrust({ native: FakeNativeCompiler }), [entry]);
+    await hooks.start();
+    for (const path of [entry, join(root, "barrel.ts"), join(root, "widget.ts"), join(root, "old.ts")]) {
+      await hooks.load(path, "file");
+    }
+    assert.match(await hooks.css(), /\.flex\{/);
+    assert.match(await hooks.css(), /\.p-8\{/);
+
+    await writeFile(entry, 'import{classes}from"./barrel.ts"; import "windrust"; console.log(classes);');
+    await hooks.start();
+    // Bun may only replay the entry's loader on an incremental rebuild.
+    await hooks.load(entry, "file");
+    const css = await hooks.css();
+    assert.match(css, /\.flex\{/);
+    assert.doesNotMatch(css, /\.p-8\{/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("retains sources for a reachable opaque component and prunes them after it is removed", async () => {
+  const root = await makeProject({
+    "entry.ts": 'import "./widget.vue"; import "windrust";',
+    "widget.vue": '<template><div class="grid" /></template>',
+    "indirect.ts": 'export const classes = "p-8";'
+  });
+  try {
+    const entry = join(root, "entry.ts");
+    const hooks = captureHooks(windrust({ native: FakeNativeCompiler }), [entry]);
+    await hooks.start();
+    for (const path of [entry, join(root, "widget.vue"), join(root, "indirect.ts")]) {
+      await hooks.load(path, "file");
+    }
+    assert.match(await hooks.css(), /\.p-8\{/);
+
+    await hooks.start();
+    await hooks.load(entry, "file");
+    assert.match(await hooks.css(), /\.p-8\{/);
+
+    await writeFile(entry, 'import "windrust";');
+    await hooks.start();
+    await hooks.load(entry, "file");
+    const css = await hooks.css();
+    assert.doesNotMatch(css, /\.grid\{/);
+    assert.doesNotMatch(css, /\.p-8\{/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("re-resolves imports whose unchanged importer was not replayed", async () => {
+  const root = await makeProject({
+    "entry.ts": 'import "./button"; import "windrust";'
+  });
+  try {
+    const entry = join(root, "entry.ts");
+    const directoryButton = join(root, "button");
+    const previous = join(directoryButton, "index.ts");
+    const next = join(root, "button.ts");
+    await mkdir(directoryButton);
+    await writeFile(previous, 'export const classes = "flex";');
+    const hooks = captureHooks(windrust({ native: FakeNativeCompiler }), [entry]);
+    await hooks.start();
+    await hooks.load(entry, "file");
+    await hooks.load(previous, "file");
+    assert.match(await hooks.css(), /\.flex\{/);
+
+    // The new module takes precedence, while the importer text and old module stay on disk.
+    await writeFile(next, 'export const classes = "grid";');
+    await hooks.start();
+    await hooks.load(next, "file");
+    const css = await hooks.css();
+    assert.match(css, /\.grid\{/);
+    assert.doesNotMatch(css, /\.flex\{/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("retries a failed compiler replacement from the next loader", async () => {
+  let attempts = 0;
+  class IntermittentNativeCompiler extends FakeNativeCompiler {
+    public constructor(pretty = false) {
+      super(pretty);
+      if (++attempts === 2) {
+        throw new Error("temporary native loading error");
+      }
+    }
+  }
+
+  const hooks = captureHooks(windrust({ native: IntermittentNativeCompiler }));
+  await hooks.start();
+  assert.throws(() => hooks.start(), /temporary native loading error/);
+  assert.equal(await hooks.css(), "");
+  assert.equal(attempts, 3);
+});
+
+function captureHooks(plugin: ReturnType<typeof windrust>, entrypoints?: readonly string[]) {
+  let onStart: Bun.OnStartCallback | undefined;
+  const loaders: Array<{ filter: RegExp; namespace: string; load: Bun.OnLoadCallback }> = [];
+  const builder = {
+    config: { entrypoints },
+    onStart(callback: Bun.OnStartCallback) { onStart = callback; },
+    onResolve() {},
+    onLoad(options: { filter: RegExp; namespace: string }, callback: Bun.OnLoadCallback) {
+      loaders.push({ ...options, load: callback });
+    },
+    onEnd() {}
+  } as unknown as Parameters<typeof plugin.setup>[0];
+  plugin.setup(builder);
+  assert.ok(onStart);
+  const load = (path: string, namespace: string) => {
+    const loader = loaders.find((entry) => entry.namespace === namespace && entry.filter.test(path));
+    assert.ok(loader, `missing ${namespace} loader for ${path}`);
+    return loader.load({ path, namespace, loader: "file", defer: async () => {} });
+  };
+
+  return {
+    start: onStart,
+    load,
+    async css(): Promise<string> {
+      const result = await load("generated.css", "windrust");
+      assert.ok(result && "contents" in result);
+      assert.equal(typeof result.contents, "string");
+      return result.contents as string;
+    }
+  };
 }

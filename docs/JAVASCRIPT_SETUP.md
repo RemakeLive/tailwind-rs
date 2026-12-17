@@ -19,7 +19,10 @@ npm run build
 The native step uses `@napi-rs/cli` to compile `crates/windrust-napi` and places a platform
 `.node` file in `packages/windrust-napi`. Rerun that step if the loader reports a missing
 binding. The TypeScript step builds the Node, Bun, Vite, and WASM wrappers. The root scripts
-also run through `bun run`.
+also run through `bun run`. The workspace `npm test` builds the TypeScript
+adapters and runs their mocked suites, including Bun 1.4 or later. The explicit
+`npm run test:native --workspace=@windrust/node` checks the built native binding
+and fails if it cannot load.
 
 The CI release matrix builds Linux x64 GNU, Windows x64 MSVC, macOS ARM64, and macOS x64. The
 [release guide](./RELEASE.md) covers packaging those targets. See the

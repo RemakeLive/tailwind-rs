@@ -48,8 +48,68 @@ export interface SourceDirective {
   readonly value: string;
 }
 
-/** Machine-readable result returned by candidate introspection methods. */
+/**
+ * JSON-compatible payloads from the compiler bindings. The documented keys here
+ * match the existing compiler schema, including its snake_case fields.
+ */
 export type IntrospectionResult = Readonly<Record<string, unknown>>;
+
+export type ResolutionStatus =
+  | "Valid" | "InvalidSyntax" | "Unresolved"
+  | "UnsupportedBrowser" | "Deprecated" | "CompatibilityOnly";
+
+export interface RankedSuggestion {
+  readonly candidate: string;
+  readonly score: number;
+  readonly reason: string;
+}
+
+export interface IntrospectionDiagnostic {
+  readonly severity: NonNullable<Diagnostic["severity"]>;
+  readonly code: string;
+  readonly message: string;
+  readonly span: { readonly start: number; readonly end: number } | null;
+  readonly help: string | null;
+  readonly explanation: string | null;
+  readonly suggestions: readonly RankedSuggestion[];
+}
+
+export type ExplanationResult = IntrospectionResult & {
+  readonly candidate: string;
+  readonly grammar_version: number;
+  readonly parsed: Readonly<Record<string, unknown>> | null;
+  readonly normalized: string;
+  readonly status: ResolutionStatus;
+  readonly css: string | null;
+  readonly diagnostics: readonly IntrospectionDiagnostic[];
+  readonly alternatives: readonly RankedSuggestion[];
+  readonly provenance: readonly { readonly kind: string; readonly key: string; readonly detail: string | null }[];
+  readonly compatibility: string;
+  readonly browser_target: string;
+};
+
+export type ValidationResult = IntrospectionResult & {
+  readonly candidate: string;
+  readonly valid: boolean;
+  readonly status: ResolutionStatus;
+  readonly diagnostics: readonly IntrospectionDiagnostic[];
+  readonly alternatives: readonly RankedSuggestion[];
+};
+
+export type CapabilityResult = IntrospectionResult & {
+  readonly schema_version: number;
+  readonly grammar_version: number;
+  readonly grammar: string;
+  readonly compiler_version: string;
+  readonly active_preset: string;
+  readonly utilities: readonly { readonly id: string; readonly names: readonly string[] }[];
+  readonly variants: readonly { readonly id: string; readonly names: readonly string[] }[];
+  readonly theme: readonly { readonly namespace: string; readonly key: string; readonly value: string }[];
+  readonly diagnostics: readonly { readonly code: string; readonly severity: string; readonly explanation: string }[];
+  readonly compatibility_profiles: readonly string[];
+  readonly extraction_modes: readonly string[];
+  readonly browser_target: string;
+};
 
 /** The native compiler surface consumed by this adapter. */
 export interface NativeCompiler {
@@ -73,8 +133,11 @@ export interface CandidateInput {
   readonly extractionMode?: "text" | "static" | "ast" | "hybrid";
 }
 
-/** A native compiler constructor, injectable for tests and alternate loaders. */
-export type BrowserTarget = "modern" | "evergreen" | "safari-15" | "legacy";
+/** Browser capability targets supported by the compiler adapter. */
+export const BROWSER_TARGETS = ["modern", "evergreen", "safari-15", "legacy"] as const;
+
+/** Selects which browser compatibility diagnostics the compiler reports. */
+export type BrowserTarget = typeof BROWSER_TARGETS[number];
 
 /** A native compiler constructor, injectable for tests and alternate loaders. */
 export type NativeCompilerFactory = new (
@@ -140,30 +203,30 @@ export class Compiler {
   }
 
   /** Explains one candidate through the native registry-backed introspection API. */
-  public explain(candidate: string): IntrospectionResult {
+  public explain(candidate: string): ExplanationResult {
     const native = this.activeNative();
     if (!native.explain) {
       throw new Error("native compiler does not expose candidate explanation");
     }
-    return normalizeIntrospectionResult(native.explain(candidate));
+    return normalizeIntrospectionResult(native.explain(candidate)) as ExplanationResult;
   }
 
   /** Validates one candidate through the native registry-backed introspection API. */
-  public validate(candidate: string): IntrospectionResult {
+  public validate(candidate: string): ValidationResult {
     const native = this.activeNative();
     if (!native.validate) {
       throw new Error("native compiler does not expose candidate validation");
     }
-    return normalizeIntrospectionResult(native.validate(candidate));
+    return normalizeIntrospectionResult(native.validate(candidate)) as ValidationResult;
   }
 
   /** Returns the active machine-readable capability manifest. */
-  public capabilities(): IntrospectionResult {
+  public capabilities(): CapabilityResult {
     const native = this.activeNative();
     if (!native.capabilities) {
       throw new Error("native compiler does not expose capability metadata");
     }
-    return normalizeIntrospectionResult(native.capabilities());
+    return normalizeIntrospectionResult(native.capabilities()) as CapabilityResult;
   }
 
   /** Merges conflicting classes through the native semantic registry. */

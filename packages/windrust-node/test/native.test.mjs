@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createCompiler } from "../dist/index.js";
+
 let NativeCompiler;
 try {
   ({ Compiler: NativeCompiler } = await import("@windrust/napi"));
-} catch {
-  NativeCompiler = undefined;
+} catch (error) {
+  throw new Error("Native tests require a loadable @windrust/napi binding. Run npm run build:native first.", { cause: error });
 }
+assert.equal(typeof NativeCompiler, "function", "@windrust/napi must export a Compiler constructor");
 
-test("native adapter uses SWC extraction for TSX", { skip: !NativeCompiler }, async () => {
-  const { createCompiler } = await import("../dist/index.js");
+test("native adapter uses SWC extraction for TSX", () => {
   const compiler = createCompiler({ native: NativeCompiler });
 
   compiler.updateSource(
@@ -24,8 +26,7 @@ test("native adapter uses SWC extraction for TSX", { skip: !NativeCompiler }, as
   assert.equal(result.diagnostics.length, 0);
 });
 
-test("native adapter transforms authored @apply CSS", { skip: !NativeCompiler }, async () => {
-  const { createCompiler } = await import("../dist/index.js");
+test("native adapter transforms authored @apply CSS", () => {
   const compiler = createCompiler({ native: NativeCompiler });
   const result = compiler.transformStylesheet(
     "src/app.css",
@@ -39,8 +40,7 @@ test("native adapter transforms authored @apply CSS", { skip: !NativeCompiler },
   assert.equal(result.diagnostics.length, 0);
 });
 
-test("native adapter carries CSS-first config, extraction metadata, and browser diagnostics", { skip: !NativeCompiler }, async () => {
-  const { createCompiler } = await import("../dist/index.js");
+test("native adapter carries CSS-first config, extraction metadata, and browser diagnostics", () => {
   const compiler = createCompiler({
     native: NativeCompiler,
     browserTarget: "safari-15",
@@ -76,47 +76,4 @@ test("native adapter carries CSS-first config, extraction metadata, and browser 
   assert.equal(capabilities.grammar_version, 2);
   assert.ok(capabilities.utilities.length >= 400);
   assert.equal(capabilities.browser_target, "safari-15");
-});
-
-test("requests host extraction when candidates are not supplied", () => {
-  const calls = [];
-  class ExtractingCompiler {
-    extractCandidates(content, path) {
-      assert.equal(path, "src/App.tsx");
-      assert.match(content, /className/);
-      return [{ raw: "flex", start: 24, end: 28 }];
-    }
-
-    updateSource(...args) {
-      calls.push(args);
-    }
-
-    removeSource() {
-      return false;
-    }
-
-    build() {
-      return {
-        css: "",
-        diagnostics: [],
-        stats: {
-          sourcesScanned: 1,
-          bytesScanned: 0,
-          candidatesFound: 1,
-          uniqueCandidates: 1,
-          candidatesParsed: 1,
-          cacheHits: 0,
-          rulesGenerated: 0,
-          rulesRemoved: 0
-        }
-      };
-    }
-  }
-
-  // Importing the adapter here keeps this contract test independent of an installed native binary.
-  return import("../dist/index.js").then(({ createCompiler }) => {
-    const compiler = createCompiler({ native: ExtractingCompiler });
-    compiler.updateSource("src/App.tsx", '<div className="flex" />', "src/App.tsx");
-    assert.deepEqual(calls[0][3], [{ raw: "flex", start: 24, end: 28 }]);
-  });
 });

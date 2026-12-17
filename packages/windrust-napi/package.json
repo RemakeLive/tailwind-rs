@@ -13,6 +13,7 @@
   "scripts": {
     "build:native": "napi build --manifest-path ../../crates/windrust-napi/Cargo.toml --output-dir . --platform --release",
     "prepare:release": "napi pre-publish --cwd . --no-gh-release --skip-optional-publish",
+    "prepack": "node ../../scripts/validate-package-content.mjs --native-prepack",
     "prepublishOnly": "napi pre-publish --cwd ."
   },
   "napi": {

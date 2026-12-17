@@ -1,7 +1,7 @@
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { windrust } from "../../../packages/windrust-bun/src/index.ts";
+import { windrust } from "@windrust/bun";
 import { buildProduction } from "./production-build.ts";
 import { catalog, categoryDefinitions } from "./catalog.ts";
 import { formatHashRoute, parseHashRoute } from "./hooks/useHashRoute.ts";

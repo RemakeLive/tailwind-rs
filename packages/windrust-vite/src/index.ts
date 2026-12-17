@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 
 import {
   createCompiler,
+  type BuildResult,
   type Compiler,
   type CompilerOptions,
   type Diagnostic,
@@ -58,8 +59,14 @@ export interface ViteTransformResult {
 export interface WindRustVitePlugin {
   readonly name: "windrust";
   readonly enforce: "pre";
-  configResolved(config: { root: string; publicDir: string | false; build: { outDir: string } }): void;
+  configResolved(config: {
+    root: string;
+    publicDir: string | false;
+    build: { outDir: string };
+    command?: "build" | "serve";
+  }): void;
   buildStart(this: { addWatchFile(file: string): void }): Promise<void>;
+  buildEnd(this: VitePluginContext, error?: Error): void;
   resolveId(id: string): string | undefined;
   load(id: string): string | undefined;
   transform(this: VitePluginContext, code: string, id: string): Promise<ViteTransformResult | null>;
@@ -81,6 +88,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
   const include = options.include ?? [/\.(?:html?|astro|(?:m|c)?jsx?|(?:m|c)?tsx?|vue|svelte)$/i];
 
   let root = "";
+  let serving = false;
   let excludedDirectories = new Set<string>();
   let vueSources = new Set<string>();
 
@@ -94,24 +102,46 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
     });
   };
 
-  const reportDiagnostics = (
-    diagnostics: readonly Diagnostic[],
-    context: VitePluginContext | undefined
-  ): void => {
-    if (!context) {
+  const sourceContents = new Map<string, string>();
+  let cachedBuild: BuildResult | undefined;
+  let reportedWarnings = new Set<string>();
+
+  const updateSource = (id: string, source: string): void => {
+    if (sourceContents.get(id) === source) {
       return;
     }
-    for (const diagnostic of diagnostics) {
-      const location = diagnostic.source ?? "";
-      const span = diagnostic.start === undefined ? "" : `${diagnostic.start}-${diagnostic.end ?? diagnostic.start}`;
-      const suffix = span ? `${location ? ":" : ""}${span}` : "";
-      const message = `${location}${suffix}: ${diagnostic.message} [${diagnostic.code}]${diagnostic.help ? `; ${diagnostic.help}` : ""}`;
-      if (diagnostic.severity === "error" || diagnostic.severity === undefined) {
-        context.error(message);
-      } else {
-        context.warn(message);
+    compiler.updateSource(id, source, id);
+    sourceContents.set(id, source);
+    cachedBuild = undefined;
+  };
+
+  const removeSource = (id: string): void => {
+    if (compiler.removeSource(id)) {
+      cachedBuild = undefined;
+    }
+    sourceContents.delete(id);
+  };
+
+  const buildCss = (logger?: { warn(message: string): void; error(message: string): void }): string => {
+    const result = cachedBuild ??= compiler.build();
+    const { errors, warnings } = formatDiagnostics(result.diagnostics);
+    const currentWarnings = new Set(warnings);
+    for (const warning of currentWarnings) {
+      if (!reportedWarnings.has(warning)) {
+        if (logger) {
+          logger.warn(warning);
+        } else {
+          console.warn(warning);
+        }
       }
     }
+    reportedWarnings = currentWarnings;
+    if (errors.length > 0) {
+      const message = errors.join("\n");
+      logger?.error(message);
+      throw new Error(message);
+    }
+    return result.css;
   };
 
   return {
@@ -119,6 +149,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
     enforce: "pre",
     configResolved(config): void {
       root = config.root;
+      serving = config.command === "serve";
       excludedDirectories = new Set([resolve(root, config.build.outDir)]);
       if (config.publicDir) {
         excludedDirectories.add(resolve(root, config.publicDir));
@@ -132,17 +163,23 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
       for await (const file of vueFiles(root, excludedDirectories)) {
         if (shouldInclude(file)) {
           const id = normalizeModuleId(file);
-          compiler.updateSource(id, await readFile(file, "utf8"), id);
+          updateSource(id, await readFile(file, "utf8"));
           nextVueSources.add(id);
           this.addWatchFile(file);
         }
       }
       for (const id of vueSources) {
         if (!nextVueSources.has(id)) {
-          compiler.removeSource(id);
+          removeSource(id);
         }
       }
       vueSources = nextVueSources;
+    },
+    buildEnd(this: VitePluginContext, error?: Error): void {
+      // Production can batch source diagnostics until the module graph is complete.
+      if (!serving && !error && sourceContents.size > 0) {
+        buildCss(this);
+      }
     },
     resolveId(id: string): string | undefined {
       if (id === virtualModuleId || (options.virtualModuleId === undefined && id === "virtual:utilitycss.css")) {
@@ -154,31 +191,27 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
       if (id !== resolvedVirtualId) {
         return undefined;
       }
-      const result = compiler.build();
-      const errors = result.diagnostics.filter(
-        (diagnostic) => diagnostic.severity === "error" || diagnostic.severity === undefined
-      );
-      for (const diagnostic of result.diagnostics) {
-        if (diagnostic.severity !== "error" && diagnostic.severity !== undefined) {
-          console.warn(formatDiagnostic(diagnostic));
-        }
-      }
-      if (errors.length > 0) {
-        throw new Error(errors.map((diagnostic) => formatDiagnostic(diagnostic)).join("\n"));
-      }
-      return result.css;
+      return buildCss();
     },
     async transform(this: VitePluginContext, code: string, id: string): Promise<ViteTransformResult | null> {
       const normalizedId = normalizeModuleId(id);
       if (isCss(normalizedId)) {
         const result: StylesheetResult = compiler.transformStylesheet(normalizedId, code, normalizedId);
-        reportDiagnostics(result.diagnostics, this);
+        const { errors, warnings } = formatDiagnostics(result.diagnostics);
+        for (const warning of warnings) {
+          this.warn(warning);
+        }
+        if (errors.length > 0) {
+          this.error(errors.join("\n"));
+        }
         return { code: result.css, map: null };
       }
       // Vue submodules contain compiled JavaScript and share the SFC's normalized ID.
       if (shouldInclude(normalizedId) && !(/\.vue$/i.test(normalizedId) && /[?#]/.test(id))) {
-        compiler.updateSource(normalizedId, code, normalizedId);
-        reportDiagnostics(compiler.build().diagnostics, this);
+        updateSource(normalizedId, code);
+        if (serving) {
+          buildCss(this);
+        }
       }
       return null;
     },
@@ -193,11 +226,11 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
       }
       if (shouldInclude(normalizedId)) {
         if (context.event?.type === "delete") {
-          compiler.removeSource(normalizedId);
+          removeSource(normalizedId);
         } else {
-          compiler.updateSource(normalizedId, await context.read(), normalizedId);
+          updateSource(normalizedId, await context.read());
         }
-        reportHotUpdateDiagnostics(compiler.build().diagnostics, context);
+        buildCss(context.server.config?.logger);
         const virtualModule = await context.server.moduleGraph.getModuleById(resolvedVirtualId);
         if (virtualModule) {
           context.server.moduleGraph.invalidateModule(virtualModule);
@@ -208,7 +241,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
     watchChange(id: string, change: ViteWatchChange): void {
       const normalizedId = normalizeModuleId(id);
       if (change.event === "delete" && shouldInclude(normalizedId)) {
-        compiler.removeSource(normalizedId);
+        removeSource(normalizedId);
       }
     }
   };
@@ -251,18 +284,30 @@ function reportHotUpdateDiagnostics(
   diagnostics: readonly Diagnostic[],
   context: ViteHotUpdateContext
 ): void {
-  for (const diagnostic of diagnostics) {
-    const message = formatDiagnostic(diagnostic);
-    if (diagnostic.severity === "error" || diagnostic.severity === undefined) {
-      context.server.config?.logger?.error(message);
-      throw new Error(message);
-    }
-    if (context.server.config?.logger) {
-      context.server.config.logger.warn(message);
+  const { errors, warnings } = formatDiagnostics(diagnostics);
+  const logger = context.server.config?.logger;
+  for (const warning of warnings) {
+    if (logger) {
+      logger.warn(warning);
     } else {
-      console.warn(message);
+      console.warn(warning);
     }
   }
+  if (errors.length > 0) {
+    const message = errors.join("\n");
+    logger?.error(message);
+    throw new Error(message);
+  }
+}
+
+function formatDiagnostics(diagnostics: readonly Diagnostic[]): { errors: string[]; warnings: string[] } {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  for (const diagnostic of diagnostics) {
+    const messages = diagnostic.severity === "error" || diagnostic.severity === undefined ? errors : warnings;
+    messages.push(formatDiagnostic(diagnostic));
+  }
+  return { errors, warnings };
 }
 
 function formatDiagnostic(diagnostic: Diagnostic): string {

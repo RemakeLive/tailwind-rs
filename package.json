@@ -11,6 +11,7 @@
     "validate:packages": "node scripts/validate-package-content.mjs",
     "smoke:packed-node": "node scripts/smoke-packed-node.mjs",
     "smoke:packed-bun": "node scripts/smoke-packed-bun.mjs",
+    "smoke:packed-wasm": "node scripts/wasm-runtime-smoke.mjs",
     "smoke:vite": "node scripts/vite-build-smoke.mjs",
     "release:check": "node scripts/release-check.mjs",
     "release:check:strict": "node scripts/release-check.mjs --strict",

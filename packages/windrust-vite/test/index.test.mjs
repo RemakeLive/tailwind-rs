@@ -66,7 +66,7 @@ test("keeps one compiler across transforms and invalidates the virtual module", 
 
   assert.deepEqual(returned, modules);
   assert.equal(plugin.load("\u0000virtual:windrust.css"), ".p-4{padding:1rem;}");
-  assert.equal(updates.length, 2);
+  assert.equal(updates.length, 1);
   assert.equal(invalidated, true);
 });
 
@@ -527,31 +527,29 @@ test("includes .htm sources like .html", async () => {
   ]);
 });
 
-test("forwards compiler diagnostics to the Vite hook context", async () => {
+test("builds once per source revision and reports aggregate diagnostics at the CSS boundary", async () => {
+  let builds = 0;
+  const updates = [];
   const warnings = [];
-  class FakeNativeCompiler {
-    updateSource() {}
-    removeSource() {
-      return false;
-    }
+  const diagnostics = [
+    { severity: "error", code: "e.first", message: "first error", source: "src/first.html" },
+    { severity: "warning", code: "w.fixture", message: "warning", source: "src/second.html" },
+    { severity: "error", code: "e.second", message: "second error", source: "src/second.html" }
+  ];
+  class DiagnosticCompiler {
+    updateSource(id) { updates.push(id); }
+    removeSource() { return false; }
     build() {
+      builds++;
       return {
         css: "",
-        diagnostics: [{
-          severity: "warning",
-          code: "fixture.warning",
-          message: "fixture warning",
-          source: "src/app.html",
-          start: 4,
-          end: 8,
-          help: "fix the fixture"
-        }],
+        diagnostics,
         stats: {
-          sourcesScanned: 1,
-          bytesScanned: 1,
-          candidatesFound: 1,
-          uniqueCandidates: 1,
-          candidatesParsed: 1,
+          sourcesScanned: 2,
+          bytesScanned: 2,
+          candidatesFound: 2,
+          uniqueCandidates: 2,
+          candidatesParsed: 2,
           cacheHits: 0,
           rulesGenerated: 0,
           rulesRemoved: 0
@@ -560,14 +558,99 @@ test("forwards compiler diagnostics to the Vite hook context", async () => {
     }
   }
 
-  const plugin = windrust({ native: FakeNativeCompiler });
-  await plugin.transform.call(
-    { warn: (message) => warnings.push(message), error: () => { throw new Error("unexpected error"); } },
-    "<div />",
-    "src/app.html"
-  );
+  const plugin = windrust({ native: DiagnosticCompiler });
+  const cssId = plugin.resolveId("virtual:windrust.css");
+  await plugin.transform("<div />", "src/first.html");
+  await plugin.transform("<div />", "src/second.html");
+  assert.deepEqual(updates, ["src/first.html", "src/second.html"]);
+  assert.equal(builds, 0);
 
-  assert.deepEqual(warnings, [
-    "src/app.html:4-8: fixture warning [fixture.warning]; fix the fixture"
-  ]);
+  const originalWarn = console.warn;
+  console.warn = (message) => warnings.push(message);
+  try {
+    for (let iteration = 0; iteration < 2; iteration++) {
+      assert.throws(() => plugin.load(cssId), /first error \[e\.first\][\s\S]*second error \[e\.second\]/);
+    }
+    assert.equal(builds, 1);
+    assert.deepEqual(warnings, ["src/second.html: warning [w.fixture]"]);
+    await plugin.transform("<div class='flex' />", "src/second.html");
+    assert.throws(() => plugin.load(cssId), /first error/);
+    assert.equal(builds, 2);
+  } finally {
+    console.warn = originalWarn;
+  }
 });
+
+for (const loadVirtualCss of [false, true]) {
+  test(`reports production source errors at build end with ${loadVirtualCss ? "an early" : "no"} virtual CSS load`, async () => {
+    const { plugin, context, warnings, builds } = diagnosticPlugin("build");
+    await plugin.transform.call(context, "<div />", "src/entry.tsx");
+    if (loadVirtualCss) {
+      const cssId = plugin.resolveId("virtual:windrust.css");
+      const originalWarn = console.warn;
+      console.warn = context.warn;
+      try {
+        assert.equal(plugin.load(cssId), "");
+      } finally {
+        console.warn = originalWarn;
+      }
+    }
+    await plugin.transform.call(context, "<div />", "src/late.tsx");
+
+    assert.equal(builds(), loadVirtualCss ? 1 : 0);
+    assert.throws(() => plugin.buildEnd.call(context), /src\/late\.tsx: invalid candidate/);
+    assert.equal(builds(), loadVirtualCss ? 2 : 1);
+    assert.deepEqual(warnings, ["src/entry.tsx: candidate warning [w.fixture]"]);
+  });
+}
+
+test("reports development source errors and reuses diagnostics when a transform retries", async () => {
+  const { plugin, context, warnings, builds } = diagnosticPlugin("serve");
+  await plugin.transform.call(context, "<div />", "src/entry.tsx");
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(
+      plugin.transform.call(context, "<div />", "src/late.tsx"),
+      /src\/late\.tsx: invalid candidate/
+    );
+  }
+  assert.equal(builds(), 2);
+  assert.deepEqual(warnings, ["src/entry.tsx: candidate warning [w.fixture]"]);
+});
+
+function diagnosticPlugin(command) {
+  let builds = 0;
+  const warnings = [];
+  const diagnostics = [{ severity: "warning", code: "w.fixture", message: "candidate warning", source: "src/entry.tsx" }];
+  class DiagnosticCompiler {
+    updateSource(id) {
+      if (id === "src/late.tsx") {
+        diagnostics.push({ severity: "error", code: "e.fixture", message: "invalid candidate", source: id });
+      }
+    }
+    build() {
+      builds++;
+      return {
+        css: "",
+        diagnostics,
+        stats: {
+          sourcesScanned: 0,
+          bytesScanned: 0,
+          candidatesFound: 0,
+          uniqueCandidates: 0,
+          candidatesParsed: 0,
+          cacheHits: 0,
+          rulesGenerated: 0,
+          rulesRemoved: 0
+        }
+      };
+    }
+  }
+  const plugin = windrust({ native: DiagnosticCompiler });
+  plugin.configResolved({ root: ".", publicDir: false, build: { outDir: "dist" }, command });
+  const context = {
+    warn: (message) => warnings.push(message),
+    error: (message) => { throw new Error(message); }
+  };
+  return { plugin, context, warnings, builds: () => builds };
+}
