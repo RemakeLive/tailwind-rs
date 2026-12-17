@@ -125,6 +125,14 @@ WASM bindings for Deno/browser-compatible hosts when justified.
 Versioned plain-data request/response messages for external hosts. It may depend on the compiler
 facade, but MUST NOT expose internal AST or CSS IR implementation details.
 
+Version 2 accepts `{"type":"initialize","protocolVersion":2}` and the optional
+`configSource` (declarative JSON or CSS) and `pretty` fields. When present,
+`pretty` overrides the config's output mode. Unknown request fields are rejected.
+Existing response keys remain unchanged, including snake_case build counters and
+introspection payloads. The protocol bounds each JSON request and combined typed
+string payload to 16 MiB and permits up to 100,000 explicit candidates per source
+update. Stream transports SHOULD enforce the byte limit while framing messages.
+
 ### `windrust-swc`
 
 AST-assisted candidate extractor for JavaScript-family sources. It may depend on SWC crates and

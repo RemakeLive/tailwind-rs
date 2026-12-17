@@ -8,20 +8,29 @@
 
 use std::{error::Error, fmt};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use windrust_compiler::{
-    CandidateInput, CompatibilityProfile, Compiler, CompilerConfig, ExplainRequest, SourceInput,
+    CandidateInput, CompatibilityProfile, Compiler, CompilerConfig, CompilerError, ExplainRequest,
+    SourceInput,
 };
+use windrust_config::{parse_css, parse_json, ConfigError};
 use windrust_css_ir::CssSerializationMode;
-use windrust_diagnostics::Severity;
+use windrust_diagnostics::{Diagnostic, Severity};
 use windrust_scanner::ExtractionMode;
 use windrust_span::{SourceId, Span};
 
 /// Current request/response schema version.
 pub const PROTOCOL_VERSION: u16 = 2;
 
+/// Maximum raw JSON request length or combined string payload of a typed request, in bytes.
+pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum explicitly supplied candidates in one source update.
+pub const MAX_REQUEST_CANDIDATES: usize = 100_000;
+
 /// A candidate supplied by an AST-assisted host extractor.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProtocolCandidate {
     /// Candidate text, which MUST match the source span exactly.
     pub raw: String,
@@ -36,16 +45,19 @@ pub struct ProtocolCandidate {
 
 /// A versioned compiler request.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum ProtocolRequest {
     /// Starts or resets a compiler session.
     Initialize {
         /// Request schema version.
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
-        /// Whether CSS should use readable formatting.
-        #[serde(default)]
-        pretty: bool,
+        /// Optional override of CSS formatting from the supplied configuration.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pretty: Option<bool>,
+        /// Optional declarative JSON or CSS configuration text.
+        #[serde(rename = "configSource", default, skip_serializing_if = "Option::is_none")]
+        config_source: Option<String>,
     },
     /// Inserts or replaces one source unit.
     UpdateSource {
@@ -65,6 +77,7 @@ pub enum ProtocolRequest {
         id: String,
     },
     /// Builds the current source set.
+    #[serde(deserialize_with = "deserialize_empty_payload")]
     Build,
     /// Explains one candidate without mutating the compiler session.
     Explain {
@@ -83,13 +96,16 @@ pub enum ProtocolRequest {
         compatibility: Option<String>,
     },
     /// Returns the active registry, grammar, theme, and diagnostic manifest.
+    #[serde(deserialize_with = "deserialize_empty_payload")]
     Capabilities,
     /// Removes all sources and cached semantic results.
+    #[serde(deserialize_with = "deserialize_empty_payload")]
     Reset,
 }
 
 /// A structured diagnostic transported across process or runtime boundaries.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProtocolDiagnostic {
     /// Stable severity name.
     pub severity: String,
@@ -115,6 +131,7 @@ pub struct ProtocolDiagnostic {
 
 /// Build counters transported across process or runtime boundaries.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProtocolStats {
     /// Number of source units scanned on updates.
     pub sources_scanned: u64,
@@ -136,6 +153,7 @@ pub struct ProtocolStats {
 
 /// A compiler build result transported across process or runtime boundaries.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProtocolBuildResult {
     /// Serialized CSS output.
     pub css: String,
@@ -147,7 +165,7 @@ pub struct ProtocolBuildResult {
 
 /// A versioned compiler response.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum ProtocolResponse {
     /// Session initialization succeeded.
     Initialized {
@@ -156,6 +174,7 @@ pub enum ProtocolResponse {
         protocol_version: u16,
     },
     /// Source update succeeded.
+    #[serde(deserialize_with = "deserialize_empty_payload")]
     Updated,
     /// Source removal completed.
     Removed {
@@ -183,7 +202,17 @@ pub enum ProtocolResponse {
         result: serde_json::Value,
     },
     /// All sources and caches were cleared.
+    #[serde(deserialize_with = "deserialize_empty_payload")]
     Reset,
+}
+
+// Serde's internally tagged unit variants otherwise ignore extra fields even
+// when the enum denies unknown fields.
+fn deserialize_empty_payload<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+    Empty::deserialize(deserializer).map(|_| ())
 }
 
 /// Errors raised while decoding or handling protocol messages.
@@ -195,8 +224,20 @@ pub enum ProtocolError {
     UnsupportedVersion(u16),
     /// A request requiring a compiler arrived before initialization.
     NotInitialized,
+    /// The initialization configuration could not be parsed or validated.
+    InvalidConfig(ConfigError),
+    /// The JSON message or typed string payload exceeded the request byte limit.
+    RequestTooLarge {
+        /// Rejected request length in bytes.
+        length: usize,
+    },
+    /// A source update supplied too many candidates.
+    TooManyCandidates {
+        /// Number of supplied candidates.
+        count: usize,
+    },
     /// The compiler rejected a request.
-    Compiler(windrust_compiler::CompilerError),
+    Compiler(CompilerError),
     /// A candidate used an invalid half-open span.
     InvalidCandidateSpan {
         /// Inclusive start byte offset.
@@ -218,9 +259,17 @@ impl fmt::Display for ProtocolError {
                 write!(formatter, "unsupported protocol version {version}")
             }
             Self::NotInitialized => formatter.write_str("protocol session is not initialized"),
+            Self::InvalidConfig(error) => write!(formatter, "invalid protocol configuration: {error}"),
+            Self::RequestTooLarge { length } => {
+                write!(formatter, "protocol request exceeds {MAX_REQUEST_BYTES} bytes ({length} bytes)")
+            }
+            Self::TooManyCandidates { count } => write!(
+                formatter,
+                "protocol source update exceeds {MAX_REQUEST_CANDIDATES} candidates ({count} supplied)"
+            ),
             Self::Compiler(error) => error.fmt(formatter),
             Self::InvalidCandidateSpan { start, end } => {
-                write!(formatter, "candidate span {start}..{end} is not ordered")
+                write!(formatter, "candidate span {start}..{end} does not identify the supplied text as a valid source byte range")
             }
             Self::InvalidExtractionMode(mode) => {
                 write!(formatter, "unknown extraction mode `{mode}`")
@@ -232,7 +281,26 @@ impl fmt::Display for ProtocolError {
     }
 }
 
-impl Error for ProtocolError {}
+impl Error for ProtocolError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidConfig(error) => Some(error),
+            Self::Compiler(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<CompilerError> for ProtocolError {
+    fn from(error: CompilerError) -> Self {
+        match error {
+            CompilerError::InvalidCandidateSpan { span, .. } => {
+                Self::InvalidCandidateSpan { start: span.start(), end: span.end() }
+            }
+            error => Self::Compiler(error),
+        }
+    }
+}
 
 /// A stateful request handler for line-oriented or embedded protocol users.
 #[derive(Debug, Default)]
@@ -249,18 +317,37 @@ impl ProtocolSession {
 
     /// Handles one typed request.
     pub fn handle(&mut self, request: ProtocolRequest) -> Result<ProtocolResponse, ProtocolError> {
+        validate_request_size(&request)?;
         match request {
-            ProtocolRequest::Initialize { protocol_version, pretty } => {
+            ProtocolRequest::Initialize { protocol_version, pretty, config_source } => {
                 if protocol_version != PROTOCOL_VERSION {
                     return Err(ProtocolError::UnsupportedVersion(protocol_version));
                 }
-                let mode = if pretty {
-                    CssSerializationMode::Pretty
-                } else {
-                    CssSerializationMode::Minified
-                };
-                self.compiler =
-                    Some(Compiler::new(CompilerConfig::new().with_serialization_mode(mode)));
+                let mut config = CompilerConfig::new();
+                if let Some(source) = config_source.as_deref() {
+                    let parsed = if source.trim_start().starts_with('{') {
+                        parse_json(source)
+                    } else {
+                        parse_css(source)
+                    }
+                    .map_err(ProtocolError::InvalidConfig)?;
+                    config = config
+                        .with_serialization_mode(parsed.serialization_mode())
+                        .with_browser_target(parsed.browser_target())
+                        .with_theme(parsed.theme().clone())
+                        .with_utility_registry(parsed.utilities().clone())
+                        .with_variant_registry(parsed.variants().clone())
+                        .with_preset_name(parsed.preset().name());
+                }
+                if let Some(pretty) = pretty {
+                    let mode = if pretty {
+                        CssSerializationMode::Pretty
+                    } else {
+                        CssSerializationMode::Minified
+                    };
+                    config = config.with_serialization_mode(mode);
+                }
+                self.compiler = Some(Compiler::new(config));
                 Ok(ProtocolResponse::Initialized { protocol_version })
             }
             ProtocolRequest::UpdateSource { id, path, content, candidates } => {
@@ -294,12 +381,10 @@ impl ProtocolSession {
                                 None => input,
                             })
                         })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    compiler
-                        .update_source_with_candidates(source, candidates)
-                        .map_err(ProtocolError::Compiler)?;
+                        .collect::<Result<Vec<_>, ProtocolError>>()?;
+                    compiler.update_source_with_candidates(source, candidates)?;
                 } else {
-                    compiler.update_source(source).map_err(ProtocolError::Compiler)?;
+                    compiler.update_source(source)?;
                 }
                 Ok(ProtocolResponse::Updated)
             }
@@ -343,13 +428,50 @@ impl ProtocolSession {
     }
 
     /// Decodes one JSON request and encodes its typed response.
+    ///
+    /// Hosts that read a transport stream SHOULD enforce [MAX_REQUEST_BYTES]
+    /// while framing incoming messages to avoid buffering oversized requests.
     pub fn handle_json(&mut self, input: &str) -> Result<String, ProtocolError> {
+        validate_request_bytes(input.len())?;
         let request = serde_json::from_str(input)
             .map_err(|error| ProtocolError::InvalidJson(error.to_string()))?;
         let response = self.handle(request)?;
         serde_json::to_string(&response)
             .map_err(|error| ProtocolError::Serialization(error.to_string()))
     }
+}
+
+fn validate_request_bytes(length: usize) -> Result<(), ProtocolError> {
+    if length > MAX_REQUEST_BYTES {
+        return Err(ProtocolError::RequestTooLarge { length });
+    }
+    Ok(())
+}
+
+fn validate_request_size(request: &ProtocolRequest) -> Result<(), ProtocolError> {
+    let optional_len = |text: &Option<String>| text.as_deref().map_or(0, str::len);
+    let length = match request {
+        ProtocolRequest::Initialize { config_source, .. } => optional_len(config_source),
+        ProtocolRequest::UpdateSource { id, path, content, candidates } => {
+            let candidates = candidates.as_deref().unwrap_or_default();
+            if candidates.len() > MAX_REQUEST_CANDIDATES {
+                return Err(ProtocolError::TooManyCandidates { count: candidates.len() });
+            }
+            let length = id.len().saturating_add(optional_len(path)).saturating_add(content.len());
+            candidates.iter().fold(length, |length, candidate| {
+                length
+                    .saturating_add(candidate.raw.len())
+                    .saturating_add(optional_len(&candidate.extraction_mode))
+            })
+        }
+        ProtocolRequest::RemoveSource { id } => id.len(),
+        ProtocolRequest::Explain { candidate, compatibility }
+        | ProtocolRequest::Validate { candidate, compatibility } => {
+            candidate.len().saturating_add(optional_len(compatibility))
+        }
+        _ => 0,
+    };
+    validate_request_bytes(length)
 }
 
 fn parse_compatibility(name: Option<String>) -> CompatibilityProfile {
@@ -367,30 +489,7 @@ fn parse_compatibility(name: Option<String>) -> CompatibilityProfile {
 
 fn build_result(compiler: &mut Compiler) -> ProtocolBuildResult {
     let output = compiler.build();
-    let diagnostics = output
-        .diagnostics()
-        .iter()
-        .map(|diagnostic| ProtocolDiagnostic {
-            severity: match diagnostic.severity() {
-                Severity::Error => "error".to_owned(),
-                Severity::Warning => "warning".to_owned(),
-                Severity::Note => "note".to_owned(),
-                Severity::Help => "help".to_owned(),
-            },
-            code: diagnostic.code().to_string(),
-            message: diagnostic.message().to_owned(),
-            source: diagnostic.source().map(ToString::to_string),
-            start: diagnostic.span().map(|span| span.start()),
-            end: diagnostic.span().map(|span| span.end()),
-            help: diagnostic.help().map(str::to_owned),
-            explanation: diagnostic.explanation().map(str::to_owned),
-            suggestions: diagnostic
-                .suggestions()
-                .iter()
-                .map(|suggestion| suggestion.replacement.clone())
-                .collect(),
-        })
-        .collect();
+    let diagnostics = output.diagnostics().iter().map(protocol_diagnostic).collect();
     let stats = output.stats();
     ProtocolBuildResult {
         css: output.css().to_owned(),
@@ -408,16 +507,242 @@ fn build_result(compiler: &mut Compiler) -> ProtocolBuildResult {
     }
 }
 
+fn protocol_diagnostic(diagnostic: &Diagnostic) -> ProtocolDiagnostic {
+    ProtocolDiagnostic {
+        severity: match diagnostic.severity() {
+            Severity::Error => "error".to_owned(),
+            Severity::Warning => "warning".to_owned(),
+            Severity::Note => "note".to_owned(),
+            Severity::Help => "help".to_owned(),
+        },
+        code: diagnostic.code().to_string(),
+        message: diagnostic.message().to_owned(),
+        source: diagnostic.source().map(ToString::to_string),
+        start: diagnostic.span().map(|span| span.start()),
+        end: diagnostic.span().map(|span| span.end()),
+        help: diagnostic.help().map(str::to_owned),
+        explanation: diagnostic.explanation().map(str::to_owned),
+        suggestions: diagnostic
+            .suggestions()
+            .iter()
+            .map(|suggestion| suggestion.replacement.clone())
+            .collect(),
+    }
+}
+
 fn saturating_u64(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{json, Value};
+    use windrust_diagnostics::{Diagnostic, DiagnosticCode, DiagnosticSuggestion, Severity};
+    use windrust_span::{SourceId, Span};
+
     use super::{
-        ProtocolCandidate, ProtocolError, ProtocolRequest, ProtocolResponse, ProtocolSession,
-        PROTOCOL_VERSION,
+        protocol_diagnostic, ProtocolCandidate, ProtocolError, ProtocolRequest, ProtocolResponse,
+        ProtocolSession, MAX_REQUEST_BYTES, MAX_REQUEST_CANDIDATES, PROTOCOL_VERSION,
     };
+
+    fn receive(session: &mut ProtocolSession, request: Value) -> Value {
+        let response = session.handle_json(&request.to_string()).expect("request succeeds");
+        serde_json::from_str(&response).expect("response is valid JSON")
+    }
+
+    #[test]
+    fn configured_initialization_loads_json_and_css_and_preserves_legacy_defaults() {
+        let mut session = ProtocolSession::new();
+        for (config, pretty, css) in [
+            (None, None, ".p-4{padding:1rem;}"),
+            (
+                Some(r#"{"mode":"pretty","theme":{"spacing":{"4":"1.25rem"}}}"#),
+                Some(false),
+                ".p-4{padding:1.25rem;}",
+            ),
+            (Some("@theme { --spacing-4: 1.5rem; }"), Some(false), ".p-4{padding:1.5rem;}"),
+        ] {
+            let mut initialize = json!({ "type":"initialize", "protocolVersion":2 });
+            if let Some(config) = config {
+                initialize["configSource"] = json!(config);
+            }
+            if let Some(pretty) = pretty {
+                initialize["pretty"] = json!(pretty);
+            }
+            assert_eq!(
+                receive(&mut session, initialize),
+                json!({ "type": "initialized", "protocolVersion": 2 })
+            );
+            receive(&mut session, json!({ "type":"updateSource", "id":"app", "content":"p-4" }));
+            let response = receive(&mut session, json!({ "type": "build" }));
+            assert_eq!(response["result"]["css"], css);
+            // The v2 stats keys are unchanged for existing clients.
+            assert_eq!(response["result"]["stats"]["sources_scanned"], 1);
+        }
+    }
+
+    #[test]
+    fn configured_formatting_is_used_when_no_pretty_override_is_supplied() {
+        let mut session = ProtocolSession::new();
+        receive(
+            &mut session,
+            json!({
+                "type":"initialize", "protocolVersion":2, "configSource": r#"{"mode":"pretty"}"#
+            }),
+        );
+        receive(&mut session, json!({ "type":"updateSource", "id":"app", "content":"flex" }));
+        let response = receive(&mut session, json!({ "type":"build" }));
+        let css = response["result"]["css"].as_str().expect("CSS string");
+        assert!(css.contains("\n  display: flex;"), "{css}");
+    }
+
+    #[test]
+    fn rejects_unknown_fields_in_requests_and_nested_candidates() {
+        let mut session = ProtocolSession::new();
+        let invalid = [
+            r#"{"type":"initialize","protocolVersion":2,"configSorce":"{}"}"#,
+            r#"{"type":"capabilities","misspelled":true}"#,
+            r#"{"type":"build","misspelled":true}"#,
+            r#"{"type":"reset","misspelled":true}"#,
+            r#"{"type":"updateSource","id":"app","content":"flex","candidates":[{"raw":"flex","start":0,"end":4,"mode":"ast"}]}"#,
+            r#"{"type":"#,
+        ];
+        for request in invalid {
+            let error = session.handle_json(request).expect_err("malformed request fails decoding");
+            assert!(matches!(error, ProtocolError::InvalidJson(_)), "{error}");
+        }
+        assert!(
+            serde_json::from_str::<ProtocolResponse>(r#"{"type":"updated","extra":1}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn unsupported_versions_and_malformed_config_do_not_replace_the_session() {
+        let mut session = ProtocolSession::new();
+        for request in [
+            ProtocolRequest::Build,
+            ProtocolRequest::Reset,
+            ProtocolRequest::RemoveSource { id: "missing".to_owned() },
+            ProtocolRequest::Capabilities,
+        ] {
+            let error = session.handle(request).expect_err("session is uninitialized");
+            assert!(matches!(error, ProtocolError::NotInitialized));
+        }
+        receive(&mut session, json!({ "type":"initialize", "protocolVersion":2 }));
+        receive(&mut session, json!({ "type":"updateSource", "id":"app", "content":"flex" }));
+        assert!(matches!(
+            session.handle_json(r#"{"type":"initialize","protocolVersion":1}"#),
+            Err(ProtocolError::UnsupportedVersion(1))
+        ));
+        assert!(matches!(
+            session
+                .handle_json(r#"{"type":"initialize","protocolVersion":2,"configSource":"{oops"}"#),
+            Err(ProtocolError::InvalidConfig(_))
+        ));
+        let response = receive(&mut session, json!({ "type": "build" }));
+        assert_eq!(response["result"]["css"], ".flex{display:flex;}");
+    }
+
+    #[test]
+    fn reset_and_reinitialization_clear_sources_and_missing_removal_reports_false() {
+        let mut session = ProtocolSession::new();
+        let initialize = json!({ "type":"initialize", "protocolVersion":2 });
+        let update = json!({ "type":"updateSource", "id":"app", "content":"flex" });
+        let build = json!({ "type":"build" });
+
+        receive(&mut session, initialize.clone());
+        assert_eq!(
+            receive(&mut session, json!({ "type":"removeSource", "id":"missing" })),
+            json!({ "type":"removed", "existed":false })
+        );
+        receive(&mut session, update.clone());
+        assert_eq!(receive(&mut session, json!({ "type":"reset" })), json!({ "type":"reset" }));
+        assert_eq!(receive(&mut session, build.clone())["result"]["css"], "");
+        receive(&mut session, update);
+        receive(&mut session, initialize);
+        assert_eq!(receive(&mut session, build)["result"]["css"], "");
+    }
+
+    #[test]
+    fn all_invalid_candidate_ranges_use_the_protocol_span_error() {
+        let mut session = ProtocolSession::new();
+        receive(&mut session, json!({ "type":"initialize", "protocolVersion":2 }));
+        for (raw, start, end) in [("p-4", 6, 3), ("p-4", 3, 99), ("é", 1, 3), ("p-8", 3, 6)] {
+            let request = json!({
+                "type":"updateSource", "id":"app", "content":"é p-4",
+                "candidates":[{ "raw":raw, "start":start, "end":end }]
+            });
+            let error = session.handle_json(&request.to_string()).expect_err("span is invalid");
+            assert!(
+                matches!(
+                    error,
+                    ProtocolError::InvalidCandidateSpan { start: actual_start, end: actual_end }
+                        if actual_start == start && actual_end == end
+                ),
+                "{error}"
+            );
+        }
+        let response = receive(
+            &mut session,
+            json!({
+                "type":"updateSource", "id":"app", "content":"é p-4",
+                "candidates":[{ "raw":"p-4", "start":3, "end":6 }]
+            }),
+        );
+        assert_eq!(response, json!({ "type":"updated" }));
+    }
+
+    #[test]
+    fn rejects_oversized_json_before_decoding_and_bounds_typed_requests() {
+        let mut session = ProtocolSession::new();
+        let length = MAX_REQUEST_BYTES + 1;
+        let oversized = " ".repeat(length);
+        assert!(matches!(
+            session.handle_json(&oversized),
+            Err(ProtocolError::RequestTooLarge { length: actual }) if actual == length
+        ));
+        assert!(matches!(
+            session.handle(ProtocolRequest::UpdateSource {
+                id: "app".to_owned(),
+                path: None,
+                content: oversized,
+                candidates: None,
+            }),
+            Err(ProtocolError::RequestTooLarge { length: actual }) if actual == length + 3
+        ));
+        let count = MAX_REQUEST_CANDIDATES + 1;
+        let candidate =
+            ProtocolCandidate { raw: String::new(), start: 0, end: 0, extraction_mode: None };
+        assert!(matches!(
+            session.handle(ProtocolRequest::UpdateSource {
+                id: "app".to_owned(),
+                path: None,
+                content: String::new(),
+                candidates: Some(vec![candidate; count]),
+            }),
+            Err(ProtocolError::TooManyCandidates { count: actual }) if actual == count
+        ));
+    }
+
+    #[test]
+    fn maps_structured_diagnostic_fields_to_the_v2_wire_shape() {
+        let diagnostic = Diagnostic::new(Severity::Warning, DiagnosticCode::new("test"), "details")
+            .with_source(SourceId::new("app"))
+            .with_span(Span::new(1, 4).expect("valid span"))
+            .with_help("fix it")
+            .with_explanation("more details")
+            .with_suggestion(DiagnosticSuggestion::new("flex", "use a known utility"));
+
+        let encoded =
+            serde_json::to_value(protocol_diagnostic(&diagnostic)).expect("diagnostic serializes");
+        assert_eq!(
+            encoded,
+            json!({
+                "severity":"warning", "code":"test", "message":"details", "source":"app",
+                "start":1, "end":4, "help":"fix it", "explanation":"more details", "suggestions":["flex"]
+            })
+        );
+    }
 
     #[test]
     fn typed_session_builds_one_source() {
@@ -426,7 +751,8 @@ mod tests {
             session
                 .handle(ProtocolRequest::Initialize {
                     protocol_version: PROTOCOL_VERSION,
-                    pretty: false
+                    pretty: Some(false),
+                    config_source: None,
                 })
                 .expect("version is supported"),
             ProtocolResponse::Initialized { protocol_version: PROTOCOL_VERSION }
@@ -464,7 +790,8 @@ mod tests {
         session
             .handle(ProtocolRequest::Initialize {
                 protocol_version: PROTOCOL_VERSION,
-                pretty: false,
+                pretty: Some(false),
+                config_source: None,
             })
             .expect("version is supported");
 
@@ -507,7 +834,8 @@ mod tests {
         session
             .handle(ProtocolRequest::Initialize {
                 protocol_version: PROTOCOL_VERSION,
-                pretty: false,
+                pretty: Some(false),
+                config_source: None,
             })
             .expect("version is supported");
         let error = session

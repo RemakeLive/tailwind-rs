@@ -13,6 +13,7 @@ readme.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 windrust-compiler = { version = "0.1.0", path = "../windrust-compiler" }
+windrust-config = { version = "0.1.0", path = "../windrust-config" }
 windrust-css-ir = { version = "0.1.0", path = "../windrust-css-ir" }
 windrust-diagnostics = { version = "0.1.0", path = "../windrust-diagnostics" }
 windrust-scanner = { version = "0.1.0", path = "../windrust-scanner" }
