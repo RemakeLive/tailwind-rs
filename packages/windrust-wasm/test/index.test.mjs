@@ -117,7 +117,12 @@ test("the Node-compatible facade uses explicit or extracted candidates and decod
     candidate: "flex",
     status: "Valid",
     grammar_version: 2,
-    parsed: {},
+    parsed: {
+      raw: "flex",
+      important: "None",
+      variants: [],
+      utility: { raw: "flex", negative: false, family: "flex", value: null, modifier: null, arbitrary_property: null }
+    },
     normalized: "flex",
     css: ".flex{display:flex}",
     compatibility: "windrust",
@@ -135,8 +140,18 @@ test("the Node-compatible facade uses explicit or extracted candidates and decod
     grammar: "windrust",
     compiler_version: "0.2.0",
     active_preset: "windrust",
-    utilities: [{ id: "flex", names: ["flex"] }],
-    variants: [],
+    utilities: [{
+      id: "flex", names: ["flex"], category: "Layout", description: "display",
+      value_schema: { namespace: "Keyword", required: false, arbitrary: "Unsupported", allowed_values: [], description: "" },
+      modifier_schema: { supported: false, required: false, namespace: "Raw", kind: "Unsupported", arbitrary: "Unsupported", description: "" },
+      negative_policy: "Unsupported", arbitrary_policy: "Unsupported", theme_namespaces: [],
+      emitted_properties: ["display"], dependencies: [], ordering_group: 1,
+      examples: [{ candidate: "flex", description: "display" }], docs_key: "utility.flex", stability: "Stable"
+    }],
+    variants: [{
+      id: "hover", names: ["hover"], description: "hover", composable: true, ordering: 120,
+      allowed_nesting: ["named"], compatibility_profile: "native", examples: ["hover:flex"], category: "Pseudo"
+    }],
     theme: [],
     diagnostics: [],
     compatibility_profiles: [],
@@ -213,4 +228,100 @@ test("rejects misspelled browser targets before constructing the WASM compiler",
 
 test("rejects misspelled options before initializing bundled bindings", async () => {
   await assert.rejects(createBundledWasmCompiler({ browsertarget: "modern" }), /unknown WASM compiler option/);
+});
+
+test("validates WASM options, including positional inputs, before construction", async () => {
+  let constructed = 0;
+  class FakeCompiler { constructor() { constructed++; } }
+  const module = { WasmCompiler: FakeCompiler };
+  assert.throws(() => createWasmCompiler(module, "bad"), /pretty/);
+  assert.throws(() => createWasmCompiler(module, false, 3), /config/);
+  for (const [options, message] of [
+    [null, /options must be an object/], [[], /options must be an object/],
+    [{ pretty: 1 }, /pretty/], [{ config: false }, /config/], [{ moduleSource: {} }, /moduleSource/],
+    [{ native: FakeCompiler }, /unknown WASM compiler option/], [{ scope: "x" }, /unknown WASM compiler option/],
+    [{ browserTarget: "oops" }, /unknown browser target/]
+  ]) {
+    await assert.rejects(createBundledWasmCompiler(options), message);
+  }
+  assert.equal(constructed, 0);
+  createWasmCompiler(module, null, null, null);
+  assert.equal(constructed, 1);
+});
+
+test("WASM facade validates explicit and extracted candidates before updates", () => {
+  let candidates = [{ raw: "flex", start: 3, end: 7 }];
+  let updates = 0;
+  class FakeCompiler {
+    extractCandidates() { return candidates; }
+    updateSourceWithCandidates() { updates++; }
+  }
+  const compiler = createWasmCompilerAdapter({ WasmCompiler: FakeCompiler });
+  compiler.updateSource("x", "é flex", "x", candidates);
+  compiler.updateSource("x", "é flex", "x");
+  assert.deepEqual(compiler.extractCandidates("é flex"), candidates);
+  const oversized = new Array(100_001);
+  Object.defineProperty(oversized, 0, { get() { assert.fail("must not read oversized input"); } });
+  assert.throws(() => compiler.updateSource("x", "é flex", "x", oversized), /exceeds 100000/);
+  for (const invalid of [
+    null, [null], new Array(1), [Object.create({ raw: "flex", start: 3, end: 7 })],
+    [{ raw: "x", start: -1, end: 1 }],
+    [{ raw: "x", start: 0, end: 1.5 }], [{ raw: "x", start: 6, end: 5 }],
+    [{ raw: "x", start: 0, end: 8 }], [{ raw: "x", start: 0, end: 1, typo: true }]
+  ]) assert.throws(() => compiler.updateSource("x", "é flex", "x", invalid));
+  candidates = [{ raw: "x", start: 0, end: 9 }];
+  assert.throws(() => compiler.updateSource("x", "é flex", "x"), /invalid candidate/);
+  assert.throws(() => compiler.extractCandidates("é flex"), /invalid candidate/);
+  assert.equal(updates, 2);
+});
+
+test("WASM facade rejects invalid build, stylesheet and introspection output", () => {
+  const stats = {
+    sourcesScanned: 0, bytesScanned: 0, candidatesFound: 0, uniqueCandidates: 0,
+    candidatesParsed: 0, cacheHits: 0, rulesGenerated: 0, rulesRemoved: 0
+  };
+  let build = { css: "", diagnostics: [], stats };
+  let stylesheet = { css: "", diagnostics: [], plugins: [], sources: [] };
+  let validation = { candidate: "flex", valid: true, status: "Valid", diagnostics: [], alternatives: [] };
+  let explanation = {
+    candidate: "flex", grammar_version: 2,
+    parsed: { raw: "flex", important: "None", variants: [],
+      utility: { raw: "flex", negative: false, family: "flex", value: null, modifier: null, arbitrary_property: null } },
+    normalized: "flex", status: "Valid", css: ".flex{display:flex}",
+    diagnostics: [], alternatives: [], provenance: [], compatibility: "native", browser_target: "modern"
+  };
+  let capabilities = {
+    schema_version: 1, grammar_version: 2, grammar: "windrust", compiler_version: "0.2.0",
+    active_preset: "windrust", utilities: [], variants: [], theme: [], diagnostics: [],
+    compatibility_profiles: [], extraction_modes: [], browser_target: "modern"
+  };
+  class FakeCompiler {
+    build() { return build; }
+    transformStylesheet() { return stylesheet; }
+    validate() { return validation; }
+    explain() { return explanation; }
+    capabilities() { return capabilities; }
+  }
+  const compiler = createWasmCompilerAdapter({ WasmCompiler: FakeCompiler });
+  assert.equal(compiler.validate("flex").valid, true);
+  assert.equal(compiler.explain("flex").grammar_version, 2);
+  assert.equal(compiler.capabilities().schema_version, 1);
+  validation = { ...validation, candidate: "grid" };
+  assert.throws(() => compiler.validate("flex"), /invalid introspection/);
+  validation = { ...validation, candidate: "flex", extra: true };
+  assert.throws(() => compiler.validate("flex"), /invalid introspection/);
+  explanation = { ...explanation, grammar_version: 1.5 };
+  assert.throws(() => compiler.explain("flex"), /invalid introspection/);
+  explanation = { ...explanation, grammar_version: 2, parsed: {} };
+  assert.throws(() => compiler.explain("flex"), /invalid introspection/);
+  capabilities = { ...capabilities, schema_version: 65536 };
+  assert.throws(() => compiler.capabilities(), /invalid introspection/);
+  build = { css: "", diagnostics: [], stats: { ...stats, cacheHits: -1 } };
+  assert.throws(() => compiler.build(), /stat/);
+  for (const span of [{ start: 1 }, { start: 2, end: 1 }, { start: 0, end: 0.5 }]) {
+    build = { css: "", diagnostics: [{ code: "x", message: "x", ...span }], stats };
+    assert.throws(() => compiler.build(), /diagnostic span/);
+  }
+  stylesheet = { css: "", diagnostics: [{ code: "x", message: "x", severity: "fatal" }], plugins: [], sources: [] };
+  assert.throws(() => compiler.transformStylesheet("x", ""), /severity/);
 });

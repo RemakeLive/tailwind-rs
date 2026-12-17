@@ -91,10 +91,25 @@ test("releases the source graph when Vite closes and retains it between watch bu
   assert.deepEqual(updates, [[1, id]]);
 
   plugin.closeWatcher();
-  await plugin.transform(source, id);
+  await assert.rejects(plugin.transform(source, id), /has been disposed/);
   plugin.closeBundle();
-  await plugin.transform(source, id);
-  assert.deepEqual(updates, [[1, id], [2, id], [3, id]]);
+  await assert.rejects(plugin.transform(source, id), /has been disposed/);
+  assert.deepEqual(updates, [[1, id]]);
+});
+
+test("validates Vite options before constructing a compiler", () => {
+  let constructed = 0;
+  class FakeNativeCompiler { constructor() { constructed++; } }
+  for (const invalid of [
+    null, [], { native: FakeNativeCompiler, include: ["*.html"] },
+    { native: FakeNativeCompiler, virtualModuleId: 42 },
+    { native: FakeNativeCompiler, scope: "x" }, { native: FakeNativeCompiler, pretty: null }
+  ]) assert.throws(() => windrust(invalid));
+  assert.equal(constructed, 0);
+  const plugin = windrust({ native: FakeNativeCompiler, include: [/\.html$/], virtualModuleId: "x" });
+  assert.equal(constructed, 1);
+  plugin.closeBundle();
+  assert.throws(() => plugin.load("\0x"), /has been disposed/);
 });
 
 test("transforms CSS files without sending them through source extraction", async () => {

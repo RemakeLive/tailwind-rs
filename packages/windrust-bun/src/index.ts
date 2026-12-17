@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import {
   createCompiler,
   formatDiagnostic as formatCompilerDiagnostic,
+  validateCompilerOptions,
   type BuildResult,
   type Compiler,
   type CompilerOptions,
@@ -34,6 +35,7 @@ export interface WindRustBunOptions extends CompilerOptions {
  * and dropping unreachable sources when the module graph is complete.
  */
 export function windrust(options: WindRustBunOptions = {}): BunPlugin {
+  validateCompilerOptions(options, "bun");
   const specifiers = options.specifier === undefined ? [DEFAULT_SPECIFIER, "utilitycss"] : [options.specifier];
   const specifierFilter = new RegExp(`^(?:${specifiers.map(escapeRegExp).join("|")})$`);
   const virtualSpecifiers = new Set(specifiers);

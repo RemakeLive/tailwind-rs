@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import {
   createCompiler,
   formatDiagnostic,
+  validateCompilerOptions,
   type BuildResult,
   type Compiler,
   type CompilerOptions,
@@ -85,11 +86,16 @@ export interface ViteOptions extends CompilerOptions {
 
 /** Creates a Vite lifecycle adapter around one persistent compiler instance. */
 export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
-  let compiler: Compiler | undefined = createCompiler(options);
-  const activeCompiler = (): Compiler => compiler ??= createCompiler(options);
-  const virtualModuleId = options.virtualModuleId ?? "virtual:windrust.css";
+  validateCompilerOptions(options, "vite");
+  const { virtualModuleId: configuredId, include: configuredInclude, ...compilerOptions } = options;
+  let compiler: Compiler | undefined = createCompiler(compilerOptions);
+  const activeCompiler = (): Compiler => {
+    if (!compiler) throw new Error("windrust compiler has been disposed");
+    return compiler;
+  };
+  const virtualModuleId = configuredId ?? "virtual:windrust.css";
   const resolvedVirtualId = `\0${virtualModuleId}`;
-  const include = options.include ?? [/\.(?:html?|astro|(?:m|c)?jsx?|(?:m|c)?tsx?|vue|svelte)$/i];
+  const include = configuredInclude ?? [/\.(?:html?|astro|(?:m|c)?jsx?|(?:m|c)?tsx?|vue|svelte)$/i];
 
   let root = "";
   let serving = false;
@@ -201,7 +207,7 @@ export function windrust(options: ViteOptions = {}): WindRustVitePlugin {
       }
     },
     resolveId(id: string): string | undefined {
-      if (id === virtualModuleId || (options.virtualModuleId === undefined && id === "virtual:utilitycss.css")) {
+      if (id === virtualModuleId || (configuredId === undefined && id === "virtual:utilitycss.css")) {
         return resolvedVirtualId;
       }
       return undefined;

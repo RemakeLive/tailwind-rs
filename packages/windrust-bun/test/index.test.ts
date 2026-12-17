@@ -7,6 +7,18 @@ import windrustDefault, { windrust } from "../dist/index.js";
 
 type SourceMap = Map<string, string>;
 
+test("validates Bun options before lazy compiler creation", () => {
+  let constructed = 0;
+  class Native { constructor() { constructed++; } }
+  for (const options of [
+    null, [], { native: Native, specifier: 1 }, { native: Native, debug: "yes" },
+    { native: Native, config: null }, { native: Native, extractionMode: "ast" }
+  ]) assert.throws(() => windrust(options as never));
+  assert.equal(constructed, 0);
+  windrust({ native: Native as never, specifier: "virtual:css", debug: false });
+  assert.equal(constructed, 0);
+});
+
 const STATS = {
   sourcesScanned: 0,
   bytesScanned: 0,
