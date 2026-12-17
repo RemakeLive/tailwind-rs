@@ -2,9 +2,8 @@
 //!
 //! This crate narrows the language-agnostic scanner to contexts where a candidate is statically
 //! visible: quoted `class`/`className` attributes and string literals inside known class helpers.
-//! It does not evaluate user code. A future AST adapter can feed the same candidate spans into the
-//! compiler without changing utility or variant semantics. Helper names are convention-based when
-//! no host AST is available; AST-capable adapters should resolve bindings when possible.
+//! It does not evaluate user code. The JavaScript parser checks helper calls in whole source
+//! units or in script blocks, leaving framework-specific markup to the template extractor.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -146,28 +145,7 @@ pub fn extract_with_mode(
 /// Returns [`ExtractionError::SourceTooLarge`] when the source exceeds the representable size
 /// limit, so oversized inputs are never mistaken for sources without candidates.
 pub fn extract(source: &str) -> Result<Vec<ExtractedCandidate<'_>>, ExtractionError> {
-    validate_source_len(source.len())
-        .map_err(|_: SourceSizeError| ExtractionError::SourceTooLarge)?;
-    let mut ranges = attribute_ranges(source);
-    ranges.extend(helper_string_ranges(source));
-    normalize_ranges(&mut ranges);
-    let comments = comment_ranges(source.as_bytes());
-    let mut comments = comments;
-    normalize_ranges(&mut comments);
-    let mut range_index = 0;
-    let mut comment_index = 0;
-
-    Ok(scan(source)
-        .into_iter()
-        .filter(|token| {
-            let start = usize::try_from(token.span().start()).unwrap_or(usize::MAX);
-            let end = usize::try_from(token.span().end()).unwrap_or(usize::MAX);
-            let candidate = start..end;
-            !contains_ordered_range(&comments, &mut comment_index, &candidate)
-                && contains_ordered_range(&ranges, &mut range_index, &candidate)
-        })
-        .map(|token| ExtractedCandidate::new(token.raw(), token.span()))
-        .collect::<Vec<_>>())
+    extract_for_framework(source, Framework::Html)
 }
 
 /// Extracts candidates using the static class forms of a supported framework template.
@@ -186,56 +164,68 @@ pub fn extract_for_framework(
 ) -> Result<Vec<ExtractedCandidate<'_>>, ExtractionError> {
     validate_source_len(source.len())
         .map_err(|_: SourceSizeError| ExtractionError::SourceTooLarge)?;
-    let mut candidates = extract(source)?;
-    let ranges = match framework {
-        Framework::Html => Vec::new(),
-        Framework::Vue => vue_ranges(source),
-        Framework::Svelte => svelte_ranges(source),
-        Framework::Astro => astro_ranges(source),
-    };
-    let existing = candidates
-        .iter()
-        .map(|candidate| (candidate.span(), candidate.raw()))
-        .collect::<BTreeSet<_>>();
-    let mut seen = existing;
-    let mut ranges = ranges;
-    normalize_ranges(&mut ranges);
-    let mut comments = comment_ranges(source.as_bytes());
-    normalize_ranges(&mut comments);
-    let mut comment_index = 0;
-    for range in ranges {
-        if contains_ordered_range(&comments, &mut comment_index, &range) {
-            continue;
+    let template = template_regions(source, framework);
+    let mut ranges = template.classes;
+    let bindings: Vec<_> =
+        template.vue_bindings.iter().filter_map(|range| source.get(range.clone())).collect();
+    for binding in &template.vue_bindings {
+        ranges.extend(string_ranges(source.as_bytes(), binding.start, binding.end));
+    }
+
+    let mut candidates = Vec::new();
+    let mut seen = BTreeSet::new();
+    for script in &template.scripts {
+        let Some(body) = source.get(script.body.clone()) else { continue };
+        collect_helpers(source, body, script.body.start, &mut candidates, &mut seen);
+        if script.setup && !bindings.is_empty() {
+            ranges.extend(
+                windrust_swc::vue_class_literal_ranges(body, bindings.iter().copied())
+                    .into_iter()
+                    .map(|range| script.body.start + range.start..script.body.start + range.end),
+            );
         }
-        let Some(region) = source.get(range.clone()) else {
-            continue;
-        };
+    }
+    if template.scripts.is_empty() {
+        collect_helpers(source, source, 0, &mut candidates, &mut seen);
+    }
+
+    normalize_ranges(&mut ranges);
+    for range in ranges {
+        let Some(region) = source.get(range.clone()) else { continue };
         for token in scan(region) {
-            let local_start = usize::try_from(token.span().start()).unwrap_or(usize::MAX);
-            let local_end = usize::try_from(token.span().end()).unwrap_or(usize::MAX);
-            let Some(start) = range.start.checked_add(local_start) else {
-                continue;
-            };
-            let Some(end) = range.start.checked_add(local_end) else {
-                continue;
-            };
-            let Some(raw) = source.get(start..end) else {
-                continue;
-            };
-            let (Some(start), Some(end)) = (u32::try_from(start).ok(), u32::try_from(end).ok())
-            else {
-                continue;
-            };
-            let Some(span) = Span::new(start, end) else {
-                continue;
-            };
-            if seen.insert((span, raw)) {
-                candidates.push(ExtractedCandidate::new(raw, span));
+            if let Some(span) = translate_span(token.span(), range.start) {
+                if seen.insert(span) {
+                    candidates.push(ExtractedCandidate::new(token.raw(), span));
+                }
             }
         }
     }
     candidates.sort_by_key(|candidate| (candidate.span().start(), candidate.span().end()));
     Ok(candidates)
+}
+
+fn translate_span(span: Span, base: usize) -> Option<Span> {
+    let base = u32::try_from(base).ok()?;
+    Span::new(base.checked_add(span.start())?, base.checked_add(span.end())?)
+}
+
+fn collect_helpers<'a>(
+    source: &'a str,
+    fragment: &str,
+    base: usize,
+    candidates: &mut Vec<ExtractedCandidate<'a>>,
+    seen: &mut BTreeSet<Span>,
+) {
+    for candidate in windrust_swc::extract_helper_candidates(fragment) {
+        let Some(span) = translate_span(candidate.span(), base) else { continue };
+        if seen.insert(span) {
+            let start = usize::try_from(span.start()).unwrap_or(usize::MAX);
+            let end = usize::try_from(span.end()).unwrap_or(usize::MAX);
+            if let Some(raw) = source.get(start..end) {
+                candidates.push(ExtractedCandidate::new(raw, span));
+            }
+        }
+    }
 }
 
 fn normalize_ranges(ranges: &mut Vec<Range<usize>>) {
@@ -253,286 +243,293 @@ fn normalize_ranges(ranges: &mut Vec<Range<usize>>) {
     *ranges = merged;
 }
 
-fn contains_ordered_range(
-    ranges: &[Range<usize>],
-    index: &mut usize,
-    candidate: &Range<usize>,
-) -> bool {
-    while ranges.get(*index).is_some_and(|range| range.end <= candidate.start) {
-        *index += 1;
-    }
-    ranges
-        .get(*index)
-        .is_some_and(|range| range.start <= candidate.start && candidate.end <= range.end)
+#[derive(Default)]
+struct TemplateRegions {
+    classes: Vec<Range<usize>>,
+    vue_bindings: Vec<Range<usize>>,
+    scripts: Vec<ScriptRegion>,
 }
 
-fn vue_ranges(source: &str) -> Vec<Range<usize>> {
-    let bindings = vue_class_binding_regex()
-        .find_iter(source)
-        .filter_map(|binding| {
-            let value_start = binding.end();
-            let quote = source.as_bytes().get(value_start).copied()?;
-            if !matches!(quote, b'\'' | b'"') {
-                return None;
-            }
-            let content_start = value_start + 1;
-            let content_end = quoted_end(source.as_bytes(), content_start, quote)?;
-            Some(content_start..content_end)
-        })
-        .collect::<Vec<_>>();
-    let mut ranges = bindings
-        .iter()
-        .flat_map(|binding| string_ranges(source.as_bytes(), binding.start, binding.end))
-        .collect::<Vec<_>>();
+struct ScriptRegion {
+    body: Range<usize>,
+    setup: bool,
+}
 
-    let mut scripts = vue_script_setup_regex().captures_iter(source).peekable();
-    if bindings.is_empty() || scripts.peek().is_none() {
-        return ranges;
-    }
-
-    let mut comments = comment_ranges(source.as_bytes());
-    normalize_ranges(&mut comments);
-    let mut comment_index = 0;
-    let active_bindings = bindings
-        .iter()
-        .filter(|range| !contains_ordered_range(&comments, &mut comment_index, range))
-        .filter_map(|range| source.get(range.clone()))
-        .collect::<Vec<_>>();
-    let mut comment_index = 0;
-    for script in scripts {
-        let body = script.name("body").expect("script block has a body capture");
-        if contains_ordered_range(&comments, &mut comment_index, &(body.start()..body.end())) {
+fn template_regions(source: &str, framework: Framework) -> TemplateRegions {
+    let bytes = source.as_bytes();
+    let mut regions = TemplateRegions::default();
+    let mut elements = Vec::<&[u8]>::new();
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        if bytes[cursor..].starts_with(b"<!--") {
+            cursor = source[cursor + 4..].find("-->").map_or(bytes.len(), |end| cursor + 7 + end);
             continue;
         }
-        ranges.extend(
-            windrust_swc::vue_class_literal_ranges(body.as_str(), active_bindings.iter().copied())
-                .into_iter()
-                .map(|range| body.start() + range.start..body.start() + range.end),
-        );
-    }
-    ranges
-}
-
-fn vue_script_setup_regex() -> &'static Regex {
-    static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(r"(?is)<script\b[^>]*?\s+setup(?:\s[^>]*)?>(?P<body>.*?)</script\s*>")
-            .expect("valid Vue script setup regex")
-    })
-}
-
-fn svelte_ranges(source: &str) -> Vec<Range<usize>> {
-    let regex = svelte_class_directive_regex();
-    regex
-        .captures_iter(source)
-        .filter_map(|captures| captures.name("class").map(|class| class.start()..class.end()))
-        .collect()
-}
-
-fn astro_ranges(source: &str) -> Vec<Range<usize>> {
-    let regex = astro_class_list_regex();
-    regex
-        .captures_iter(source)
-        .flat_map(|captures| {
-            let whole = captures.get(0)?;
-            let mut start = whole.end();
-            while source.as_bytes().get(start).is_some_and(|byte| byte.is_ascii_whitespace()) {
-                start += 1;
+        if elements.is_empty() {
+            if let Some(end) = js_comment_end(bytes, cursor) {
+                cursor = end;
+                continue;
             }
-            if source.as_bytes().get(start) != Some(&b'{') {
-                return None;
+            // Apostrophes between text characters belong to prose. Quotes in a standalone
+            // script hide tag lookalikes. Inside markup, attributes handle their own quotes.
+            if matches!(bytes[cursor], b'\'' | b'"' | b'`')
+                && !(bytes[cursor] == b'\''
+                    && cursor > 0
+                    && bytes[cursor - 1].is_ascii_alphanumeric())
+            {
+                cursor =
+                    quoted_end(bytes, cursor + 1, bytes[cursor]).map_or(bytes.len(), |end| end + 1);
+                continue;
             }
-            let end = braced_expression_end(source.as_bytes(), start)?;
-            Some(string_ranges(source.as_bytes(), start + 1, end))
-        })
-        .flatten()
-        .collect()
-}
-
-fn vue_class_binding_regex() -> &'static Regex {
-    static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX
-        .get_or_init(|| Regex::new(r"(?i)(?::class|v-bind:class)\s*=\s*").expect("valid Vue regex"))
-}
-
-fn svelte_class_directive_regex() -> &'static Regex {
-    static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(r"(?x)\bclass:(?P<class>[A-Za-z0-9_:/\\.\[\]-]+)").expect("valid Svelte regex")
-    })
-}
-
-fn astro_class_list_regex() -> &'static Regex {
-    static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| Regex::new(r"(?i)\bclass:list\s*=\s*").expect("valid Astro regex"))
-}
-
-fn braced_expression_end(bytes: &[u8], open: usize) -> Option<usize> {
-    let mut depth = 0_u32;
-    let mut cursor = open;
-    let mut quote = None;
-    let mut escaped = false;
-    while cursor < bytes.len() {
-        let byte = bytes[cursor];
-        if let Some(active_quote) = quote {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == active_quote {
-                quote = None;
-            }
+        }
+        if bytes[cursor] != b'<' {
             cursor += 1;
             continue;
         }
-        if matches!(byte, b'\'' | b'"' | b'`') {
-            quote = Some(byte);
-        } else if byte == b'{' {
-            depth = depth.saturating_add(1);
-        } else if byte == b'}' {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return Some(cursor);
+
+        let closing = bytes.get(cursor + 1) == Some(&b'/');
+        let start = cursor + if closing { 2 } else { 1 };
+        let Some(first) = bytes.get(start) else { break };
+        if !first.is_ascii_alphabetic() && !matches!(first, b'_' | b'$') {
+            cursor += 1;
+            continue;
+        }
+        let end = skip_while(bytes, start, |byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'-' | b':' | b'.')
+        });
+        let name = &bytes[start..end];
+        let (tag_end, self_closing, setup) =
+            read_attributes(source, end, closing, framework, &mut regions);
+        cursor = tag_end;
+        if closing {
+            if elements.last().is_some_and(|element| element.eq_ignore_ascii_case(name)) {
+                elements.pop();
             }
+        } else if !self_closing {
+            if let Some(close) = raw_element_close(name) {
+                let closing = close.find_at(source, cursor);
+                let body_end = closing.as_ref().map_or(bytes.len(), regex::Match::start);
+                if name.eq_ignore_ascii_case(b"script") {
+                    regions.scripts.push(ScriptRegion {
+                        body: cursor..body_end,
+                        setup: framework == Framework::Vue && setup,
+                    });
+                }
+                cursor = closing.map_or(bytes.len(), |closing| closing.end());
+            } else if !is_void_element(name) {
+                elements.push(name);
+            }
+        }
+    }
+    regions
+}
+
+fn read_attributes(
+    source: &str,
+    start: usize,
+    closing: bool,
+    framework: Framework,
+    regions: &mut TemplateRegions,
+) -> (usize, bool, bool) {
+    let bytes = source.as_bytes();
+    let mut cursor = start;
+    let mut setup = false;
+    while cursor < bytes.len() {
+        cursor = skip_while(bytes, cursor, |byte| byte.is_ascii_whitespace());
+        match bytes.get(cursor) {
+            Some(b'>') => return (cursor + 1, false, setup),
+            Some(b'/') if bytes.get(cursor + 1) == Some(&b'>') => return (cursor + 2, true, setup),
+            Some(b'{') => {
+                cursor = braced_expression_end(bytes, cursor).map_or(bytes.len(), |end| end + 1);
+                continue;
+            }
+            Some(b'<') | None => return (cursor, true, setup),
+            _ => {}
+        }
+
+        let end = attribute_name_end(bytes, cursor);
+        if end == cursor {
+            cursor += 1;
+            continue;
+        }
+        let name = &bytes[cursor..end];
+        setup |= name.eq_ignore_ascii_case(b"setup");
+        let assignment = skip_while(bytes, end, |byte| byte.is_ascii_whitespace());
+        let value_start = if bytes.get(assignment) == Some(&b'=') {
+            skip_while(bytes, assignment + 1, |byte| byte.is_ascii_whitespace())
+        } else {
+            end
+        };
+        let (value, next) = if value_start == end {
+            (AttributeValue::Other, end)
+        } else {
+            attribute_value(bytes, value_start)
+        };
+        if !closing {
+            record_attribute(source, cursor..end, name, value, framework, regions);
+        }
+        cursor = next;
+    }
+    (cursor, true, setup)
+}
+
+enum AttributeValue {
+    Quoted(Range<usize>),
+    Expression(Range<usize>),
+    Other,
+}
+
+fn attribute_value(bytes: &[u8], cursor: usize) -> (AttributeValue, usize) {
+    match bytes.get(cursor).copied() {
+        Some(quote @ (b'\'' | b'"')) => {
+            let end = quoted_end(bytes, cursor + 1, quote).unwrap_or(bytes.len());
+            (AttributeValue::Quoted(cursor + 1..end), end.saturating_add(1))
+        }
+        Some(b'{') => match braced_expression_end(bytes, cursor) {
+            Some(end) => (AttributeValue::Expression(cursor + 1..end), end + 1),
+            None => (AttributeValue::Other, bytes.len()),
+        },
+        _ => (
+            AttributeValue::Other,
+            skip_while(bytes, cursor, |byte| {
+                !byte.is_ascii_whitespace() && !matches!(byte, b'<' | b'>')
+            }),
+        ),
+    }
+}
+
+fn record_attribute(
+    source: &str,
+    range: Range<usize>,
+    name: &[u8],
+    value: AttributeValue,
+    framework: Framework,
+    regions: &mut TemplateRegions,
+) {
+    if framework == Framework::Svelte && name.starts_with(b"class:") && name.len() > 6 {
+        regions.classes.push(range.start + 6..range.end);
+    }
+    match value {
+        AttributeValue::Quoted(contents) => {
+            if framework == Framework::Vue
+                && (name.eq_ignore_ascii_case(b":class")
+                    || name.eq_ignore_ascii_case(b"v-bind:class"))
+            {
+                regions.vue_bindings.push(contents);
+            } else if matches!(name, b"class" | b"className" | b"class:list" | b"classList")
+                && source.get(contents.clone()).is_some_and(|value| !value.contains("${"))
+            {
+                regions.classes.push(contents);
+            }
+        }
+        AttributeValue::Expression(contents)
+            if framework == Framework::Astro && name.eq_ignore_ascii_case(b"class:list") =>
+        {
+            regions.classes.extend(string_ranges(source.as_bytes(), contents.start, contents.end));
+        }
+        _ => {}
+    }
+}
+
+fn skip_while(bytes: &[u8], mut cursor: usize, predicate: impl Fn(u8) -> bool) -> usize {
+    while bytes.get(cursor).is_some_and(|&byte| predicate(byte)) {
+        cursor += 1;
+    }
+    cursor
+}
+
+fn attribute_name_end(bytes: &[u8], mut cursor: usize) -> usize {
+    let mut brackets = 0_u32;
+    while let Some(&byte) = bytes.get(cursor) {
+        if brackets == 0
+            && (byte.is_ascii_whitespace()
+                || matches!(byte, b'=' | b'<' | b'>' | b'{' | b'}' | b'\'' | b'"')
+                || (byte == b'/' && bytes.get(cursor + 1) == Some(&b'>')))
+        {
+            break;
+        }
+        match byte {
+            b'[' => brackets += 1,
+            b']' if brackets > 0 => brackets -= 1,
+            quote @ (b'\'' | b'"') if brackets > 0 => {
+                cursor = quoted_end(bytes, cursor + 1, quote).map_or(bytes.len(), |end| end + 1);
+                continue;
+            }
+            _ => {}
+        }
+        cursor += 1;
+    }
+    cursor
+}
+
+fn is_void_element(name: &[u8]) -> bool {
+    [
+        b"area".as_slice(),
+        b"base",
+        b"br",
+        b"col",
+        b"embed",
+        b"hr",
+        b"img",
+        b"input",
+        b"link",
+        b"meta",
+        b"param",
+        b"source",
+        b"track",
+        b"wbr",
+    ]
+    .iter()
+    .any(|element| element.eq_ignore_ascii_case(name))
+}
+
+fn raw_element_close(name: &[u8]) -> Option<&'static Regex> {
+    static SCRIPT: OnceLock<Regex> = OnceLock::new();
+    static STYLE: OnceLock<Regex> = OnceLock::new();
+    if name.eq_ignore_ascii_case(b"script") {
+        Some(SCRIPT.get_or_init(|| Regex::new(r"(?i)</script\s*>").expect("valid script end")))
+    } else if name.eq_ignore_ascii_case(b"style") {
+        Some(STYLE.get_or_init(|| Regex::new(r"(?i)</style\s*>").expect("valid style end")))
+    } else {
+        None
+    }
+}
+
+fn js_comment_end(bytes: &[u8], start: usize) -> Option<usize> {
+    match bytes.get(start..start + 2) {
+        Some(b"//") => Some(skip_while(bytes, start + 2, |byte| !matches!(byte, b'\n' | b'\r'))),
+        Some(b"/*") => Some(
+            bytes[start + 2..]
+                .windows(2)
+                .position(|pair| pair == b"*/")
+                .map_or(bytes.len(), |end| start + 4 + end),
+        ),
+        _ => None,
+    }
+}
+
+fn braced_expression_end(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 1_u32;
+    let mut cursor = open + 1;
+    while let Some(&byte) = bytes.get(cursor) {
+        if let Some(end) = js_comment_end(bytes, cursor) {
+            cursor = end;
+            continue;
+        }
+        match byte {
+            quote @ (b'\'' | b'"' | b'`') => cursor = quoted_end(bytes, cursor + 1, quote)?,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(cursor);
+                }
+            }
+            _ => {}
         }
         cursor += 1;
     }
     None
-}
-
-fn attribute_ranges(source: &str) -> Vec<Range<usize>> {
-    let bytes = source.as_bytes();
-    let names = [b"class".as_slice(), b"className", b"class:list", b"classList"];
-    let mut ranges = Vec::new();
-    let mut cursor = 0;
-    let mut in_tag = false;
-    let mut quote = None;
-    let mut escaped = false;
-    while cursor < bytes.len() {
-        let byte = bytes[cursor];
-        if let Some(active_quote) = quote {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == active_quote {
-                quote = None;
-            }
-            cursor += 1;
-            continue;
-        }
-        if in_tag && matches!(byte, b'\'' | b'"') {
-            quote = Some(byte);
-            cursor += 1;
-            continue;
-        }
-        if !in_tag {
-            if byte == b'<'
-                && bytes
-                    .get(cursor + 1)
-                    .is_some_and(|next| next.is_ascii_alphabetic() || *next == b'/')
-            {
-                in_tag = true;
-            }
-            cursor += 1;
-            continue;
-        }
-        if byte == b'>' {
-            in_tag = false;
-            cursor += 1;
-            continue;
-        }
-        let Some(name) = names.iter().find(|name| starts_with_name(bytes, cursor, name)) else {
-            cursor += 1;
-            continue;
-        };
-        let mut after_name = cursor + name.len();
-        while after_name < bytes.len() && bytes[after_name].is_ascii_whitespace() {
-            after_name += 1;
-        }
-        if bytes.get(after_name) != Some(&b'=') {
-            cursor += name.len();
-            continue;
-        }
-        let mut value_start = after_name + 1;
-        while value_start < bytes.len() && bytes[value_start].is_ascii_whitespace() {
-            value_start += 1;
-        }
-        let Some(&quote) = bytes.get(value_start) else {
-            break;
-        };
-        if !matches!(quote, b'\'' | b'"') {
-            cursor += name.len();
-            continue;
-        }
-        let content_start = value_start + 1;
-        let content_end = quoted_end(bytes, content_start, quote).unwrap_or(bytes.len());
-        if !source[content_start..content_end].contains("${") {
-            ranges.push(content_start..content_end);
-        }
-        cursor = content_end.saturating_add(1);
-    }
-    ranges
-}
-
-fn helper_string_ranges(source: &str) -> Vec<Range<usize>> {
-    let bytes = source.as_bytes();
-    let helpers = ["clsx", "classnames", "cn", "cva", "tv", "twJoin", "twMerge"];
-    let shadowed_helpers = declared_helpers(source);
-    let mut ranges = Vec::new();
-    let mut cursor = 0;
-    while cursor < bytes.len() {
-        let Some(helper) =
-            helpers.iter().find(|helper| starts_with_identifier(bytes, cursor, helper.as_bytes()))
-        else {
-            cursor += 1;
-            continue;
-        };
-        if shadowed_helpers.contains(*helper) {
-            cursor += helper.len();
-            continue;
-        }
-        let mut open = cursor + helper.len();
-        while open < bytes.len() && bytes[open].is_ascii_whitespace() {
-            open += 1;
-        }
-        if bytes.get(open) != Some(&b'(') {
-            cursor += helper.len();
-            continue;
-        }
-        let Some(close) = matching_paren(bytes, open) else {
-            cursor = open.saturating_add(1);
-            continue;
-        };
-        ranges.extend(string_ranges(bytes, open + 1, close));
-        cursor = close.saturating_add(1);
-    }
-    ranges
-}
-
-fn declared_helpers(source: &str) -> BTreeSet<String> {
-    static REGEX: OnceLock<Regex> = OnceLock::new();
-    let regex = REGEX.get_or_init(|| {
-        Regex::new(
-            r"(?x)\b(?:function|class)\s+(clsx|classnames|cn|cva|tv|twJoin|twMerge)\b
-                |\b(?:const|let|var)\s+(clsx|classnames|cn|cva|tv|twJoin|twMerge)\b",
-        )
-        .expect("valid helper declaration regex")
-    });
-    let mut comments = comment_ranges(source.as_bytes());
-    normalize_ranges(&mut comments);
-    let mut comment_index = 0;
-    regex
-        .captures_iter(source)
-        .filter_map(|captures| {
-            let whole = captures.get(0)?;
-            let whole_range = whole.start()..whole.end();
-            if contains_ordered_range(&comments, &mut comment_index, &whole_range) {
-                return None;
-            }
-            (1..=3).find_map(|index| captures.get(index).map(|name| name.as_str().to_owned()))
-        })
-        .collect()
 }
 
 fn string_ranges(bytes: &[u8], start: usize, end: usize) -> Vec<Range<usize>> {
@@ -555,28 +552,6 @@ fn string_ranges(bytes: &[u8], start: usize, end: usize) -> Vec<Range<usize>> {
     ranges
 }
 
-fn starts_with_name(bytes: &[u8], start: usize, name: &[u8]) -> bool {
-    starts_with_identifier(bytes, start, name)
-        && bytes.get(start.wrapping_sub(1)) != Some(&b':')
-        && (name != b"class" || bytes.get(start + name.len()) != Some(&b':'))
-}
-
-fn starts_with_identifier(bytes: &[u8], start: usize, name: &[u8]) -> bool {
-    let Some(end) = start.checked_add(name.len()) else {
-        return false;
-    };
-    if bytes.get(start..end) != Some(name) {
-        return false;
-    }
-    let before_is_identifier = start > 0 && is_identifier_byte(bytes[start - 1]);
-    let after_is_identifier = bytes.get(end).is_some_and(|byte| is_identifier_byte(*byte));
-    !before_is_identifier && !after_is_identifier
-}
-
-fn is_identifier_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')
-}
-
 fn quoted_end(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
     let mut cursor = start;
     let mut escaped = false;
@@ -592,94 +567,6 @@ fn quoted_end(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
         cursor += 1;
     }
     None
-}
-
-fn matching_paren(bytes: &[u8], open: usize) -> Option<usize> {
-    let mut depth = 0_u32;
-    let mut cursor = open;
-    let mut quote = None;
-    let mut escaped = false;
-    while cursor < bytes.len() {
-        let byte = bytes[cursor];
-        if let Some(active_quote) = quote {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == active_quote {
-                quote = None;
-            }
-            cursor += 1;
-            continue;
-        }
-        if matches!(byte, b'\'' | b'"' | b'`') {
-            quote = Some(byte);
-        } else if byte == b'(' {
-            depth = depth.saturating_add(1);
-        } else if byte == b')' {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return Some(cursor);
-            }
-        }
-        cursor += 1;
-    }
-    None
-}
-
-fn comment_ranges(bytes: &[u8]) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
-    let mut cursor = 0;
-    let mut quote = None;
-    let mut escaped = false;
-    while cursor < bytes.len() {
-        let byte = bytes[cursor];
-        if quote.is_none() && bytes.get(cursor..cursor + 4) == Some(b"<!--") {
-            let start = cursor;
-            cursor += 4;
-            while cursor + 2 < bytes.len() && bytes.get(cursor..cursor + 3) != Some(b"-->") {
-                cursor += 1;
-            }
-            cursor = (cursor + 3).min(bytes.len());
-            ranges.push(start..cursor);
-            continue;
-        }
-        if let Some(active_quote) = quote {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == active_quote {
-                quote = None;
-            }
-            cursor += 1;
-            continue;
-        }
-        if matches!(byte, b'\'' | b'"' | b'`') {
-            quote = Some(byte);
-            cursor += 1;
-            continue;
-        }
-        if bytes.get(cursor..cursor + 2) == Some(b"//") {
-            let start = cursor;
-            cursor += 2;
-            while cursor < bytes.len() && bytes[cursor] != b'\n' {
-                cursor += 1;
-            }
-            ranges.push(start..cursor);
-        } else if bytes.get(cursor..cursor + 2) == Some(b"/*") {
-            let start = cursor;
-            cursor += 2;
-            while cursor + 1 < bytes.len() && bytes.get(cursor..cursor + 2) != Some(b"*/") {
-                cursor += 1;
-            }
-            cursor = (cursor + 2).min(bytes.len());
-            ranges.push(start..cursor);
-        } else {
-            cursor += 1;
-        }
-    }
-    ranges
 }
 
 #[cfg(test)]
@@ -716,6 +603,92 @@ mod tests {
         let candidates = raws(source);
 
         assert_eq!(candidates, vec!["p-4", "bg-red-500", "rounded", "w-4"]);
+    }
+
+    #[test]
+    fn text_extraction_ignores_unrelated_helper_arguments() {
+        let source = r#"
+            clsx(translate("p-4"), () => "p-8", active && "p-2", twMerge("p-6"));
+        "#;
+
+        assert_eq!(raws(source), vec!["p-2", "p-6"]);
+    }
+
+    #[test]
+    fn text_extraction_respects_shadowing_in_markup_script_blocks() {
+        let source = r#"
+            <main class="grid">
+                <script>
+                    function render({ cn }) { return cn("p-4"); }
+                    { const { clsx } = helpers; clsx("p-8"); }
+                    cn("p-6");
+                </script>
+            </main>
+        "#;
+
+        assert_eq!(raws(source), vec!["grid", "p-6"]);
+    }
+
+    #[test]
+    fn finds_static_classes_after_braced_attributes_and_on_underscore_components() {
+        let source = r#"
+            <button onClick={() => /* } too soon */ go({ message: "}" })} class="p-4"></button>
+            <_Button className="p-6" />
+        "#;
+
+        assert_eq!(raws(source), vec!["p-4", "p-6"]);
+    }
+
+    #[test]
+    fn ignores_class_suffix_attributes_and_preserves_the_exact_name() {
+        let source = r#"<div data-class="p-4" other-class="p-6" ns:class="p-8" class="p-10">"#;
+
+        assert_eq!(raws(source), vec!["p-10"]);
+    }
+
+    #[test]
+    fn prose_apostrophes_do_not_hide_following_comments() {
+        let source = r#"
+            <p>Don't</p>
+            // clsx("p-4") <div class="p-6">
+            /* <div class="p-8"> */
+            <!-- <div class="p-10"> -->
+            <div class="p-12"></div>
+        "#;
+
+        assert_eq!(raws(source), vec!["p-12"]);
+    }
+
+    #[test]
+    fn ignores_framework_directives_in_scripts_and_other_attribute_values() {
+        let source = r#"
+            <script>
+                const markup = "<div :class=\"'p-4'\" class:rounded={ok} class:list={['p-6']} />";
+                const helper = "clsx('p-8')";
+            </script>
+            <div data-label=":class='p-10' class:italic class:list={'p-12'}" class="grid"></div>
+        "#;
+
+        for framework in [Framework::Vue, Framework::Svelte, Framework::Astro] {
+            let candidates = extract_for_framework(source, framework).expect("valid source");
+            assert_eq!(candidates.iter().map(|item| item.raw()).collect::<Vec<_>>(), vec!["grid"]);
+        }
+    }
+
+    #[test]
+    fn extracts_full_svelte_arbitrary_directive_names() {
+        let source = r#"<div class:w-[calc(100%-2rem)]={wide} class:w-1/2={half}></div>"#;
+        let candidates = extract_for_framework(source, Framework::Svelte).expect("valid source");
+
+        assert_eq!(
+            candidates.iter().map(|item| item.raw()).collect::<Vec<_>>(),
+            vec!["w-[calc(100%-2rem)]", "w-1/2"]
+        );
+    }
+
+    #[test]
+    fn preserves_known_helpers_in_standalone_jsx() {
+        assert_eq!(raws(r#"const view = <div className={clsx("p-4")} />;"#), vec!["p-4"]);
     }
 
     #[test]
