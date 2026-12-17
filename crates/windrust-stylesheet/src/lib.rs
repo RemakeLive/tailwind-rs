@@ -2845,9 +2845,10 @@ mod tests {
         ] {
             let output = transform(&format!(".x{{@apply divide-{first} divide-{second};}}"));
             assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
-            let first = output.css().find(first_css).expect(output.css());
-            let second = output.css().find(second_css).expect(output.css());
-            assert!(first < second, "{}", output.css());
+            let css = output.css();
+            let first = css.find(first_css).expect(css);
+            let second = css.find(second_css).expect(css);
+            assert!(first < second, "{css}");
         }
     }
 
