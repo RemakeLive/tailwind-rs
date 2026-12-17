@@ -198,3 +198,47 @@ fn closing_the_capabilities_pipe_early_is_a_clean_exit() {
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
+
+#[test]
+fn separates_usage_errors_from_candidate_diagnostics() {
+    let cli = env!("CARGO_BIN_EXE_windrust");
+    assert_eq!(Command::new(cli).arg("build").output().unwrap().status.code(), Some(2));
+    assert_eq!(
+        Command::new(cli).args(["explain", "x-no-such-utility"]).output().unwrap().status.code(),
+        Some(1)
+    );
+}
+
+#[test]
+fn explain_and_build_accept_warning_only_browser_diagnostics() {
+    let root = tempfile::tempdir().expect("create test directory");
+    let config = root.path().join("config.json");
+    let source = root.path().join("index.html");
+    let cli = env!("CARGO_BIN_EXE_windrust");
+    std::fs::write(&config, r#"{"browserTarget":"legacy"}"#).expect("write config");
+    std::fs::write(&source, r#"<div class="field-sizing-content"></div>"#).expect("write source");
+
+    let explanation = Command::new(cli)
+        .args(["explain", "field-sizing-content", "--json", "--config"])
+        .arg(&config)
+        .output()
+        .expect("explain should start");
+    assert!(explanation.status.success());
+    let result: serde_json::Value =
+        serde_json::from_slice(&explanation.stdout).expect("report is JSON");
+    assert!(result["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["severity"] == "warning"));
+
+    let build = Command::new(cli)
+        .args(["build", "--config"])
+        .arg(&config)
+        .arg(&source)
+        .output()
+        .expect("build should start");
+    assert!(build.status.success());
+    assert!(String::from_utf8_lossy(&build.stderr).contains("browser.unsupported"));
+    assert!(String::from_utf8_lossy(&build.stdout).contains("field-sizing:content"));
+}

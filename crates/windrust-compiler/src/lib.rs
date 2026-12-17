@@ -28,6 +28,9 @@ use windrust_variants::{
 
 pub use windrust_css_ir::{BrowserSupportReport, BrowserTarget, CssFeature};
 
+/// Maximum explicitly supplied candidates accepted in one adapter source update.
+pub const MAX_ADAPTER_CANDIDATES: usize = 100_000;
+
 /// Compatibility label attached to candidate reports.
 ///
 /// The label does not change parser, theme, utility, variant, or CSS semantics. Select a

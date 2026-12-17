@@ -5,9 +5,11 @@
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
 
-use napi::{Error, Result, Status};
+use napi::{bindgen_prelude::Array, Error, Result, Status};
 use napi_derive::napi;
-use windrust_compiler::{CandidateInput, Compiler as CoreCompiler, CompilerConfig, SourceInput};
+use windrust_compiler::{
+    CandidateInput, Compiler as CoreCompiler, CompilerConfig, SourceInput, MAX_ADAPTER_CANDIDATES,
+};
 use windrust_config::{parse_css, parse_json, ConfigFile};
 use windrust_css_ir::{BrowserTarget, CssSerializationMode};
 use windrust_diagnostics::Severity;
@@ -166,8 +168,37 @@ impl Compiler {
     }
 
     /// Inserts or replaces one source unit.
-    #[napi]
+    #[napi(
+        ts_args_type = "id: string, content: string, path?: string | null, candidates?: JsCandidate[] | null"
+    )]
     pub fn update_source(
+        &mut self,
+        id: String,
+        content: String,
+        path: Option<String>,
+        candidates: Option<Array<'_>>,
+    ) -> Result<()> {
+        let candidates = candidates
+            .map(|items| {
+                if items.len() as usize > MAX_ADAPTER_CANDIDATES {
+                    return Err(Error::new(
+                        Status::InvalidArg,
+                        format!("source update exceeds {MAX_ADAPTER_CANDIDATES} candidates"),
+                    ));
+                }
+                (0..items.len())
+                    .map(|index| {
+                        items.get::<JsCandidate>(index)?.ok_or_else(|| {
+                            Error::new(Status::InvalidArg, "candidate array has a missing element")
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        self.update_source_inputs(id, content, path, candidates)
+    }
+
+    fn update_source_inputs(
         &mut self,
         id: String,
         content: String,
@@ -452,7 +483,9 @@ mod tests {
     fn invalid_supplied_candidates_leave_the_last_valid_source_active() {
         let mut compiler = Compiler::new(None, None, None).expect("default compiler");
         let id = String::from("src/app.html");
-        compiler.update_source(id.clone(), "p-4".to_owned(), None, None).expect("initial source");
+        compiler
+            .update_source_inputs(id.clone(), "p-4".to_owned(), None, None)
+            .expect("initial source");
 
         for (raw, start, end, mode, expected) in [
             ("p-8", 3, 0, "static", "not ordered"),
@@ -460,7 +493,7 @@ mod tests {
             ("p-2", 0, 3, "static", "does not match"),
         ] {
             let error = compiler
-                .update_source(
+                .update_source_inputs(
                     id.clone(),
                     "p-8".to_owned(),
                     None,

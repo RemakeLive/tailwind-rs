@@ -17,7 +17,7 @@ use clap::{Args, Parser, Subcommand};
 use notify::{Config as NotifyConfig, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use walkdir::WalkDir;
 use windrust_compiler::{
-    CompatibilityProfile, Compiler, CompilerConfig, ExplainRequest, ResolutionStatus, SourceInput,
+    CompatibilityProfile, Compiler, CompilerConfig, ExplainRequest, SourceInput,
     COMPOSABLE_RESET_LAYER,
 };
 use windrust_config::{ConfigError, ConfigFile};
@@ -49,7 +49,7 @@ fn main() {
             return;
         }
         eprintln!("windrust: {error}");
-        std::process::exit(1);
+        std::process::exit(if matches!(error, CliError::Usage(_)) { 2 } else { 1 });
     }
 }
 
@@ -62,6 +62,7 @@ enum CliError {
     Compiler(windrust_compiler::CompilerError),
     Extraction(String),
     Diagnostics,
+    Watch(String),
 }
 
 impl fmt::Display for CliError {
@@ -74,6 +75,7 @@ impl fmt::Display for CliError {
             Self::Compiler(error) => error.fmt(formatter),
             Self::Extraction(message) => write!(formatter, "source extraction failed: {message}"),
             Self::Diagnostics => formatter.write_str("compilation failed with diagnostics"),
+            Self::Watch(message) => formatter.write_str(message),
         }
     }
 }
@@ -272,7 +274,8 @@ fn run_introspection(command: Command) -> Result<(), CliError> {
                 ExplainRequest::new(class_operand(&args.candidate))
                     .with_compatibility(compatibility),
             );
-            let valid = result.status == ResolutionStatus::Valid && result.diagnostics.is_empty();
+            let valid = result.css.is_some()
+                && !result.diagnostics.iter().any(|diagnostic| diagnostic.severity == "error");
             if args.json {
                 writeln!(
                     stdout,
@@ -551,7 +554,7 @@ fn is_recoverable_watch_error(error: &CliError) -> bool {
         | CliError::Extraction(_)
         | CliError::Diagnostics => true,
         CliError::Io { source, .. } => source.kind() == io::ErrorKind::InvalidData,
-        CliError::Help(_) | CliError::Usage(_) => false,
+        CliError::Help(_) | CliError::Usage(_) | CliError::Watch(_) => false,
     }
 }
 
@@ -734,7 +737,7 @@ fn run_watch(options: Options) -> Result<(), CliError> {
         },
         NotifyConfig::default().with_poll_interval(options.interval),
     )
-    .map_err(|error| CliError::Usage(format!("could not start file watcher: {error}")))?;
+    .map_err(|error| CliError::Watch(format!("could not start file watcher: {error}")))?;
     let mut subscriptions = BTreeMap::new();
     let mut watches = watch_inputs(&options, &snapshot);
     subscribe(&mut watcher, &watches, &mut subscriptions)?;
@@ -751,7 +754,7 @@ fn run_watch(options: Options) -> Result<(), CliError> {
                     match result {
                         Ok(event) => events.push(event),
                         Err(error) => {
-                            return Err(CliError::Usage(format!("file watcher error: {error}")))
+                            return Err(CliError::Watch(format!("file watcher error: {error}")))
                         }
                     }
                 }
@@ -821,10 +824,10 @@ fn run_watch(options: Options) -> Result<(), CliError> {
                     subscribe(&mut watcher, &watches, &mut subscriptions)?;
                 }
             }
-            Ok(Err(error)) => return Err(CliError::Usage(format!("file watcher error: {error}"))),
+            Ok(Err(error)) => return Err(CliError::Watch(format!("file watcher error: {error}"))),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(CliError::Usage("file watcher stopped unexpectedly".to_owned()))
+                return Err(CliError::Watch("file watcher stopped unexpectedly".to_owned()))
             }
         }
     }

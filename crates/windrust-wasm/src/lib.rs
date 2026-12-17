@@ -9,8 +9,10 @@
 #![deny(missing_docs)]
 
 use serde::{Deserialize, Serialize};
-use wasm_bindgen::prelude::*;
-use windrust_compiler::{CandidateInput, Compiler, CompilerConfig, SourceInput};
+use wasm_bindgen::{prelude::*, JsCast};
+use windrust_compiler::{
+    CandidateInput, Compiler, CompilerConfig, SourceInput, MAX_ADAPTER_CANDIDATES,
+};
 use windrust_config::{parse_css, parse_json, ConfigFile};
 use windrust_css_ir::{BrowserTarget, CssSerializationMode};
 use windrust_diagnostics::{Diagnostic, Severity};
@@ -120,6 +122,7 @@ fn wasm_build_result(output: &windrust_compiler::CompileOutput) -> WasmBuildResu
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WasmCandidateInput {
     raw: String,
     start: u32,
@@ -189,6 +192,15 @@ impl WasmCompiler {
         path: Option<String>,
         candidates: JsValue,
     ) -> Result<(), JsValue> {
+        if !candidates.is_array() {
+            return Err(js_error("candidate list must be an array"));
+        }
+        let count = candidates.unchecked_ref::<js_sys::Array>().length() as usize;
+        if count > MAX_ADAPTER_CANDIDATES {
+            return Err(js_error(format_args!(
+                "source update exceeds {MAX_ADAPTER_CANDIDATES} candidates"
+            )));
+        }
         let inputs = serde_wasm_bindgen::from_value::<Vec<WasmCandidateInput>>(candidates)
             .map_err(|error| js_error(format_args!("invalid candidate list: {error}")))?
             .into_iter()
