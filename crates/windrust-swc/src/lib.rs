@@ -9,7 +9,10 @@
 
 mod vue;
 
-pub use vue::{vue_class_literal_ranges, VueClassExtractionError, VueClassSource};
+pub use vue::{
+    extract_vue_setup, vue_class_literal_ranges, VueClassExtractionError, VueClassSource,
+    VueSetupExtraction,
+};
 
 use std::{
     borrow::Cow,
@@ -90,6 +93,8 @@ pub enum ExtractionErrorKind {
     InvalidSpan,
     /// The source is larger than the 32-bit source-location model can represent.
     SourceTooLarge,
+    /// The source exceeds the conservative parser and traversal nesting budget.
+    NestingLimit,
 }
 
 /// A typed extraction error that is safe to expose across adapter boundaries.
@@ -115,6 +120,14 @@ impl ExtractionError {
 
     fn source_too_large(error: SourceSizeError) -> Self {
         Self { kind: ExtractionErrorKind::SourceTooLarge, message: error.to_string(), offset: None }
+    }
+
+    fn nesting_limit(offset: usize) -> Self {
+        Self {
+            kind: ExtractionErrorKind::NestingLimit,
+            message: "source exceeds the nesting limit".to_owned(),
+            offset: u32::try_from(offset).ok(),
+        }
     }
 
     /// Returns the structured error kind.
@@ -214,12 +227,14 @@ fn parse_program(
     source: &str,
     source_kind: SourceKind,
 ) -> Result<(swc_ecma_ast::Program, BytePos), ExtractionError> {
+    validate_source_len(source.len()).map_err(ExtractionError::source_too_large)?;
     let source_map: Lrc<SourceMap> = Default::default();
     let file = source_map
         .new_source_file(FileName::Custom("windrust-input".to_owned()).into(), source.to_owned());
     let base = file.start_pos;
     let lexer =
         Lexer::new(source_kind.syntax(), Default::default(), StringInput::from(&*file), None);
+    preflight(source, source_kind, base, lexer.clone())?;
     let mut parser = Parser::new_from(lexer);
     let program = parser.parse_program().map_err(|error| {
         ExtractionError::parse(
@@ -235,6 +250,248 @@ fn parse_program(
         ));
     }
     Ok((program, base))
+}
+
+fn preflight<'a>(
+    source: &'a str,
+    source_kind: SourceKind,
+    base: BytePos,
+    mut lexer: Lexer<'a>,
+) -> Result<(), ExtractionError> {
+    const LIMIT: usize = 64;
+    if source.len() <= LIMIT
+        || source
+            .bytes()
+            .filter(|byte| byte.is_ascii_whitespace() || b"()[]{}!~+-*/%&|^<>=?.".contains(byte))
+            .take(LIMIT + 1)
+            .count()
+            <= LIMIT
+    {
+        return Ok(());
+    }
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    let mut jsx_parents: Vec<usize> = Vec::new();
+    let mut jsx_tags: Vec<(bool, usize)> = Vec::new();
+    let jsx = matches!(source_kind, SourceKind::Jsx | SourceKind::Tsx);
+    let mut operators = 0usize;
+    let mut expression_end = false;
+    let mut member_name = false;
+    while let Some(token) = lexer.next() {
+        let Some(start) = token.span.lo.0.checked_sub(base.0).map(|value| value as usize) else {
+            continue;
+        };
+        let Some(end) = token.span.hi.0.checked_sub(base.0).map(|value| value as usize) else {
+            continue;
+        };
+        if end <= start {
+            break;
+        }
+        let Some(text) = source.get(start..end) else { continue };
+        let after_member = std::mem::take(&mut member_name);
+        let in_tag = jsx_tags.last().is_some_and(|(_, depth)| *depth == stack.len());
+        let in_children = !in_tag && jsx_parents.last() == Some(&stack.len());
+        if jsx && !in_tag && (!expression_end || in_children) && matches!(text, "<" | "</") {
+            if let Some(closing) = jsx_tag_start(&source[start..]) {
+                if !closing {
+                    if jsx_parents.len() >= LIMIT {
+                        return Err(ExtractionError::nesting_limit(start));
+                    }
+                    jsx_parents.push(stack.len());
+                }
+                jsx_tags.push((closing, stack.len()));
+                operators = 0;
+                expression_end = false;
+                continue;
+            }
+        }
+        if in_tag && text != "{" {
+            if matches!(text, ">" | "/>") {
+                let (closing, _) = jsx_tags.pop().expect("inside JSX tag");
+                if closing
+                    || text == "/>"
+                    || source.as_bytes().get(start.wrapping_sub(1)) == Some(&b'/')
+                {
+                    jsx_parents.pop();
+                }
+                operators = 0;
+                expression_end = true;
+                if jsx_parents.last() == Some(&stack.len())
+                    && !jsx_tags.last().is_some_and(|(_, depth)| *depth == stack.len())
+                {
+                    lexer = lexer_from(source, source_kind, base, jsx_text_end(source, end));
+                    expression_end = false;
+                }
+            }
+            continue;
+        }
+        let opener = match text {
+            "(" => Some(b')'),
+            "[" => Some(b']'),
+            "{" => Some(b'}'),
+            _ if text.starts_with('`') && text.ends_with("${") => Some(b'`'),
+            _ => None,
+        };
+        if let Some(close) = opener {
+            if expression_end && matches!(text, "(" | "[") {
+                operators += 1;
+                if operators > LIMIT {
+                    return Err(ExtractionError::nesting_limit(start));
+                }
+            }
+            if stack.len() >= LIMIT {
+                return Err(ExtractionError::nesting_limit(start));
+            }
+            stack.push((close, operators));
+            operators = 0;
+            expression_end = false;
+            continue;
+        }
+        if matches!(text, ")" | "]" | "}") {
+            if let Some((close, outer)) = stack.last().copied() {
+                if text.as_bytes()[0] == close || (text == "}" && close == b'`') {
+                    stack.pop();
+                    operators = outer;
+                    expression_end = true;
+                    if close == b'`' {
+                        let mut cursor = end;
+                        let bytes = source.as_bytes();
+                        while cursor < bytes.len() {
+                            match bytes[cursor] {
+                                b'\\' => cursor = (cursor + 2).min(bytes.len()),
+                                b'`' => {
+                                    cursor += 1;
+                                    break;
+                                }
+                                b'$' if bytes.get(cursor + 1) == Some(&b'{') => {
+                                    cursor += 2;
+                                    stack.push((b'`', operators));
+                                    operators = 0;
+                                    expression_end = false;
+                                    break;
+                                }
+                                _ => cursor += 1,
+                            }
+                        }
+                        lexer = lexer_from(source, source_kind, base, cursor);
+                    } else if jsx_parents.last() == Some(&stack.len())
+                        && !jsx_tags.last().is_some_and(|(_, depth)| *depth == stack.len())
+                    {
+                        lexer = lexer_from(source, source_kind, base, jsx_text_end(source, end));
+                        expression_end = false;
+                    }
+                }
+            }
+            continue;
+        }
+        if matches!(text, ";" | ",")
+            || (!after_member
+                && matches!(
+                    text,
+                    "const" | "let" | "var" | "function" | "class" | "import" | "export"
+                ))
+        {
+            operators = 0;
+            expression_end = false;
+        } else if matches!(
+            text,
+            "." | "?."
+                | "!"
+                | "~"
+                | "+"
+                | "-"
+                | "++"
+                | "--"
+                | "*"
+                | "/"
+                | "%"
+                | "**"
+                | "&&"
+                | "||"
+                | "??"
+                | "&"
+                | "|"
+                | "^"
+                | "=="
+                | "==="
+                | "!="
+                | "!=="
+                | "<"
+                | ">"
+                | "<="
+                | ">="
+                | "<<"
+                | ">>"
+                | ">>>"
+                | "="
+                | "+="
+                | "-="
+                | "*="
+                | "/="
+                | "?"
+                | "=>"
+                | "in"
+                | "instanceof"
+                | "typeof"
+                | "void"
+                | "delete"
+                | "new"
+                | "await"
+        ) {
+            operators += 1;
+            if operators > LIMIT {
+                return Err(ExtractionError::nesting_limit(start));
+            }
+            member_name = matches!(text, "." | "?.");
+            expression_end = matches!(text, "++" | "--") && expression_end;
+        } else {
+            expression_end =
+                !matches!(text, "const" | "let" | "var" | "return" | "throw" | "case" | "else");
+        }
+    }
+    Ok(())
+}
+
+fn lexer_from(source: &str, source_kind: SourceKind, base: BytePos, offset: usize) -> Lexer<'_> {
+    Lexer::new(
+        source_kind.syntax(),
+        Default::default(),
+        StringInput::new(
+            &source[offset..],
+            BytePos(base.0 + offset as u32),
+            BytePos(base.0 + source.len() as u32),
+        ),
+        None,
+    )
+}
+
+fn jsx_text_end(source: &str, start: usize) -> usize {
+    source.as_bytes()[start..]
+        .iter()
+        .position(|byte| matches!(byte, b'<' | b'{'))
+        .map_or(source.len(), |offset| start + offset)
+}
+
+fn jsx_tag_start(source: &str) -> Option<bool> {
+    let rest = source.strip_prefix('<')?;
+    let (closing, rest) = rest.strip_prefix('/').map_or((false, rest), |rest| (true, rest));
+    if rest.starts_with('>') {
+        return Some(closing);
+    }
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if !(first.is_alphabetic() || matches!(first, '_' | '$')) {
+        return None;
+    }
+    let end = chars
+        .find(|(_, character)| {
+            !(character.is_alphanumeric() || matches!(character, '_' | '$' | '-' | '.' | ':'))
+        })
+        .map_or(rest.len(), |(index, _)| index);
+    rest[end..]
+        .chars()
+        .next()
+        .filter(|character| character.is_whitespace() || matches!(character, '>' | '/'))
+        .map(|_| closing)
 }
 
 fn source_offset(span: SwcSpan, base: BytePos) -> Option<u32> {
@@ -463,7 +720,14 @@ impl Visit for BindingCollector {
                 }
                 ImportSpecifier::Default(default) => {
                     let module = node.src.value.as_str().unwrap_or_default();
-                    if let Some(helper) = default_import_helper(module) {
+                    let local_cn = default.local.sym.as_ref() == "cn"
+                        && (module.starts_with("./")
+                            || module.starts_with("../")
+                            || module.starts_with("@/")
+                            || module.starts_with("~/")
+                            || module.starts_with('/'));
+                    if let Some(helper) = default_import_helper(module).or(local_cn.then_some("cn"))
+                    {
                         self.bindings
                             .aliases
                             .insert(default.local.sym.to_string(), helper.to_owned());
@@ -956,7 +1220,7 @@ mod tests {
         let source = r#"
             import cx from 'clsx';
             import * as utilities from './utilities';
-            import cn from './unrelated';
+            import cn from 'unrelated';
             cx('p-4');
             utilities.cn('gap-4');
             utilities['clsx']('grid');
@@ -975,6 +1239,99 @@ mod tests {
         let error = super::extract_helper_candidates("const broken = ;").unwrap_err();
         assert_eq!(*error.kind(), super::ExtractionErrorKind::Parse);
         assert!(error.offset().is_some());
+    }
+
+    #[test]
+    fn default_local_cn_imports_preserve_alias_and_shadowing_rules() {
+        for path in ["./utils", "../utils", "@/lib/utils", "~/lib/utils", "/app/utils"] {
+            let source =
+                format!("import cn from '{path}'; cn('p-4'); function local(cn) {{ cn('p-8'); }}");
+            assert_eq!(raws(&source, SourceKind::JavaScript), ["p-4"], "{path}");
+        }
+        assert!(
+            raws("import cn from 'some-package'; cn('p-4');", SourceKind::JavaScript).is_empty()
+        );
+        assert!(
+            raws("import other from './utils'; other('p-4');", SourceKind::JavaScript).is_empty()
+        );
+    }
+
+    #[test]
+    fn preflight_rejects_deep_syntax_without_blocking_flat_inputs() {
+        for source in [
+            format!("const x = {}0{};", "[".repeat(20_000), "]".repeat(20_000)),
+            format!("const x = {}0{};", "(".repeat(20_000), ")".repeat(20_000)),
+            format!("const x = {}true;", "!".repeat(200)),
+            format!("const x = {}0;", "x+".repeat(200)),
+            format!("const x = obj{};", ".value".repeat(200)),
+            format!("const x = obj{};", "[0]".repeat(200)),
+            format!("const x = fn{};", "()".repeat(200)),
+            format!("const x = {}0{};", "`${".repeat(200), "}`".repeat(200)),
+        ] {
+            let error = extract(&source, SourceKind::JavaScript).unwrap_err();
+            assert_eq!(error.kind(), &super::ExtractionErrorKind::NestingLimit);
+            assert!((error.offset().unwrap() as usize) < source.len());
+            let fallback = super::extract_helper_candidates(&source).unwrap_err();
+            assert_eq!(fallback.kind(), &super::ExtractionErrorKind::NestingLimit);
+        }
+        let flat = format!("cn({});", vec!["'p-4'"; 120].join(","));
+        assert_eq!(raws(&flat, SourceKind::JavaScript).len(), 120);
+        let quoted = format!("const text = '{}'; cn('p-4');", "[".repeat(200));
+        assert_eq!(raws(&quoted, SourceKind::JavaScript), ["p-4"]);
+        let template = format!(
+            "const text = `{} ${{'safe'}} {}`; cn('p-4');",
+            "[".repeat(100),
+            "]".repeat(100)
+        );
+        assert_eq!(raws(&template, SourceKind::JavaScript), ["p-4"]);
+        let comment = format!("/* {} */ cn('p-4');", "(".repeat(200));
+        assert_eq!(raws(&comment, SourceKind::JavaScript), ["p-4"]);
+    }
+
+    #[test]
+    fn preflight_accepts_semicolonless_declarations_and_flat_jsx() {
+        let declarations =
+            (0..100).map(|index| format!("const x{index} = {index}\n")).collect::<String>();
+        let source = format!("{declarations}cn('p-4')");
+        assert_eq!(raws(&source, SourceKind::JavaScript), ["p-4"]);
+
+        let siblings = r#"<span className="p-4" />"#.repeat(100);
+        let source = format!("const view = <>{siblings}</>;");
+        for kind in [SourceKind::Jsx, SourceKind::Tsx] {
+            assert_eq!(raws(&source, kind), vec!["p-4"; 100]);
+        }
+        let mixed = r#"const view = <main>text with an apostrophe isn't code
+            {items.map(x => <span className={x < limit ? "p-4" : "p-2"} />)}
+            <><span className="flex" /></>
+        </main>;"#;
+        assert_eq!(raws(mixed, SourceKind::Tsx), ["p-4", "p-2", "flex"]);
+    }
+
+    #[test]
+    fn jsx_depth_is_bounded_without_disabling_comparison_limits() {
+        for kind in [SourceKind::Jsx, SourceKind::Tsx] {
+            let nested = format!("const view = {}{};", "<div>".repeat(64), "</div>".repeat(64));
+            assert!(extract(&nested, kind).is_ok());
+            let excessive =
+                format!("const view = {}<span />{};", "<div>".repeat(64), "</div>".repeat(64));
+            assert_eq!(
+                extract(&excessive, kind).unwrap_err().kind(),
+                &super::ExtractionErrorKind::NestingLimit
+            );
+            let fragments =
+                format!("const view = {}<span />{};", "<>".repeat(64), "</>".repeat(64));
+            assert_eq!(
+                extract(&fragments, kind).unwrap_err().kind(),
+                &super::ExtractionErrorKind::NestingLimit
+            );
+        }
+        let comparison = format!("const x = a{};", "<b".repeat(80));
+        for kind in [SourceKind::JavaScript, SourceKind::Jsx, SourceKind::Tsx] {
+            assert_eq!(
+                extract(&comparison, kind).unwrap_err().kind(),
+                &super::ExtractionErrorKind::NestingLimit
+            );
+        }
     }
 
     #[test]
@@ -1204,7 +1561,15 @@ cn("flex p-4");"#;
     proptest! {
         #[test]
         fn arbitrary_js_input_never_panics(source in any::<String>()) {
-            let _ = extract(&source, SourceKind::JavaScript);
+            match extract(&source, SourceKind::JavaScript) {
+                Ok(candidates) => for candidate in candidates {
+                    let span = candidate.span();
+                    prop_assert_eq!(source.get(span.start() as usize..span.end() as usize), Some(candidate.raw()));
+                },
+                Err(error) => if let Some(offset) = error.offset() {
+                    prop_assert!((offset as usize) <= source.len());
+                }
+            }
         }
     }
 }

@@ -1,6 +1,6 @@
 (* WindRust native candidate grammar, version 2 *)
 
-candidate             = [ "!" ] , candidate-body | candidate-body , [ "!" ] ;
+candidate             = "!" , candidate-body | candidate-body , [ "!" ] ;
 candidate-body        = { variant , ":" } , utility ;
 variant               = variant-name , [ "-" , value ] , [ variant-modifier ]
                       | "@" , value , [ variant-modifier ]
@@ -26,16 +26,17 @@ important             = "!" ;
 identifier            = identifier-segment , { "-" , identifier-segment } ;
 identifier-segment    = identifier-character , { identifier-character } ;
 variant-name          = [ "@" ] , identifier ;
-utility-family        = identifier , { "-" , identifier } ;
-css-property          = custom-property | identifier , { "-" , identifier } ;
-custom-property       = "--" , identifier , { "-" , identifier } ;
-at-rule-name          = identifier , { "-" , identifier } ;
+utility-family        = identifier ;
+css-property          = custom-property | identifier ;
+custom-property       = "--" , identifier ;
+at-rule-name          = identifier ;
 at-rule-prelude       = balanced-css ;
 type-hint             = "angle" | "color" | "image" | "length" | "number"
                       | "percentage" | "position" | "ratio" | "url" ;
 identifier-character  = (* any character except an unescaped structural delimiter
-                            such as "-", ":", "/", "[", "]", "(", ")" *)
+                            such as "-", ":", "/", "[", "]", "(", ")", "\\" *)
                       | "\\" , any-character ;
+any-character         = (* any Unicode character *) ;
 digit                 = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;
 balanced-css          = (* CSS text with balanced brackets, parentheses, and quoted strings *) ;
 arbitrary-selector    = balanced-css ;

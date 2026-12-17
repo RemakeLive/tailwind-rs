@@ -132,6 +132,16 @@ const tabClass = (active: boolean) => active ? 'bg-red-500' : 'bg-transparent';
         black_box(extract_for_framework(black_box(vue), Framework::Vue).expect("Vue fixture fits"));
     });
 
+    let bindings = "<div :class=\"state.selected\"></div>".repeat(32);
+    let repeated = format!(
+        r#"<script setup lang="ts">import {{ reactive }} from 'vue'; const state = reactive({{selected:'p-4'}}); const other = cn('flex');</script><template>{bindings}</template>"#
+    );
+    report.measure("vue-setup-32-bindings", 20, |_| {
+        black_box(
+            extract_for_framework(black_box(&repeated), Framework::Vue).expect("Vue fixture fits"),
+        );
+    });
+
     let jsx = r#"
         export const Card = ({ active }) => (
             <article className={clsx("flex", active && "p-4", `text-${tone}`)} />

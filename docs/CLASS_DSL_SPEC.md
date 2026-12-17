@@ -10,7 +10,7 @@ Compatibility profiles MAY accept additional spellings, but native semantics MUS
 ## Candidate structure
 
 ```text
-candidate       = [important], candidate_body | candidate_body, [important] ;
+candidate       = important, candidate_body | candidate_body, [important] ;
 candidate_body  = variant_chain, utility ;
 variant_chain   = { variant, ":" } ;
 variant         = variant_name, ["-", value], [variant_modifier]

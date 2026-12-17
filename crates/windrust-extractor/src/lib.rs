@@ -228,11 +228,8 @@ fn extract_source(
             .collect::<Vec<_>>();
         for script in &template.scripts {
             let Some(body) = source.get(script.body.clone()) else { continue };
-            let helpers = windrust_swc::extract_helper_candidates(body)
-                .map_err(|error| script_error(error, script.body.start))?;
-            collect_helpers(source, helpers, script.body.start, &mut candidates, &mut seen);
-            if script.setup && !bindings.is_empty() {
-                let script_ranges = windrust_swc::vue_class_literal_ranges(
+            if script.setup {
+                let setup = windrust_swc::extract_vue_setup(
                     body,
                     bindings.iter().map(|(_, binding)| *binding),
                 )
@@ -243,11 +240,22 @@ fn extract_source(
                     };
                     script_error(failure.error, base)
                 })?;
+                collect_helpers(
+                    source,
+                    setup.helpers,
+                    script.body.start,
+                    &mut candidates,
+                    &mut seen,
+                );
                 ranges.extend(
-                    script_ranges.into_iter().map(|range| {
+                    setup.ranges.into_iter().map(|range| {
                         script.body.start + range.start..script.body.start + range.end
                     }),
                 );
+            } else {
+                let helpers = windrust_swc::extract_helper_candidates(body)
+                    .map_err(|error| script_error(error, script.body.start))?;
+                collect_helpers(source, helpers, script.body.start, &mut candidates, &mut seen);
             }
         }
         if template.scripts.is_empty() && standalone_script {
@@ -980,6 +988,27 @@ function padding(active: boolean) {
                 "p-2",
                 "grid"
             ]
+        );
+        for candidate in candidates {
+            let span = candidate.span();
+            assert_eq!(&source[span.start() as usize..span.end() as usize], candidate.raw());
+        }
+    }
+
+    #[cfg(feature = "script-extraction")]
+    #[test]
+    fn vue_setup_combines_helpers_and_referenced_reactive_values() {
+        let source = r#"<script setup>
+import { reactive as make, computed } from 'vue';
+import cn from '@/utils';
+const state = make({ selected: 'p-4', unused: 'hidden' });
+const choice = computed({ get: () => 'grid', set: () => 'block' });
+const helper = cn('flex');
+</script><template><div :class="[state.selected, choice, choice]" /></template>"#;
+        let candidates = extract_for_framework(source, Framework::Vue).expect("valid Vue");
+        assert_eq!(
+            candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>(),
+            ["p-4", "grid", "flex"]
         );
         for candidate in candidates {
             let span = candidate.span();
