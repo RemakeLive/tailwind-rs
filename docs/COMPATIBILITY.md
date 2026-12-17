@@ -34,6 +34,22 @@ executable fixtures live in `crates/windrust-compat/tests/fixtures/tailwind-v4.j
 `crates/windrust-compat/tests/fixtures/tailwind-v3.json`; only behavior covered by fixtures or
 other conformance evidence SHOULD be advertised as compatible.
 
+## Explanation and validation labels
+
+A project MUST load the configuration preset to change its theme. The Rust
+`ExplainRequest::with_compatibility` method, CLI `--compatibility` option, and
+protocol `compatibility` field set the report label. They do not switch presets,
+change the native grammar, or replace project theme and registry overrides.
+The CLI and protocol use the active preset's label when the option is omitted.
+
+Use `native`, `tailwind-v3-like`, or `tailwind-v4-like`. The matching
+`tailwind-v3-subset` and `tailwind-v4-subset` aliases are also accepted.
+An explicit custom label uses `custom:<name>`, with ASCII letters, digits,
+periods, hyphens, or underscores in the name. Unrecognized labels return errors.
+
+Resolution statuses `Deprecated` and `CompatibilityOnly` remain reserved
+for future compatibility analysis. The current compiler does not emit them.
+
 ## Conformance
 
 Any compatibility claim must have fixtures.

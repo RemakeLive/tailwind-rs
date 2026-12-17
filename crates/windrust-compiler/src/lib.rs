@@ -27,22 +27,72 @@ use windrust_variants::{
 
 pub use windrust_css_ir::{BrowserSupportReport, BrowserTarget, CssFeature};
 
-/// Compatibility behavior selected for candidate explanation and validation.
+/// Compatibility label attached to candidate reports.
+///
+/// The label does not change parser, theme, utility, variant, or CSS semantics. Select a
+/// declarative preset and load its theme into the compiler configuration to change behavior.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub enum CompatibilityProfile {
-    /// Native WindRust grammar and semantics.
+    /// Reports the native WindRust configuration.
     #[default]
     Native,
-    /// Explicit Tailwind-v4-inspired behavior supported by this release.
+    /// Reports the Tailwind v4 subset configuration.
     TailwindV4Like,
-    /// Explicit Tailwind-v3-inspired behavior supported by this release.
+    /// Reports the Tailwind v3 subset configuration.
     TailwindV3Like,
-    /// A host-defined profile name.
+    /// A host-defined report label.
     Custom(String),
 }
 
+/// A compatibility label that is neither built in nor an explicitly named custom label.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompatibilityProfileError {
+    value: String,
+}
+
+impl fmt::Display for CompatibilityProfileError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "unknown compatibility profile `{}`; use native, tailwind-v3-like, tailwind-v4-like, or custom:<name>",
+            self.value
+        )
+    }
+}
+
+impl Error for CompatibilityProfileError {}
+
 impl CompatibilityProfile {
-    /// Returns the stable profile name.
+    /// Parses a built-in profile or an explicit `custom:<name>` label.
+    ///
+    /// Built-in preset aliases with the `-subset` suffix are accepted. A custom name
+    /// contains only ASCII letters, numbers, periods, hyphens, or underscores.
+    pub fn parse(value: &str) -> Result<Self, CompatibilityProfileError> {
+        if let Some(profile) = Self::builtin(value) {
+            return Ok(profile);
+        }
+        if let Some(name) = value.strip_prefix("custom:") {
+            if !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+            {
+                return Ok(Self::Custom(name.to_owned()));
+            }
+        }
+        Err(CompatibilityProfileError { value: value.to_owned() })
+    }
+
+    fn builtin(value: &str) -> Option<Self> {
+        match value {
+            "native" | "windrust" | "utilitycss" => Some(Self::Native),
+            "tailwind-v4-like" | "tailwind-v4-subset" => Some(Self::TailwindV4Like),
+            "tailwind-v3-like" | "tailwind-v3-subset" => Some(Self::TailwindV3Like),
+            _ => None,
+        }
+    }
+
+    /// Returns the stable report label. A custom label omits its input prefix.
     #[must_use]
     pub fn name(&self) -> &str {
         match self {
@@ -60,18 +110,18 @@ pub struct ExplainRequest<'a> {
     pub candidate: &'a str,
     /// Optional configuration override for this request.
     pub config: Option<&'a CompilerConfig>,
-    /// Compatibility policy used for the explanation.
+    /// Compatibility label attached to the explanation.
     pub compatibility: CompatibilityProfile,
 }
 
 impl<'a> ExplainRequest<'a> {
-    /// Creates a request against the compiler's current configuration.
+    /// Creates a request against the compiler's current configuration with a native report label.
     #[must_use]
     pub fn new(candidate: &'a str) -> Self {
         Self { candidate, config: None, compatibility: CompatibilityProfile::Native }
     }
 
-    /// Selects a compatibility profile.
+    /// Selects the compatibility report label. Use `with_config` to change semantics.
     #[must_use]
     pub fn with_compatibility(mut self, compatibility: CompatibilityProfile) -> Self {
         self.compatibility = compatibility;
@@ -97,9 +147,11 @@ pub enum ResolutionStatus {
     Unresolved,
     /// Candidate is accepted by the language but needs a browser capability warning.
     UnsupportedBrowser,
-    /// Candidate uses deprecated compatibility behavior.
+    /// Reserved for reporting deprecated compatibility behavior. The current compiler does not
+    /// return this status.
     Deprecated,
-    /// Candidate exists only in a compatibility profile.
+    /// Reserved for reporting behavior exclusive to a compatibility profile. The current compiler
+    /// does not return this status.
     CompatibilityOnly,
 }
 
@@ -165,7 +217,7 @@ pub struct ExplainResult {
     pub alternatives: Vec<ExplainSuggestion>,
     /// Semantic provenance entries.
     pub provenance: Vec<ProvenanceEntry>,
-    /// Compatibility profile used for this request.
+    /// Compatibility label attached to this report.
     pub compatibility: String,
     /// Browser target used for compatibility analysis.
     pub browser_target: String,
@@ -374,6 +426,14 @@ impl CompilerConfig {
     #[must_use]
     pub fn preset_name(&self) -> &str {
         &self.preset
+    }
+
+    /// Returns the default compatibility report label for the active preset.
+    #[must_use]
+    pub fn compatibility_profile(&self) -> CompatibilityProfile {
+        let preset = self.preset_name();
+        CompatibilityProfile::builtin(preset)
+            .unwrap_or_else(|| CompatibilityProfile::Custom(preset.to_owned()))
     }
 
     /// Returns the configured browser capability target.
@@ -1096,7 +1156,9 @@ impl Compiler {
     /// Explains one candidate using the current compiler configuration.
     #[must_use]
     pub fn explain_candidate(&self, candidate: &str) -> ExplainResult {
-        self.explain(ExplainRequest::new(candidate))
+        self.explain(
+            ExplainRequest::new(candidate).with_compatibility(self.config.compatibility_profile()),
+        )
     }
 
     /// Parses, resolves, and explains one candidate without mutating compiler indexes.
@@ -2785,6 +2847,51 @@ mod tests {
         ApplyCandidate, CandidateInput, Compiler, CompilerConfig, CompilerError, CompositionInput,
         ExplainRequest, SourceInput,
     };
+
+    #[test]
+    fn compatibility_profiles_are_parsed_explicitly_and_follow_preset_defaults() {
+        use super::CompatibilityProfile;
+
+        assert_eq!(
+            CompatibilityProfile::parse("tailwind-v4-subset").expect("known alias"),
+            CompatibilityProfile::TailwindV4Like
+        );
+        assert_eq!(
+            CompatibilityProfile::parse("custom:project.v2").expect("explicit custom label").name(),
+            "project.v2"
+        );
+        for invalid in ["tailwind-v4", "", "custom:", "custom: two", "custom:bad:name"] {
+            assert!(CompatibilityProfile::parse(invalid).is_err(), "{invalid}");
+        }
+
+        let compiler = Compiler::new(CompilerConfig::new().with_preset_name("tailwind-v3-subset"));
+        assert_eq!(compiler.explain_candidate("p-4").compatibility, "tailwind-v3-like");
+    }
+
+    #[test]
+    fn explanation_labels_preserve_the_selected_configuration_and_css() {
+        use super::CompatibilityProfile;
+
+        let config = CompilerConfig::new()
+            .with_preset_name("project")
+            .with_theme(windrust_theme::ThemeBuilder::default().spacing("4", "2rem").build());
+        let compiler = Compiler::default();
+        let native = compiler.explain(ExplainRequest::new("p-4").with_config(&config));
+        let labeled = compiler.explain(
+            ExplainRequest::new("p-4")
+                .with_config(&config)
+                .with_compatibility(CompatibilityProfile::TailwindV4Like),
+        );
+
+        assert_eq!(native.compatibility, "native");
+        assert_eq!(labeled.compatibility, "tailwind-v4-like");
+        assert_eq!(native.grammar_version, labeled.grammar_version);
+        assert_eq!(native.status, labeled.status);
+        assert_eq!(native.diagnostics, labeled.diagnostics);
+        assert_eq!(native.provenance, labeled.provenance);
+        assert_eq!(native.css, labeled.css);
+        assert_eq!(labeled.css.as_deref(), Some(".p-4{padding:2rem;}"));
+    }
 
     #[test]
     fn source_updates_are_replacements() {

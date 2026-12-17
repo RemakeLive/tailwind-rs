@@ -19,6 +19,46 @@ fn build_command_compiles_a_fixture() {
 }
 
 #[test]
+fn compatibility_option_rejects_misspellings_and_accepts_explicit_custom_labels() {
+    for command in ["explain", "validate"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_windrust"))
+            .args([command, "p-4", "--compatibility", "tailwind-v4", "--json"])
+            .output()
+            .expect("CLI binary should start");
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unknown compatibility profile"));
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_windrust"))
+        .args(["explain", "p-4", "--compatibility", "custom:vendor.v2", "--json"])
+        .output()
+        .expect("CLI binary should start");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report is JSON");
+    assert_eq!(result["compatibility"], "vendor.v2");
+}
+
+#[test]
+fn compatibility_option_defaults_to_the_configured_preset_label() {
+    let config =
+        std::env::temp_dir().join(format!("windrust-cli-profile-{}.json", std::process::id()));
+    std::fs::write(&config, r#"{"preset":"tailwind-v3-subset","theme":{"spacing":{"4":"2rem"}}}"#)
+        .expect("fixture is writable");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_windrust"))
+        .args(["explain", "p-4", "--json", "--config"])
+        .arg(&config)
+        .output()
+        .expect("CLI binary should start");
+    std::fs::remove_file(&config).expect("fixture is removed");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report is JSON");
+    assert_eq!(result["compatibility"], "tailwind-v3-like");
+    assert_eq!(result["css"], ".p-4{padding:2rem;}");
+}
+
+#[test]
 fn config_file_changes_theme_and_output_mode() {
     let fixture = format!("{}/tests/fixtures/basic.html", env!("CARGO_MANIFEST_DIR"));
     let config = format!("{}/tests/fixtures/custom.json", env!("CARGO_MANIFEST_DIR"));

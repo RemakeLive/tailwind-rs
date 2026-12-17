@@ -30,5 +30,8 @@ windrust-swc = { version = "0.1.0", path = "../windrust-swc" }
 windrust-span = { version = "0.1.0", path = "../windrust-span" }
 windrust-stylesheet = { version = "0.1.0", path = "../windrust-stylesheet" }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
 [lints]
 workspace = true
