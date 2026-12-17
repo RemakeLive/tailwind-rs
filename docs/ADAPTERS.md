@@ -98,15 +98,18 @@ is an application dependency, not part of the Bun adapter: `@windrust/node` rema
 compiler lifecycle API, while `@windrust/bun` supplies Bun bundler/fullstack/HMR hooks. The
 example demonstrates authored `@apply` CSS alongside generated utility CSS.
 
-## Deno
+## Deno integration proposal
 
-Preferred options:
+WindRust has no dedicated Deno adapter or Deno test target. The following integration
+options still need verification in Deno.
 
 1. WASM with a JS/TS wrapper,
 2. npm compatibility using the Node package where supported,
 3. native FFI only if there is a strong reason.
 
 Avoid making Deno support dependent on Node globals.
+
+## WebAssembly bindings
 
 The WASM compiler (`WasmCompiler`) mirrors the N-API adapter surface: the constructor accepts an
 optional `pretty`/`configSource`/`browserTarget` triple, `updateSource` and `transformStylesheet`

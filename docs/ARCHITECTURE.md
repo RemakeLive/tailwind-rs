@@ -6,7 +6,7 @@
                     ┌─────────────────────┐
                     │     Host tools      │
                     │ Vite / CLI / Node   │
-                    │ Bun / Deno / SWC    │
+                    │ Bun / LSP / SWC     │
                     └──────────┬──────────┘
                                │
                     ┌──────────▼──────────┐
@@ -153,7 +153,7 @@ Bindings translate between core Rust types and host representations.
 Examples:
 
 - N-API for Node/Bun,
-- WASM for Deno/browser-like hosts,
+- WebAssembly for hosts that can load the generated bindings,
 - C ABI only if a concrete use case appears.
 
 Bindings MUST NOT implement utility semantics.
@@ -165,7 +165,6 @@ Adapters integrate with host lifecycle APIs:
 - Vite plugin hooks,
 - Node file watchers,
 - Bun plugin hooks,
-- Deno task/build workflows,
 - SWC visitor/extractor hooks.
 
 ## Dependency rule

@@ -55,7 +55,7 @@ Do not trade correctness or deterministic output for micro-optimizations without
 
 Agents MUST preserve these constraints:
 
-- Compiler and semantic crates cannot depend on runtime adapters.
+- [`windrust-compiler`](crates/windrust-compiler/) and semantic crates cannot depend on runtime adapters.
 - Host adapters cannot define compiler semantics.
 - The default scanner is text/token based.
 - AST-assisted extraction is optional and separate.
@@ -84,8 +84,9 @@ The repository example at `examples/bun` is the integration reference. Its `bunf
 `bun --hot src/server.ts`; `src/production-build.ts` covers explicit `Bun.build()` production
 usage; and `bun run verify` covers compiler loading, CSS output, and mock API behavior. The browser
 entry is a typed Preact application in `src/app.tsx`; Preact is example-level UI code and MUST NOT
-become a dependency of the compiler or Bun adapter packages. The example keeps visual design in `src/style.css` and demonstrates project recipes in
-`src/app.css`. See the [apply specification](docs/APPLY.md) for supported syntax and diagnostics.
+become a dependency of the compiler or Bun adapter packages. The example keeps visual design in
+[`style.css`](examples/bun/src/style.css) and demonstrates project recipes in
+[`app.css`](examples/bun/src/app.css). See the [apply specification](docs/APPLY.md) for supported syntax and diagnostics.
 
 ## Working method
 
