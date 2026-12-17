@@ -549,6 +549,65 @@ test("retains cached modules reached through compact imports and re-exports", as
   }
 });
 
+test("retains sources for a reachable opaque component and prunes them after it is removed", async () => {
+  const root = await makeProject({
+    "entry.ts": 'import "./widget.vue"; import "windrust";',
+    "widget.vue": '<template><div class="grid" /></template>',
+    "indirect.ts": 'export const classes = "p-8";'
+  });
+  try {
+    const entry = join(root, "entry.ts");
+    const hooks = captureHooks(windrust({ native: FakeNativeCompiler }), [entry]);
+    await hooks.start();
+    for (const path of [entry, join(root, "widget.vue"), join(root, "indirect.ts")]) {
+      await hooks.load(path, "file");
+    }
+    assert.match(await hooks.css(), /\.p-8\{/);
+
+    await hooks.start();
+    await hooks.load(entry, "file");
+    assert.match(await hooks.css(), /\.p-8\{/);
+
+    await writeFile(entry, 'import "windrust";');
+    await hooks.start();
+    await hooks.load(entry, "file");
+    const css = await hooks.css();
+    assert.doesNotMatch(css, /\.grid\{/);
+    assert.doesNotMatch(css, /\.p-8\{/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("re-resolves imports whose unchanged importer was not replayed", async () => {
+  const root = await makeProject({
+    "entry.ts": 'import "./button"; import "windrust";'
+  });
+  try {
+    const entry = join(root, "entry.ts");
+    const directoryButton = join(root, "button");
+    const previous = join(directoryButton, "index.ts");
+    const next = join(root, "button.ts");
+    await mkdir(directoryButton);
+    await writeFile(previous, 'export const classes = "flex";');
+    const hooks = captureHooks(windrust({ native: FakeNativeCompiler }), [entry]);
+    await hooks.start();
+    await hooks.load(entry, "file");
+    await hooks.load(previous, "file");
+    assert.match(await hooks.css(), /\.flex\{/);
+
+    // The new module takes precedence, while the importer text and old module stay on disk.
+    await writeFile(next, 'export const classes = "grid";');
+    await hooks.start();
+    await hooks.load(next, "file");
+    const css = await hooks.css();
+    assert.match(css, /\.grid\{/);
+    assert.doesNotMatch(css, /\.flex\{/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("retries a failed compiler replacement from the next loader", async () => {
   let attempts = 0;
   class IntermittentNativeCompiler extends FakeNativeCompiler {

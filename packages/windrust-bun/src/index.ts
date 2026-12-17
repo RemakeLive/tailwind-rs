@@ -1,5 +1,5 @@
-import { realpathSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createCompiler,
@@ -41,8 +41,7 @@ export function windrust(options: WindRustBunOptions = {}): BunPlugin {
   let buildNumber = 0;
   let lastSuccessfulBuild = 0;
   const moduleSources = new Map<string, string>();
-  const moduleDependencies = new Map<string, Set<string>>();
-  const moduleDependencyCompleteness = new Map<string, boolean>();
+  const moduleImports = new Map<string, readonly string[] | undefined>();
   const observedThisBuild = new Set<string>();
 
   const createBuildCompiler = (): void => {
@@ -89,12 +88,6 @@ export function windrust(options: WindRustBunOptions = {}): BunPlugin {
     if (!entrypoints?.length) {
       return;
     }
-    // A failed resolution means Bun may know about a module that this adapter cannot identify.
-    // Retaining all observed sources is safer than pruning a live module and silently dropping
-    // its CSS. This also covers aliases and package-style imports handled by Bun's resolver.
-    if ([...moduleDependencyCompleteness.values()].some((complete) => !complete)) {
-      return;
-    }
     const roots = entrypoints
       .map((entrypoint) => {
         try {
@@ -108,12 +101,15 @@ export function windrust(options: WindRustBunOptions = {}): BunPlugin {
       // safely prove that any retained source is unreachable.
       return;
     }
-    const reachable = reachableModules(moduleDependencies, [...roots, ...observedThisBuild]);
+    const reachable = reachableModules(moduleImports, [...roots, ...observedThisBuild], virtualSpecifiers);
+    if (!reachable) {
+      // A reachable module may have dependencies known only to Bun or another plugin.
+      return;
+    }
     for (const id of moduleSources.keys()) {
       if (!reachable.has(id)) {
         moduleSources.delete(id);
-        moduleDependencies.delete(id);
-        moduleDependencyCompleteness.delete(id);
+        moduleImports.delete(id);
         compiler?.removeSource(id);
       }
     }
@@ -135,13 +131,13 @@ export function windrust(options: WindRustBunOptions = {}): BunPlugin {
       build.onLoad({ filter: SOURCE_FILTER, namespace: "file" }, async ({ path }) => {
         const sourceId = normalizeModuleId(path);
         const source = await Bun.file(path).text();
-        observedThisBuild.add(sourceId);
-        if (moduleSources.get(sourceId) !== source || !moduleDependencyCompleteness.get(sourceId)) {
-          const resolution = await resolveDependencies(sourceId, source, virtualSpecifiers);
-          moduleDependencies.set(sourceId, resolution.dependencies);
-          moduleDependencyCompleteness.set(sourceId, resolution.complete);
+        if (moduleSources.get(sourceId) !== source) {
+          // Bun reports parser errors. An incomplete scan prevents unsafe pruning.
+          const imports = await moduleSpecifiers(sourceId, source).catch(() => undefined);
+          moduleImports.set(sourceId, imports);
         }
         moduleSources.set(sourceId, source);
+        observedThisBuild.add(sourceId);
         requireCompiler().updateSource(sourceId, source, sourceId);
 
         // Returning undefined preserves Bun's native loader and parser for the
@@ -332,11 +328,6 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-interface DependencyResolution {
-  readonly dependencies: Set<string>;
-  readonly complete: boolean;
-}
-
 type ScriptLoader = "js" | "jsx" | "ts" | "tsx";
 const transpilers = new Map<ScriptLoader, Bun.Transpiler>();
 
@@ -380,34 +371,6 @@ async function moduleSpecifiers(id: string, source: string): Promise<readonly st
   return transpiler.scanImports(source).map((entry) => entry.path);
 }
 
-async function resolveDependencies(
-  id: string,
-  source: string,
-  ignoredSpecifiers: ReadonlySet<string>
-): Promise<DependencyResolution> {
-  const dependencies = new Set<string>();
-  try {
-    const specifiers = await moduleSpecifiers(id, source);
-    if (!specifiers) {
-      return { dependencies, complete: false };
-    }
-    for (const specifier of specifiers) {
-      if (ignoredSpecifiers.has(specifier) || /^(?:node|bun):/i.test(specifier)) {
-        continue;
-      }
-      if (/^(?:[a-z][a-z\d+.-]*:)?\/\//i.test(specifier)) {
-        continue;
-      }
-      dependencies.add(normalizeModuleId(Bun.resolveSync(specifier, dirname(id))));
-    }
-    return { dependencies, complete: true };
-  } catch {
-    // Bun owns parse/resolution errors. Keep retained CSS when a graph scan
-    // cannot account for every import, including plugin-resolved aliases.
-    return { dependencies, complete: false };
-  }
-}
-
 const STATIC_RESOURCE_PATTERN =
   /\.(?:avif|bmp|css|eot|flac|gif|ico|jpe?g|map|mp3|mp4|ogg|ogv|otf|pdf|png|svg|ttf|txt|wav|webm|woff2?|xml)$/i;
 
@@ -432,19 +395,56 @@ function isSkippableResourceReference(specifier: string): boolean {
 }
 
 function reachableModules(
-  dependencies: ReadonlyMap<string, Set<string>>,
-  roots: readonly string[]
-): Set<string> {
+  imports: ReadonlyMap<string, readonly string[] | undefined>,
+  roots: readonly string[],
+  ignoredSpecifiers: ReadonlySet<string>
+): Set<string> | undefined {
+  // Bun.resolveSync can retain a directory index across rebuilds even after Bun
+  // loads a sibling file with higher precedence. Only override an index when
+  // there is one unambiguous file in the observed source graph.
+  const siblings = new Map<string, string | undefined>();
+  for (const id of imports.keys()) {
+    const stem = id.replace(/\.[cm]?[jt]sx?$/i, "");
+    if (stem !== id) {
+      siblings.set(stem, siblings.has(stem) ? undefined : id);
+    }
+  }
   const reachable = new Set<string>();
   const pending = [...roots];
   while (pending.length > 0) {
     const current = pending.pop();
-    if (!current || reachable.has(current)) {
+    if (!current || reachable.has(current) || !imports.has(current)) {
       continue;
     }
     reachable.add(current);
-    for (const dependency of dependencies.get(current) ?? []) {
-      pending.push(dependency);
+    const specifiers = imports.get(current);
+    if (!specifiers) {
+      return undefined;
+    }
+    for (const specifier of specifiers) {
+      if (
+        ignoredSpecifiers.has(specifier) ||
+        /^(?:node|bun):/i.test(specifier) ||
+        /^(?:[a-z][a-z\d+.-]*:)?\/\//i.test(specifier)
+      ) {
+        continue;
+      }
+      try {
+        // The filesystem and resolution can change even when the importer was not replayed.
+        const dependency = normalizeModuleId(Bun.resolveSync(specifier, dirname(current)));
+        if (/^\.{1,2}\//.test(specifier) && !specifier.endsWith("/") && /\/index\.[cm]?[jt]sx?$/i.test(dependency)) {
+          const stem = resolve(dirname(current), specifier).replaceAll("\\", "/");
+          const sibling = siblings.get(stem);
+          if (sibling && dirname(dependency) === stem && existsSync(sibling)) {
+            pending.push(sibling);
+            continue;
+          }
+        }
+        pending.push(dependency);
+      } catch {
+        // Keep retained CSS when aliases or plugins make the reachable graph incomplete.
+        return undefined;
+      }
     }
   }
   return reachable;
