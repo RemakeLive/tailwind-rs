@@ -11,12 +11,14 @@ mod vue;
 
 pub use vue::vue_class_literal_ranges;
 
-use std::{collections::BTreeSet, fmt};
+use std::{borrow::Cow, collections::BTreeMap, fmt};
 
 use swc_common::{sync::Lrc, BytePos, FileName, SourceMap, Span as SwcSpan, Spanned};
 use swc_ecma_ast::{
-    CallExpr, Callee, ClassDecl, Expr, FnDecl, ImportDecl, ImportSpecifier, JSXAttr, JSXAttrName,
-    JSXAttrValue, Pat, Str, Tpl, VarDeclarator,
+    ArrowExpr, BinaryOp, BlockStmt, CallExpr, Callee, CatchClause, ClassDecl, Constructor, Expr,
+    FnDecl, FnExpr, ForInStmt, ForOfStmt, ForStmt, Function, ImportDecl, ImportSpecifier, JSXAttr,
+    JSXAttrName, JSXAttrValue, JSXExpr, Lit, ObjectPatProp, ParamOrTsParamProp, Pat, Program, Prop,
+    PropName, PropOrSpread, Str, Tpl, TsParamPropParam, VarDecl, VarDeclKind,
 };
 use swc_ecma_parser::{lexer::Lexer, EsSyntax, Parser, StringInput, Syntax, TsSyntax};
 use swc_ecma_visit::{Visit, VisitWith};
@@ -151,21 +153,40 @@ pub fn extract(
     source: &str,
     source_kind: SourceKind,
 ) -> Result<Vec<ExtractedCandidate<'_>>, ExtractionError> {
+    extract_candidates(source, source_kind, true)
+}
+
+/// Extracts candidates passed to class helpers in a standalone JavaScript-family fragment.
+///
+/// Quoted and braced JSX attributes are left to the caller. If the fragment cannot be parsed
+/// as TSX or TypeScript, no helper candidates are returned.
+#[must_use]
+pub fn extract_helper_candidates(source: &str) -> Vec<ExtractedCandidate<'_>> {
+    if !KNOWN_HELPERS.iter().any(|name| source.contains(*name)) {
+        return Vec::new();
+    }
+    extract_candidates(source, SourceKind::Tsx, false)
+        .or_else(|_| extract_candidates(source, SourceKind::TypeScript, false))
+        .unwrap_or_default()
+}
+
+fn extract_candidates(
+    source: &str,
+    source_kind: SourceKind,
+    include_jsx: bool,
+) -> Result<Vec<ExtractedCandidate<'_>>, ExtractionError> {
     validate_source_len(source.len()).map_err(ExtractionError::source_too_large)?;
     let (program, base) = parse_program(source, source_kind)?;
-
-    let mut bindings = BindingCollector::default();
-    program.visit_with(&mut bindings);
-    let mut visitor =
-        CandidateVisitor::new(source, base, bindings.helper_aliases, bindings.shadowed_helpers);
+    let mut visitor = CandidateVisitor::new(source, base, Bindings::collect(&program), include_jsx);
     program.visit_with(&mut visitor);
     visitor.finish()
 }
 
 /// Returns the static class list at `offset`: the content of a JSX `class`/`className`
-/// attribute whose value contains the offset, or the joined static string arguments of a known
-/// class helper call (`clsx`, `cn`, `cva`, ...) when the offset is inside one of its static
-/// literal arguments. Returns `None` for dynamic or missing class lists.
+/// attribute whose class literal contains the offset, or the static string arguments of a known
+/// class helper call (`clsx`, `cn`, `cva`, ...) when the offset is inside a class literal. The
+/// hovered branch contributes to the helper preview together with unconditional literals.
+/// Returns `None` for dynamic or missing class lists.
 ///
 /// `Ok(None)` is authoritative: the source parsed, so absence means there is no static class list
 /// at that position. `Err` means the source did not parse and callers may fall back to heuristic
@@ -177,15 +198,8 @@ pub fn static_class_list_at_offset(
 ) -> Result<Option<String>, ExtractionError> {
     validate_source_len(source.len()).map_err(ExtractionError::source_too_large)?;
     let (program, base) = parse_program(source, source_kind)?;
-    let mut bindings = BindingCollector::default();
-    program.visit_with(&mut bindings);
-    let mut visitor = ClassListVisitor {
-        base,
-        offset,
-        helper_aliases: bindings.helper_aliases,
-        shadowed_helpers: bindings.shadowed_helpers,
-        result: None,
-    };
+    let mut visitor =
+        ClassListVisitor { base, offset, bindings: Bindings::collect(&program), result: None };
     program.visit_with(&mut visitor);
     Ok(visitor.result)
 }
@@ -224,31 +238,15 @@ fn source_offset(span: SwcSpan, base: BytePos) -> Option<u32> {
 struct CandidateVisitor<'source> {
     source: &'source str,
     base: BytePos,
-    helper_depth: usize,
-    dynamic_template_depth: usize,
-    helper_aliases: BTreeSet<String>,
-    shadowed_helpers: BTreeSet<String>,
+    bindings: Bindings,
+    include_jsx: bool,
     candidates: Vec<ExtractedCandidate<'source>>,
     error: Option<ExtractionError>,
 }
 
 impl<'source> CandidateVisitor<'source> {
-    fn new(
-        source: &'source str,
-        base: BytePos,
-        helper_aliases: BTreeSet<String>,
-        shadowed_helpers: BTreeSet<String>,
-    ) -> Self {
-        Self {
-            source,
-            base,
-            helper_depth: 0,
-            dynamic_template_depth: 0,
-            helper_aliases,
-            shadowed_helpers,
-            candidates: Vec::new(),
-            error: None,
-        }
+    fn new(source: &'source str, base: BytePos, bindings: Bindings, include_jsx: bool) -> Self {
+        Self { source, base, bindings, include_jsx, candidates: Vec::new(), error: None }
     }
 
     fn finish(mut self) -> Result<Vec<ExtractedCandidate<'source>>, ExtractionError> {
@@ -259,26 +257,10 @@ impl<'source> CandidateVisitor<'source> {
         Ok(self.candidates)
     }
 
-    fn is_class_attribute(name: &JSXAttrName) -> bool {
-        matches!(name, JSXAttrName::Ident(name) if matches!(name.sym.as_ref(), "class" | "className"))
-    }
-
-    fn is_helper(&self, call: &CallExpr) -> bool {
-        let Callee::Expr(callee) = &call.callee else {
-            return false;
-        };
-        let Expr::Ident(identifier) = callee.as_ref() else {
-            return false;
-        };
-        let name = identifier.sym.as_ref();
-        (is_known_helper(name) || self.helper_aliases.contains(name))
-            && !self.shadowed_helpers.contains(name)
-    }
-
-    fn add_literal(&mut self, span: SwcSpan) -> Result<(), ExtractionError> {
+    fn add_literal(&mut self, span: SwcSpan, js_escape: bool) -> Result<(), ExtractionError> {
         let (start, end) = self.source_range(span)?;
         let (content_start, content_end) = strip_literal_delimiters(self.source, start, end);
-        self.add_scan_region(content_start, content_end)
+        self.add_scan_region(content_start, content_end, js_escape)
     }
 
     fn record_error(&mut self, result: Result<(), ExtractionError>) {
@@ -287,12 +269,19 @@ impl<'source> CandidateVisitor<'source> {
         }
     }
 
-    fn add_scan_region(&mut self, start: usize, end: usize) -> Result<(), ExtractionError> {
+    fn add_scan_region(
+        &mut self,
+        start: usize,
+        end: usize,
+        js_escape: bool,
+    ) -> Result<(), ExtractionError> {
         let region = self
             .source
             .get(start..end)
             .ok_or_else(|| ExtractionError::invalid_span(u32::try_from(start).ok()))?;
-        for token in scan_checked(region).map_err(ExtractionError::source_too_large)? {
+        let scan_input =
+            if js_escape { mask_escaped_whitespace(region) } else { Cow::Borrowed(region) };
+        for token in scan_checked(&scan_input).map_err(ExtractionError::source_too_large)? {
             let local_start = usize::try_from(token.span().start())
                 .map_err(|_| ExtractionError::invalid_span(u32::try_from(start).ok()))?;
             let local_end = usize::try_from(token.span().end())
@@ -338,97 +327,380 @@ impl<'source> CandidateVisitor<'source> {
 }
 
 #[derive(Default)]
+struct Bindings {
+    aliases: BTreeMap<String, String>,
+    shadowed: BTreeMap<String, Vec<SwcSpan>>,
+}
+
+impl Bindings {
+    fn collect(program: &Program) -> Self {
+        let mut collector =
+            BindingCollector { bindings: Self::default(), scopes: vec![(program.span(), true)] };
+        program.visit_with(&mut collector);
+        // Retain only names which could be used as class helpers.
+        let aliases = &collector.bindings.aliases;
+        collector
+            .bindings
+            .shadowed
+            .retain(|name, _| is_known_helper(name) || aliases.contains_key(name));
+        collector.bindings
+    }
+
+    fn helper(&self, call: &CallExpr) -> Option<&str> {
+        let Callee::Expr(callee) = &call.callee else {
+            return None;
+        };
+        let Expr::Ident(identifier) = callee.as_ref() else {
+            return None;
+        };
+        let name = identifier.sym.as_ref();
+        if self.shadowed.get(name).is_some_and(|scopes| {
+            scopes
+                .iter()
+                .any(|scope| scope.lo <= identifier.span.lo && identifier.span.hi <= scope.hi)
+        }) {
+            return None;
+        }
+        self.aliases.get(name).map(String::as_str).or_else(|| {
+            // Return a name with the same lifetime as the aliases.
+            KNOWN_HELPERS.into_iter().find(|helper| *helper == name)
+        })
+    }
+}
+
 struct BindingCollector {
-    helper_aliases: BTreeSet<String>,
-    shadowed_helpers: BTreeSet<String>,
+    bindings: Bindings,
+    scopes: Vec<(SwcSpan, bool)>,
 }
 
 impl BindingCollector {
-    fn add(&mut self, name: &str) {
-        if is_known_helper(name) {
-            self.shadowed_helpers.insert(name.to_owned());
+    fn with_scope(&mut self, span: SwcSpan, function: bool, visit: impl FnOnce(&mut Self)) {
+        self.scopes.push((span, function));
+        visit(self);
+        self.scopes.pop();
+    }
+
+    fn add(&mut self, name: &str, function_scope: bool) {
+        if let Some((span, _)) =
+            self.scopes.iter().rev().find(|(_, function)| !function_scope || *function)
+        {
+            self.bindings.shadowed.entry(name.to_owned()).or_default().push(*span);
+        }
+    }
+
+    fn pattern(&mut self, pattern: &Pat, function_scope: bool) {
+        match pattern {
+            Pat::Ident(binding) => self.add(binding.id.sym.as_ref(), function_scope),
+            Pat::Array(array) => {
+                for value in array.elems.iter().flatten() {
+                    self.pattern(value, function_scope);
+                }
+            }
+            Pat::Rest(rest) => self.pattern(&rest.arg, function_scope),
+            Pat::Assign(assign) => self.pattern(&assign.left, function_scope),
+            Pat::Object(object) => {
+                for property in &object.props {
+                    match property {
+                        ObjectPatProp::KeyValue(property) => {
+                            self.pattern(&property.value, function_scope)
+                        }
+                        ObjectPatProp::Assign(property) => {
+                            self.add(property.key.id.sym.as_ref(), function_scope)
+                        }
+                        ObjectPatProp::Rest(property) => {
+                            self.pattern(&property.arg, function_scope)
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
 
 impl Visit for BindingCollector {
     fn visit_import_decl(&mut self, node: &ImportDecl) {
+        if node.type_only {
+            return;
+        }
         for specifier in &node.specifiers {
-            let ImportSpecifier::Named(named) = specifier else {
-                continue;
-            };
-            if node.type_only || named.is_type_only {
-                continue;
-            }
-            let Some(imported) = named.imported.as_ref() else {
-                continue;
-            };
-            let imported = imported.atom().to_string();
-            if is_known_helper(&imported) {
-                self.helper_aliases.insert(named.local.sym.to_string());
+            match specifier {
+                ImportSpecifier::Named(named) if !named.is_type_only => {
+                    let imported = named.imported.as_ref().map_or_else(
+                        || named.local.sym.to_string(),
+                        |name| name.atom().to_string(),
+                    );
+                    if is_known_helper(&imported) {
+                        self.bindings.aliases.insert(named.local.sym.to_string(), imported);
+                    } else {
+                        self.add(named.local.sym.as_ref(), false);
+                    }
+                }
+                ImportSpecifier::Default(default)
+                    if !is_known_helper(default.local.sym.as_ref()) =>
+                {
+                    self.add(default.local.sym.as_ref(), false);
+                }
+                ImportSpecifier::Namespace(namespace) => {
+                    self.add(namespace.local.sym.as_ref(), false)
+                }
+                _ => {}
             }
         }
     }
 
-    fn visit_var_declarator(&mut self, node: &VarDeclarator) {
-        if let Pat::Ident(binding) = &node.name {
-            self.add(binding.id.sym.as_ref());
+    fn visit_var_decl(&mut self, node: &VarDecl) {
+        for binding in &node.decls {
+            self.pattern(&binding.name, node.kind == VarDeclKind::Var);
         }
         node.visit_children_with(self);
     }
 
     fn visit_fn_decl(&mut self, node: &FnDecl) {
-        self.add(node.ident.sym.as_ref());
+        self.add(node.ident.sym.as_ref(), false);
         node.visit_children_with(self);
+    }
+
+    fn visit_fn_expr(&mut self, node: &FnExpr) {
+        self.with_scope(node.span(), true, |visitor| {
+            if let Some(name) = &node.ident {
+                visitor.add(name.sym.as_ref(), false);
+            }
+            node.visit_children_with(visitor);
+        });
     }
 
     fn visit_class_decl(&mut self, node: &ClassDecl) {
-        self.add(node.ident.sym.as_ref());
+        self.add(node.ident.sym.as_ref(), false);
         node.visit_children_with(self);
+    }
+
+    fn visit_function(&mut self, node: &Function) {
+        self.with_scope(node.span, true, |visitor| {
+            for parameter in &node.params {
+                visitor.pattern(&parameter.pat, false);
+            }
+            node.visit_children_with(visitor);
+        });
+    }
+
+    fn visit_arrow_expr(&mut self, node: &ArrowExpr) {
+        self.with_scope(node.span, true, |visitor| {
+            for parameter in &node.params {
+                visitor.pattern(parameter, false);
+            }
+            node.visit_children_with(visitor);
+        });
+    }
+
+    fn visit_catch_clause(&mut self, node: &CatchClause) {
+        self.with_scope(node.span, false, |visitor| {
+            if let Some(parameter) = &node.param {
+                visitor.pattern(parameter, false);
+            }
+            node.visit_children_with(visitor);
+        });
+    }
+
+    fn visit_constructor(&mut self, node: &Constructor) {
+        self.with_scope(node.span, true, |visitor| {
+            for parameter in &node.params {
+                match parameter {
+                    ParamOrTsParamProp::Param(parameter) => visitor.pattern(&parameter.pat, false),
+                    ParamOrTsParamProp::TsParamProp(parameter) => match &parameter.param {
+                        TsParamPropParam::Ident(binding) => {
+                            visitor.add(binding.id.sym.as_ref(), false)
+                        }
+                        TsParamPropParam::Assign(assignment) => {
+                            visitor.pattern(&assignment.left, false)
+                        }
+                    },
+                }
+            }
+            node.visit_children_with(visitor);
+        });
+    }
+
+    fn visit_for_stmt(&mut self, node: &ForStmt) {
+        self.with_scope(node.span, false, |visitor| node.visit_children_with(visitor));
+    }
+
+    fn visit_for_in_stmt(&mut self, node: &ForInStmt) {
+        self.with_scope(node.span, false, |visitor| node.visit_children_with(visitor));
+    }
+
+    fn visit_for_of_stmt(&mut self, node: &ForOfStmt) {
+        self.with_scope(node.span, false, |visitor| node.visit_children_with(visitor));
+    }
+
+    fn visit_block_stmt(&mut self, node: &BlockStmt) {
+        self.with_scope(node.span, false, |visitor| node.visit_children_with(visitor));
     }
 }
 
+const KNOWN_HELPERS: [&str; 7] = ["clsx", "classnames", "cn", "cva", "tv", "twJoin", "twMerge"];
+
 fn is_known_helper(name: &str) -> bool {
-    matches!(name, "clsx" | "classnames" | "cn" | "cva" | "tv" | "twJoin" | "twMerge")
+    KNOWN_HELPERS.contains(&name)
+}
+
+fn class_attribute(node: &JSXAttr) -> Option<&JSXAttrValue> {
+    matches!(&node.name, JSXAttrName::Ident(name) if matches!(name.sym.as_ref(), "class" | "className"))
+        .then_some(node.value.as_ref())
+        .flatten()
+}
+
+#[derive(Clone, Copy)]
+enum ClassLiteral<'a> {
+    Str(&'a Str),
+    Template(&'a Tpl),
+}
+
+impl ClassLiteral<'_> {
+    fn span(self) -> SwcSpan {
+        match self {
+            Self::Str(value) => value.span,
+            Self::Template(template) => template.span,
+        }
+    }
+
+    fn content(self) -> Option<String> {
+        match self {
+            Self::Str(value) => value.value.as_str().map(ToOwned::to_owned),
+            Self::Template(template) => {
+                let mut content = String::new();
+                for quasi in &template.quasis {
+                    content.push_str(quasi.cooked.as_ref()?.as_str()?);
+                }
+                Some(content)
+            }
+        }
+    }
+}
+
+fn unwrap_class_expression(mut expression: &Expr) -> &Expr {
+    loop {
+        expression = match expression {
+            Expr::Paren(node) => &node.expr,
+            Expr::TsAs(node) => &node.expr,
+            Expr::TsConstAssertion(node) => &node.expr,
+            Expr::TsTypeAssertion(node) => &node.expr,
+            Expr::TsNonNull(node) => &node.expr,
+            Expr::TsSatisfies(node) => &node.expr,
+            _ => return expression,
+        };
+    }
+}
+
+fn direct_class_literal(expression: &Expr) -> Option<ClassLiteral<'_>> {
+    match unwrap_class_expression(expression) {
+        Expr::Lit(Lit::Str(value)) => Some(ClassLiteral::Str(value)),
+        Expr::Tpl(template) if template.exprs.is_empty() => Some(ClassLiteral::Template(template)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ObjectClasses {
+    Ignore,
+    Keys,
+    Values,
+}
+
+// Follow expression positions that can produce class values. Generic AST traversal would also
+// include strings used as conditions, arguments to unknown functions and callback bodies.
+fn visit_class_literals<'a>(
+    expression: &'a Expr,
+    objects: ObjectClasses,
+    depth: usize,
+    visit: &mut impl FnMut(ClassLiteral<'a>),
+) {
+    if depth == 64 {
+        return;
+    }
+    let expression = unwrap_class_expression(expression);
+    if let Some(literal) = direct_class_literal(expression) {
+        visit(literal);
+        return;
+    }
+    match expression {
+        Expr::Cond(value) => {
+            visit_class_literals(&value.cons, objects, depth + 1, visit);
+            visit_class_literals(&value.alt, objects, depth + 1, visit);
+        }
+        Expr::Bin(value) if value.op == BinaryOp::LogicalAnd => {
+            visit_class_literals(&value.right, objects, depth + 1, visit);
+        }
+        Expr::Bin(value)
+            if matches!(value.op, BinaryOp::LogicalOr | BinaryOp::NullishCoalescing) =>
+        {
+            visit_class_literals(&value.left, objects, depth + 1, visit);
+            visit_class_literals(&value.right, objects, depth + 1, visit);
+        }
+        Expr::Array(array) => {
+            for item in array.elems.iter().flatten().filter(|item| item.spread.is_none()) {
+                visit_class_literals(&item.expr, objects, depth + 1, visit);
+            }
+        }
+        Expr::Object(object) => {
+            for property in &object.props {
+                let PropOrSpread::Prop(property) = property else { continue };
+                let Prop::KeyValue(property) = property.as_ref() else { continue };
+                match objects {
+                    ObjectClasses::Keys => {
+                        if let PropName::Str(key) = &property.key {
+                            visit(ClassLiteral::Str(key));
+                        }
+                    }
+                    ObjectClasses::Values => {
+                        visit_class_literals(&property.value, objects, depth + 1, visit)
+                    }
+                    ObjectClasses::Ignore => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn helper_objects(helper: &str) -> ObjectClasses {
+    match helper {
+        "cva" | "tv" => ObjectClasses::Values,
+        "twJoin" | "twMerge" => ObjectClasses::Ignore,
+        _ => ObjectClasses::Keys,
+    }
 }
 
 impl Visit for CandidateVisitor<'_> {
     fn visit_call_expr(&mut self, node: &CallExpr) {
-        if self.is_helper(node) {
-            self.helper_depth = self.helper_depth.saturating_add(1);
-            node.visit_children_with(self);
-            self.helper_depth = self.helper_depth.saturating_sub(1);
-        } else {
-            node.visit_children_with(self);
-        }
-    }
-
-    fn visit_jsx_attr(&mut self, node: &JSXAttr) {
-        if Self::is_class_attribute(&node.name) {
-            if let Some(JSXAttrValue::Str(value)) = &node.value {
-                let result = self.add_literal(value.span);
-                self.record_error(result);
+        if let Some(helper) = self.bindings.helper(node) {
+            let objects = helper_objects(helper);
+            for argument in node.args.iter().filter(|argument| argument.spread.is_none()) {
+                visit_class_literals(&argument.expr, objects, 0, &mut |literal| {
+                    let result = self.add_literal(literal.span(), true);
+                    self.record_error(result);
+                });
             }
         }
+        // A nested recognized helper or JSX class attribute is an independent class source.
         node.visit_children_with(self);
     }
 
-    fn visit_str(&mut self, node: &Str) {
-        if self.helper_depth > 0 && self.dynamic_template_depth == 0 {
-            let result = self.add_literal(node.span);
-            self.record_error(result);
-        }
-    }
-
-    fn visit_tpl(&mut self, node: &Tpl) {
-        if self.helper_depth > 0 && node.exprs.is_empty() {
-            let result = self.add_literal(node.span);
-            self.record_error(result);
-        } else if !node.exprs.is_empty() {
-            self.dynamic_template_depth = self.dynamic_template_depth.saturating_add(1);
-            node.visit_children_with(self);
-            self.dynamic_template_depth = self.dynamic_template_depth.saturating_sub(1);
-            return;
+    fn visit_jsx_attr(&mut self, node: &JSXAttr) {
+        match self.include_jsx.then(|| class_attribute(node)).flatten() {
+            Some(JSXAttrValue::Str(value)) => {
+                let result = self.add_literal(value.span, false);
+                self.record_error(result);
+            }
+            Some(JSXAttrValue::JSXExprContainer(container)) => {
+                if let JSXExpr::Expr(expression) = &container.expr {
+                    visit_class_literals(expression, ObjectClasses::Ignore, 0, &mut |literal| {
+                        let result = self.add_literal(literal.span(), true);
+                        self.record_error(result);
+                    });
+                }
+            }
+            _ => {}
         }
         node.visit_children_with(self);
     }
@@ -437,8 +709,7 @@ impl Visit for CandidateVisitor<'_> {
 struct ClassListVisitor {
     base: BytePos,
     offset: u32,
-    helper_aliases: BTreeSet<String>,
-    shadowed_helpers: BTreeSet<String>,
+    bindings: Bindings,
     result: Option<String>,
 }
 
@@ -448,88 +719,125 @@ impl ClassListVisitor {
         let end = span.hi.0.saturating_sub(self.base.0);
         self.offset >= start && self.offset < end
     }
-
-    fn is_helper(&self, call: &CallExpr) -> bool {
-        let Callee::Expr(callee) = &call.callee else {
-            return false;
-        };
-        let Expr::Ident(identifier) = callee.as_ref() else {
-            return false;
-        };
-        let name = identifier.sym.as_ref();
-        (is_known_helper(name) || self.helper_aliases.contains(name))
-            && !self.shadowed_helpers.contains(name)
-    }
 }
 
 impl Visit for ClassListVisitor {
     fn visit_jsx_attr(&mut self, node: &JSXAttr) {
-        if self.result.is_none()
-            && matches!(&node.name, JSXAttrName::Ident(name) if matches!(name.sym.as_ref(), "class" | "className"))
-        {
-            if let Some(value) = &node.value {
-                if self.contains(value.span()) {
-                    self.result = static_attribute_value(value);
+        if self.result.is_none() {
+            match class_attribute(node) {
+                Some(JSXAttrValue::Str(value)) if self.contains(value.span) => {
+                    self.result = ClassLiteral::Str(value).content();
                 }
+                Some(JSXAttrValue::JSXExprContainer(container))
+                    if self.contains(container.span) =>
+                {
+                    if let JSXExpr::Expr(expression) = &container.expr {
+                        let mut hovered = None;
+                        visit_class_literals(
+                            expression,
+                            ObjectClasses::Ignore,
+                            0,
+                            &mut |literal| {
+                                if self.contains(literal.span()) {
+                                    hovered = literal.content();
+                                }
+                            },
+                        );
+                        self.result = hovered;
+                    }
+                }
+                _ => {}
             }
         }
         node.visit_children_with(self);
     }
 
     fn visit_call_expr(&mut self, node: &CallExpr) {
-        if self.result.is_none() && self.is_helper(node) {
-            let mut parts = Vec::new();
-            let mut hovered = false;
-            for argument in &node.args {
-                if argument.spread.is_some() {
-                    continue;
+        if self.result.is_none() && self.contains(node.span) {
+            if let Some(helper) = self.bindings.helper(node) {
+                let objects = helper_objects(helper);
+                let mut parts = Vec::new();
+                let mut hovered = false;
+                for argument in node.args.iter().filter(|argument| argument.spread.is_none()) {
+                    if let Some(literal) = direct_class_literal(&argument.expr) {
+                        if let Some(content) = literal.content() {
+                            hovered |= self.contains(literal.span());
+                            parts.push(content);
+                        }
+                    } else if self.contains(argument.expr.span()) {
+                        visit_class_literals(&argument.expr, objects, 0, &mut |literal| {
+                            if self.contains(literal.span()) {
+                                if let Some(content) = literal.content() {
+                                    hovered = true;
+                                    parts.push(content);
+                                }
+                            }
+                        });
+                    }
                 }
-                let Some(content) = static_expression_content(&argument.expr) else {
-                    continue;
-                };
-                if self.contains(argument.expr.span()) {
-                    hovered = true;
+                if hovered && !parts.is_empty() {
+                    self.result = Some(parts.join(" "));
                 }
-                parts.push(content);
-            }
-            if hovered && !parts.is_empty() {
-                self.result = Some(parts.join(" "));
             }
         }
         node.visit_children_with(self);
     }
 }
 
-fn static_expression_content(expression: &Expr) -> Option<String> {
-    match expression {
-        Expr::Paren(paren) => static_expression_content(&paren.expr),
-        Expr::TsAs(assertion) => static_expression_content(&assertion.expr),
-        Expr::TsConstAssertion(assertion) => static_expression_content(&assertion.expr),
-        Expr::TsTypeAssertion(assertion) => static_expression_content(&assertion.expr),
-        Expr::TsNonNull(assertion) => static_expression_content(&assertion.expr),
-        Expr::Lit(swc_ecma_ast::Lit::Str(value)) => value.value.as_str().map(ToOwned::to_owned),
-        Expr::Tpl(template) if template.exprs.is_empty() => {
-            let mut content = String::new();
-            for quasi in &template.quasis {
-                content.push_str(quasi.cooked.as_ref()?.as_str()?);
+// Replace JS whitespace escapes with space bytes of the same length. Scanning can split
+// classes at those positions without losing the link to the original source.
+fn mask_escaped_whitespace(source: &str) -> Cow<'_, str> {
+    let mut masked = None::<Vec<u8>>;
+    let mut cursor = 0;
+    while let Some(relative) = source[cursor..].find('\\') {
+        let escape = cursor + relative;
+        let start = escape + 1;
+        let Some(first) = source[start..].chars().next() else { break };
+        let end = start + first.len_utf8();
+        let (value, end) = match first {
+            'x' => decode_hex_escape(source, end, 2).unwrap_or((first, end)),
+            'u' if source.as_bytes().get(end) == Some(&b'{') => {
+                let hex_start = end + 1;
+                source[hex_start..]
+                    .find('}')
+                    .and_then(|length| {
+                        let hex_end = hex_start + length;
+                        let digits = &source[hex_start..hex_end];
+                        decode_hex_digits(digits).map(|character| (character, hex_end + 1))
+                    })
+                    .unwrap_or((first, end))
             }
-            Some(content)
+            'u' => decode_hex_escape(source, end, 4).unwrap_or((first, end)),
+            'n' => ('\n', end),
+            'r' => ('\r', end),
+            't' => ('\t', end),
+            'f' => ('\x0c', end),
+            'v' => ('\x0b', end),
+            // A raw line terminator after a backslash is a JS line continuation.
+            '\r' | '\n' | '\u{2028}' | '\u{2029}' => {
+                cursor = end;
+                continue;
+            }
+            _ => (first, end),
+        };
+        if value.is_whitespace() || value == '\u{feff}' {
+            masked.get_or_insert_with(|| source.as_bytes().to_vec())[escape..end].fill(b' ');
         }
-        _ => None,
+        cursor = end;
     }
+    masked.and_then(|bytes| String::from_utf8(bytes).ok()).map_or(Cow::Borrowed(source), Cow::Owned)
 }
 
-fn static_attribute_value(value: &JSXAttrValue) -> Option<String> {
-    match value {
-        JSXAttrValue::Str(value) => value.value.as_str().map(ToOwned::to_owned),
-        JSXAttrValue::JSXExprContainer(container) => {
-            let swc_ecma_ast::JSXExpr::Expr(expression) = &container.expr else {
-                return None;
-            };
-            static_expression_content(expression)
-        }
-        _ => None,
+fn decode_hex_escape(source: &str, start: usize, length: usize) -> Option<(char, usize)> {
+    let end = start.checked_add(length)?;
+    decode_hex_digits(source.get(start..end)?).map(|value| (value, end))
+}
+
+fn decode_hex_digits(digits: &str) -> Option<char> {
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
     }
+    u32::from_str_radix(digits, 16).ok().and_then(char::from_u32)
 }
 
 fn strip_literal_delimiters(source: &str, start: usize, end: usize) -> (usize, usize) {
@@ -574,6 +882,56 @@ mod tests {
     }
 
     #[test]
+    fn extracts_braced_jsx_class_values_and_keeps_one_occurrence_per_literal() {
+        let source = r#"
+            <main className={"flex"} title={"text-red-500"}>
+                <div className={`rounded`} />
+                <div className={check("text-blue-500") ? "p-4" : "p-8"} />
+                <div className={clsx(active && "hidden")} />
+            </main>
+        "#;
+
+        assert_eq!(raws(source, SourceKind::Jsx), vec!["flex", "rounded", "p-4", "p-8", "hidden"]);
+    }
+
+    #[test]
+    fn scans_nested_recognized_helpers_without_scanning_unrelated_arguments() {
+        let source = r#"
+            clsx(
+                translate("p-4"), () => "p-8", isReady("p-10") && "p-2",
+                { "grid": compare("p-12") }, twMerge("p-6"),
+            );
+        "#;
+
+        assert_eq!(raws(source, SourceKind::JavaScript), vec!["p-2", "grid", "p-6"]);
+    }
+
+    #[test]
+    fn shadows_only_calls_inside_the_binding_scope() {
+        let source = r#"
+            import { cn as cx } from "./styles";
+            function render(cn, { build: cx }) {
+                cn("p-2");
+                cx("p-4");
+            }
+            const wrapper = ({ clsx = fallback }) => clsx("p-6");
+            { const [cn] = helpers; cn("p-8"); }
+            for (const cn of helpers) { cn("p-14"); }
+            class Child { constructor(cn) { cn("p-16"); } }
+            cn("p-10");
+            cx("p-12");
+        "#;
+
+        assert_eq!(raws(source, SourceKind::JavaScript), vec!["p-10", "p-12"]);
+        let offset = u32::try_from(source.find("p-4").expect("token exists")).expect("fits");
+        assert_eq!(
+            super::static_class_list_at_offset(source, SourceKind::JavaScript, offset)
+                .expect("source parses"),
+            None
+        );
+    }
+
+    #[test]
     fn extracts_typescript_cva_configuration() {
         let source = r#"
             const button = cva("rounded", {
@@ -598,6 +956,29 @@ mod tests {
         let end = usize::try_from(candidate.span().end()).expect("span fits");
 
         assert_eq!(&source[start..end], candidate.raw());
+    }
+
+    #[test]
+    fn js_whitespace_escapes_split_literals_without_changing_candidate_spans() {
+        let source = r#"clsx("p-2\np-4\tp-6\x20p-8\u{20}p-10\ p-12", `mt-2\rmt-4`);"#;
+        let candidates = extract(source, SourceKind::JavaScript).expect("source parses");
+        let expected = ["p-2", "p-4", "p-6", "p-8", "p-10", "p-12", "mt-2", "mt-4"];
+
+        assert_eq!(
+            candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>(),
+            expected
+        );
+        for candidate in candidates {
+            let start = usize::try_from(candidate.span().start()).expect("span fits");
+            let end = usize::try_from(candidate.span().end()).expect("span fits");
+            assert_eq!(&source[start..end], candidate.raw());
+        }
+    }
+
+    #[test]
+    fn escaped_backslashes_and_direct_jsx_attributes_keep_literal_escape_text() {
+        assert_eq!(raws(r#"clsx("p-4\\np-8")"#, SourceKind::JavaScript), vec![r"p-4\\np-8"]);
+        assert_eq!(raws(r#"<div className="p-4\np-8" />"#, SourceKind::Jsx), vec![r"p-4\np-8"]);
     }
 
     #[test]
@@ -716,6 +1097,27 @@ cn("flex p-4");"#;
             .expect("source parses");
 
         assert_eq!(list.as_deref(), Some("flex p-4 mt-2"));
+    }
+
+    #[test]
+    fn helper_preview_includes_the_hovered_logical_or_conditional_class_only() {
+        let source = r#"
+            clsx("flex" satisfies string, active && "p-4", color ?? "p-8", choice ? "p-10" : "p-12");
+        "#;
+        for (token, expected) in [
+            ("flex", Some("flex")),
+            ("p-4", Some("flex p-4")),
+            ("p-8", Some("flex p-8")),
+            ("p-10", Some("flex p-10")),
+            ("p-12", Some("flex p-12")),
+            ("active", None),
+        ] {
+            let offset = u32::try_from(source.find(token).expect("token exists")).expect("fits");
+            let list = super::static_class_list_at_offset(source, SourceKind::TypeScript, offset)
+                .expect("source parses");
+
+            assert_eq!(list.as_deref(), expected, "hovering {token}");
+        }
     }
 
     #[test]

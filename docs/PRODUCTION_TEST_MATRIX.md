@@ -17,6 +17,7 @@ For GitHub-hosted coverage, use the workflow's manual dispatch.
 cargo fmt --all -- --check
 cargo test -p windrust-swc
 cargo test -p windrust-extractor
+cargo test -p windrust-extractor --no-default-features
 cargo test -p windrust-compiler --test conformance
 cargo test -p windrust-lsp
 npm run build --workspace=@windrust/node

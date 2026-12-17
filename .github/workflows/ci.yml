@@ -30,6 +30,8 @@ jobs:
       - uses: ./.github/actions/forge
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Test static extraction without SWC
+        run: forge test --locked --no-store -p windrust-extractor --no-default-features
       - name: Run Clippy
         run: forge clippy --locked --no-store --workspace --all-targets --all-features -- -D warnings
       - name: Run workspace tests
