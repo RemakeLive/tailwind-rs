@@ -60,7 +60,7 @@ enum CliError {
     Io { path: PathBuf, source: io::Error },
     Config(windrust_config::ConfigError),
     Compiler(windrust_compiler::CompilerError),
-    Extraction(String),
+    Extraction { path: PathBuf, source: Box<dyn Error + Send + Sync> },
     Diagnostics,
     Watch(String),
 }
@@ -73,14 +73,31 @@ impl fmt::Display for CliError {
             Self::Io { path, source } => write!(formatter, "{}: {source}", path.display()),
             Self::Config(error) => error.fmt(formatter),
             Self::Compiler(error) => error.fmt(formatter),
-            Self::Extraction(message) => write!(formatter, "source extraction failed: {message}"),
+            Self::Extraction { path, source } => {
+                write!(formatter, "source extraction failed: {}: {source}", path.display())
+            }
             Self::Diagnostics => formatter.write_str("compilation failed with diagnostics"),
             Self::Watch(message) => formatter.write_str(message),
         }
     }
 }
 
-impl Error for CliError {}
+impl Error for CliError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Help(error) => Some(error),
+            Self::Io { source, .. } => Some(source),
+            Self::Config(error) => Some(error),
+            Self::Compiler(error) => Some(error),
+            Self::Extraction { source, .. } => Some(source.as_ref()),
+            Self::Usage(_) | Self::Diagnostics | Self::Watch(_) => None,
+        }
+    }
+}
+
+fn extraction_error(path: &Path, source: impl Error + Send + Sync + 'static) -> CliError {
+    CliError::Extraction { path: path.to_owned(), source: Box::new(source) }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Options {
@@ -551,7 +568,7 @@ fn is_recoverable_watch_error(error: &CliError) -> bool {
     match error {
         CliError::Config(_)
         | CliError::Compiler(_)
-        | CliError::Extraction(_)
+        | CliError::Extraction { .. }
         | CliError::Diagnostics => true,
         CliError::Io { source, .. } => source.kind() == io::ErrorKind::InvalidData,
         CliError::Help(_) | CliError::Usage(_) | CliError::Watch(_) => false,
@@ -1004,9 +1021,8 @@ impl StylesheetSnapshot {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => {
                 let content = read_input_text(path, MAX_CLI_FILE_BYTES)?;
-                let directives = extract_build_directives(&content).map_err(|error| {
-                    CliError::Extraction(format!("{}: {error}", path.display()))
-                })?;
+                let directives = extract_build_directives(&content)
+                    .map_err(|error| extraction_error(path, error))?;
                 Ok(entry.insert(StylesheetFile { content, directives }))
             }
         }
@@ -1259,12 +1275,7 @@ fn update_file(compiler: &mut Compiler, path: &Path) -> Result<(), CliError> {
     let content = read_input_text(path, MAX_CLI_FILE_BYTES)?;
     let stable_source_id = source_id(path);
     let source_id = SourceId::new(stable_source_id.clone());
-    let candidates = extract_candidates(path, &content).map_err(|error| match error {
-        CliError::Extraction(message) => {
-            CliError::Extraction(format!("{}: {message}", path.display()))
-        }
-        other => other,
-    })?;
+    let candidates = extract_candidates(path, &content)?;
     compiler
         .update_source_with_candidates(
             SourceInput::new(source_id, content).with_path(stable_source_id),
@@ -1277,47 +1288,47 @@ fn extract_candidates(
     path: &Path,
     content: &str,
 ) -> Result<Vec<windrust_compiler::CandidateInput>, CliError> {
-    validate_source_len(content.len()).map_err(|error| CliError::Extraction(error.to_string()))?;
+    validate_source_len(content.len()).map_err(|error| extraction_error(path, error))?;
     let extension =
         path.extension().and_then(|extension| extension.to_str()).map(str::to_ascii_lowercase);
     let candidates = match extension.as_deref() {
         Some("js") | Some("mjs") | Some("cjs") => extract_swc(content, SwcSourceKind::JavaScript)
-            .map_err(|error| CliError::Extraction(error.to_string()))?
+            .map_err(|error| extraction_error(path, error))?
             .into_iter()
             .map(|candidate| (candidate.raw(), candidate.span()))
             .collect::<Vec<_>>(),
         Some("jsx") | Some("mjsx") | Some("cjsx") => extract_swc(content, SwcSourceKind::Jsx)
-            .map_err(|error| CliError::Extraction(error.to_string()))?
+            .map_err(|error| extraction_error(path, error))?
             .into_iter()
             .map(|candidate| (candidate.raw(), candidate.span()))
             .collect::<Vec<_>>(),
         Some("ts") | Some("mts") | Some("cts") => extract_swc(content, SwcSourceKind::TypeScript)
-            .map_err(|error| CliError::Extraction(error.to_string()))?
+            .map_err(|error| extraction_error(path, error))?
             .into_iter()
             .map(|candidate| (candidate.raw(), candidate.span()))
             .collect::<Vec<_>>(),
         Some("tsx") | Some("mtsx") | Some("ctsx") => extract_swc(content, SwcSourceKind::Tsx)
-            .map_err(|error| CliError::Extraction(error.to_string()))?
+            .map_err(|error| extraction_error(path, error))?
             .into_iter()
             .map(|candidate| (candidate.raw(), candidate.span()))
             .collect::<Vec<_>>(),
         Some("vue") => extract_for_framework(content, Framework::Vue)
-            .map_err(|error| CliError::Extraction(error.to_string()))?
+            .map_err(|error| extraction_error(path, error))?
             .into_iter()
             .map(|candidate| (candidate.raw(), candidate.span()))
             .collect::<Vec<_>>(),
         Some("svelte") => extract_for_framework(content, Framework::Svelte)
-            .map_err(|error| CliError::Extraction(error.to_string()))?
+            .map_err(|error| extraction_error(path, error))?
             .into_iter()
             .map(|candidate| (candidate.raw(), candidate.span()))
             .collect::<Vec<_>>(),
         Some("astro") => extract_for_framework(content, Framework::Astro)
-            .map_err(|error| CliError::Extraction(error.to_string()))?
+            .map_err(|error| extraction_error(path, error))?
             .into_iter()
             .map(|candidate| (candidate.raw(), candidate.span()))
             .collect::<Vec<_>>(),
         _ => extract_for_framework(content, Framework::Html)
-            .map_err(|error| CliError::Extraction(error.to_string()))?
+            .map_err(|error| extraction_error(path, error))?
             .into_iter()
             .map(|candidate| (candidate.raw(), candidate.span()))
             .collect::<Vec<_>>(),
@@ -2433,7 +2444,10 @@ mod tests {
     #[test]
     fn watch_error_classification_matches_recovery_policy() {
         assert!(is_recoverable_watch_error(&CliError::Compiler(CompilerError::EmptySourceId)));
-        assert!(is_recoverable_watch_error(&CliError::Extraction("too large".to_owned())));
+        assert!(is_recoverable_watch_error(&super::extraction_error(
+            std::path::Path::new("input.html"),
+            io::Error::new(io::ErrorKind::InvalidData, "too large"),
+        )));
         assert!(is_recoverable_watch_error(&CliError::Diagnostics));
         assert!(is_recoverable_watch_error(&CliError::Io {
             path: PathBuf::from("input.html"),
@@ -2450,6 +2464,18 @@ mod tests {
                 source: io::Error::new(kind, "environmental failure"),
             }));
         }
+    }
+
+    #[test]
+    fn extraction_errors_retain_path_and_swc_source() {
+        use std::error::Error;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("invalid.js");
+        fs::write(&path, "const x = ;").unwrap();
+        let error = super::update_file(&mut Compiler::default(), &path).unwrap_err();
+        assert_eq!(error.to_string().matches(&path.display().to_string()).count(), 1);
+        let source = error.source().expect("underlying error");
+        assert!(source.downcast_ref::<windrust_swc::ExtractionError>().is_some());
     }
 
     #[test]

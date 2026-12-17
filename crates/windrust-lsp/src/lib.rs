@@ -7,13 +7,13 @@
 #![deny(missing_docs)]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, MutexGuard,
     },
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 use tokio::sync::Mutex as AsyncMutex;
@@ -89,10 +89,12 @@ impl Default for WorkspaceState {
 
 #[derive(Debug)]
 struct DocumentState {
+    lifetime: Arc<()>,
     session: Arc<()>,
     text: Arc<str>,
     version: i32,
     compiling: bool,
+    recovery: bool,
     cached: Option<CachedCompiler>,
 }
 
@@ -107,10 +109,13 @@ struct ServerState {
     compiler: Arc<Compiler>,
     documents: BTreeMap<Url, DocumentState>,
     workspaces: BTreeMap<PathBuf, WorkspaceState>,
+    implicit_roots: BTreeSet<PathBuf>,
+    last_config_poll: Option<Instant>,
 }
 
 struct CompileJob {
     uri: Url,
+    lifetime: Arc<()>,
     session: Arc<()>,
     text: Arc<str>,
     version: i32,
@@ -131,10 +136,12 @@ impl ServerState {
             self.documents.insert(
                 uri,
                 DocumentState {
+                    lifetime: Arc::new(()),
                     session: Arc::new(()),
                     text: text.into(),
                     version,
                     compiling: false,
+                    recovery: false,
                     cached: None,
                 },
             );
@@ -156,6 +163,7 @@ impl ServerState {
             return None;
         }
         document.compiling = true;
+        document.recovery = false;
         let compiler = document
             .cached
             .take()
@@ -163,6 +171,7 @@ impl ServerState {
             .map(|cached| cached.compiler);
         Some(CompileJob {
             uri: uri.clone(),
+            lifetime: Arc::clone(&document.lifetime),
             session: Arc::clone(&document.session),
             text: Arc::clone(&document.text),
             version: document.version,
@@ -175,7 +184,14 @@ impl ServerState {
         let current_semantics = Arc::ptr_eq(&job.semantics, compiler_for_uri(self, &job.uri));
         let Some(document) = self.documents.get_mut(&job.uri) else { return JobResult::Closed };
         if !Arc::ptr_eq(&document.session, &job.session) {
-            return JobResult::Closed;
+            return if Arc::ptr_eq(&document.lifetime, &job.lifetime)
+                && document.recovery
+                && !document.compiling
+            {
+                JobResult::Retry
+            } else {
+                JobResult::Closed
+            };
         }
         document.compiling = false;
         if current_semantics {
@@ -219,6 +235,7 @@ impl Backend {
         self.state.lock().unwrap_or_else(|error| {
             let mut state = error.into_inner();
             for document in state.documents.values_mut() {
+                document.recovery |= document.compiling;
                 document.compiling = false;
                 document.cached = None;
                 document.session = Arc::new(());
@@ -235,15 +252,22 @@ impl Backend {
     }
 
     async fn refresh_unwatched_configs(&self) {
-        if self.watching_config.load(Ordering::Relaxed) {
-            return;
-        }
-        let snapshots = self
-            .lock_state()
-            .workspaces
-            .values()
-            .map(|workspace| (workspace.config_path.clone(), workspace.config_stamp.clone()))
-            .collect::<Vec<_>>();
+        let watching = self.watching_config.load(Ordering::Relaxed);
+        let snapshots = {
+            let mut state = self.lock_state();
+            let snapshots = state
+                .workspaces
+                .iter()
+                .filter(|(root, _)| !watching || state.implicit_roots.contains(*root))
+                .map(|(_, workspace)| {
+                    (workspace.config_path.clone(), workspace.config_stamp.clone())
+                })
+                .collect::<Vec<_>>();
+            if !snapshots.is_empty() {
+                state.last_config_poll = Some(Instant::now());
+            }
+            snapshots
+        };
         if snapshots.is_empty() {
             return;
         }
@@ -268,10 +292,58 @@ impl Backend {
         }
     }
 
+    async fn refresh_editor_configs(&self) {
+        let due = self
+            .lock_state()
+            .last_config_poll
+            .is_none_or(|last| last.elapsed() >= Duration::from_millis(250));
+        if due {
+            self.refresh_unwatched_configs().await;
+        }
+    }
+
+    async fn prepare_implicit_workspace(&self, uri: &Url) -> Option<(PathBuf, WorkspaceState)> {
+        let path = uri.to_file_path().ok()?;
+        let root = path.parent()?.to_path_buf();
+        {
+            let state = self.lock_state();
+            if state.workspaces.len() != state.implicit_roots.len()
+                || state.workspaces.contains_key(&root)
+            {
+                return None;
+            }
+        }
+        let config_path = root.join(WORKSPACE_CONFIG);
+        let workspace = tokio::task::spawn_blocking(move || {
+            let config_stamp = ConfigStamp::read(&config_path);
+            let compiler = load_reloaded_config(&config_path)
+                .map_or_else(|_| Compiler::default(), |(compiler, _)| compiler);
+            WorkspaceState {
+                compiler: Arc::new(compiler),
+                config_path,
+                config_stamp,
+                reload_revision: 0,
+            }
+        })
+        .await
+        .ok()?;
+        Some((root, workspace))
+    }
+
     async fn update_document(&self, uri: Url, content: String, version: i32, opened: bool) {
+        let implicit = if opened { self.prepare_implicit_workspace(&uri).await } else { None };
         let updated = {
             let _publication = self.publication.lock().await;
-            self.lock_state().update_document(uri.clone(), content, version, opened)
+            let mut state = self.lock_state();
+            if let Some((root, workspace)) = implicit {
+                if state.workspaces.len() == state.implicit_roots.len()
+                    && !state.workspaces.contains_key(&root)
+                {
+                    state.implicit_roots.insert(root.clone());
+                    state.workspaces.insert(root, workspace);
+                }
+            }
+            state.update_document(uri.clone(), content, version, opened)
         };
         if updated {
             self.compile_and_publish(&uri).await;
@@ -491,14 +563,35 @@ impl LanguageServer for Backend {
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let _publication = self.publication.lock().await;
         let uri = params.text_document.uri;
-        let closed = self.lock_state().documents.remove(&uri);
+        let closed = {
+            let mut state = self.lock_state();
+            let closed = state.documents.remove(&uri);
+            if closed.is_some() {
+                if let Some(root) =
+                    uri.to_file_path().ok().and_then(|path| path.parent().map(Path::to_path_buf))
+                {
+                    let still_open = state.documents.keys().any(|other| {
+                        other
+                            .to_file_path()
+                            .ok()
+                            .and_then(|path| path.parent().map(Path::to_path_buf))
+                            .as_ref()
+                            == Some(&root)
+                    });
+                    if !still_open && state.implicit_roots.remove(&root) {
+                        state.workspaces.remove(&root);
+                    }
+                }
+            }
+            closed
+        };
         if closed.is_some() {
             self.client.publish_diagnostics(uri, Vec::new(), None).await;
         }
     }
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
-        self.refresh_unwatched_configs().await;
+        self.refresh_editor_configs().await;
         let position = params.text_document_position;
         let uri = position.text_document.uri;
         let snapshot = self.lock_state().query_snapshot(&uri);
@@ -509,7 +602,7 @@ impl LanguageServer for Backend {
     }
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
-        self.refresh_unwatched_configs().await;
+        self.refresh_editor_configs().await;
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
         let snapshot = self.lock_state().query_snapshot(&uri);
@@ -576,8 +669,11 @@ fn completion_items(
 ) -> Option<Vec<CompletionItem>> {
     class_list_for_document(uri, source, position)?;
     let offset = offset_at(source, position)?;
+    let value_start = class_list_context(source, position)
+        .and_then(|(_, range)| range)
+        .map_or(0, |range| range.start);
     let prefix = source
-        .get(..offset)?
+        .get(value_start..offset)?
         .rsplit(|character: char| {
             character.is_whitespace() || matches!(character, '\'' | '"' | '`')
         })
@@ -663,29 +759,34 @@ fn compile_document(compiler: &mut Compiler, uri: &Url, content: &str) -> Vec<Ls
         }
     }
 
-    compiler
-        .build()
+    let output = compiler.build();
+    let diagnostics = output
         .diagnostics()
         .iter()
         .filter(|diagnostic| diagnostic.source().is_none_or(|source| source == &source_id))
-        .map(|diagnostic| {
-            let span = diagnostic.span();
-            LspDiagnostic {
-                range: span
-                    .map(|span| lsp_range(content, span))
-                    .unwrap_or_else(|| lsp_range(content, Span::empty(0))),
-                severity: Some(match diagnostic.severity() {
-                    Severity::Error => DiagnosticSeverity::ERROR,
-                    Severity::Warning => DiagnosticSeverity::WARNING,
-                    Severity::Note => DiagnosticSeverity::INFORMATION,
-                    Severity::Help => DiagnosticSeverity::HINT,
-                }),
-                code: Some(tower_lsp::lsp_types::NumberOrString::String(
-                    diagnostic.code().to_string(),
-                )),
-                message: lsp_diagnostic_message(diagnostic),
-                ..Default::default()
-            }
+        .collect::<Vec<_>>();
+    if diagnostics.is_empty() {
+        return Vec::new();
+    }
+    let spans = diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.span().unwrap_or(Span::empty(0)))
+        .collect::<Vec<_>>();
+    let ranges = diagnostic_ranges(content, &spans);
+    diagnostics
+        .into_iter()
+        .zip(ranges)
+        .map(|(diagnostic, range)| LspDiagnostic {
+            range,
+            severity: Some(match diagnostic.severity() {
+                Severity::Error => DiagnosticSeverity::ERROR,
+                Severity::Warning => DiagnosticSeverity::WARNING,
+                Severity::Note => DiagnosticSeverity::INFORMATION,
+                Severity::Help => DiagnosticSeverity::HINT,
+            }),
+            code: Some(tower_lsp::lsp_types::NumberOrString::String(diagnostic.code().to_string())),
+            message: lsp_diagnostic_message(diagnostic),
+            ..Default::default()
         })
         .collect()
 }
@@ -806,6 +907,39 @@ fn lsp_range(source: &str, span: Span) -> Range {
     Range { start: position_at(source, span.start()), end: position_at(source, span.end()) }
 }
 
+fn diagnostic_ranges(source: &str, spans: &[Span]) -> Vec<Range> {
+    let mut offsets = spans.iter().flat_map(|span| [span.start(), span.end()]).collect::<Vec<_>>();
+    offsets.sort_unstable();
+    offsets.dedup();
+    let mut characters = source.chars().peekable();
+    let mut byte = 0usize;
+    let mut position = Position::default();
+    let mut positions = Vec::with_capacity(offsets.len());
+    for &offset in &offsets {
+        let target = (offset as usize).min(source.len());
+        while let Some(&character) = characters.peek() {
+            let next = byte + character.len_utf8();
+            if next > target {
+                break;
+            }
+            characters.next();
+            byte = next;
+            if character == '\n' {
+                position.line += 1;
+                position.character = 0;
+            } else {
+                position.character += character.len_utf16() as u32;
+            }
+        }
+        positions.push(if byte == target { position } else { Position::default() });
+    }
+    let lookup = |offset| positions[offsets.binary_search(&offset).expect("collected endpoint")];
+    spans
+        .iter()
+        .map(|span| Range { start: lookup(span.start()), end: lookup(span.end()) })
+        .collect()
+}
+
 fn position_at(source: &str, offset: u32) -> Position {
     let offset = usize::try_from(offset).unwrap_or(source.len()).min(source.len());
     let prefix = source.get(..offset).unwrap_or_default();
@@ -830,6 +964,13 @@ fn class_list_for_document(uri: &Url, source: &str, position: Position) -> Optio
 }
 
 fn class_list_at_position(source: &str, position: Position) -> Option<String> {
+    class_list_context(source, position).map(|(content, _)| content)
+}
+
+fn class_list_context(
+    source: &str,
+    position: Position,
+) -> Option<(String, Option<std::ops::Range<usize>>)> {
     let offset = offset_at(source, position)?;
     let bytes = source.as_bytes();
     let mut cursor = 0;
@@ -894,7 +1035,38 @@ fn class_list_at_position(source: &str, position: Position) -> Option<String> {
                         if content.contains('\\') || (quote == b'`' && content.contains("${")) {
                             return None;
                         }
-                        return Some(content.to_owned());
+                        return Some((content.to_owned(), None));
+                    }
+                }
+                if ["class", "className", "class:list"]
+                    .iter()
+                    .any(|name| attribute.eq_ignore_ascii_case(name))
+                {
+                    let equals = skip_space(bytes, cursor);
+                    if bytes.get(equals) == Some(&b'=') {
+                        let start = skip_space(bytes, equals + 1);
+                        if !matches!(
+                            bytes.get(start),
+                            None | Some(b'"' | b'\'' | b'`' | b'{' | b'>' | b'<')
+                        ) {
+                            let mut end = start;
+                            while bytes.get(end).is_some_and(|byte| {
+                                !byte.is_ascii_whitespace()
+                                    && !matches!(byte, b'<' | b'>')
+                                    && !(byte == &b'/' && bytes.get(end + 1) == Some(&b'>'))
+                            }) {
+                                end += 1;
+                            }
+                            if start <= offset
+                                && offset <= end
+                                && !source.get(start..end)?.contains(['{', '}'])
+                            {
+                                return Some((
+                                    source.get(start..end)?.to_owned(),
+                                    Some(start..end),
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -1041,15 +1213,17 @@ fn quoted_attribute_value(source: &str, mut index: usize) -> Option<(usize, usiz
 fn word_at_position(source: &str, position: Position) -> Option<String> {
     let offset = offset_at(source, position)?;
     let bytes = source.as_bytes();
+    let bounds =
+        class_list_context(source, position).and_then(|(_, range)| range).unwrap_or(0..bytes.len());
     let mut start = offset.min(bytes.len());
     let mut end = start;
-    while start > 0
+    while start > bounds.start
         && !bytes[start - 1].is_ascii_whitespace()
         && !matches!(bytes[start - 1], b'"' | b'\'' | b'`' | b'<' | b'>')
     {
         start -= 1;
     }
-    while end < bytes.len()
+    while end < bounds.end
         && !bytes[end].is_ascii_whitespace()
         && !matches!(bytes[end], b'"' | b'\'' | b'`' | b'<' | b'>')
     {
@@ -1086,9 +1260,9 @@ fn offset_at(source: &str, position: Position) -> Option<usize> {
 mod tests {
     use super::{
         class_list_at_position, class_list_for_document, compile_document, compiler_for_uri,
-        completion_items, file_kind, load_reloaded_config, load_workspace_config, lsp_range,
-        offset_at, position_at, word_at_position, Backend, FileKind, JobResult, ServerState,
-        WorkspaceState, LEGACY_WORKSPACE_CONFIG,
+        completion_items, diagnostic_ranges, file_kind, load_reloaded_config,
+        load_workspace_config, lsp_range, offset_at, position_at, word_at_position, Backend,
+        FileKind, JobResult, ServerState, WorkspaceState, LEGACY_WORKSPACE_CONFIG,
     };
     use std::{
         future::{poll_fn, Future},
@@ -1098,7 +1272,8 @@ mod tests {
     };
     use tower_lsp::{
         lsp_types::{
-            DidCloseTextDocumentParams, NumberOrString, Position, TextDocumentIdentifier, Url,
+            DidCloseTextDocumentParams, DidOpenTextDocumentParams, NumberOrString, Position,
+            TextDocumentIdentifier, TextDocumentItem, Url,
         },
         LanguageServer, LspService,
     };
@@ -1157,6 +1332,40 @@ mod tests {
         assert_eq!(range.start.line, 1);
         assert_eq!(range.start.character, 12);
         assert_eq!(position_at(source, start), range.start);
+    }
+
+    #[test]
+    fn batches_unicode_diagnostic_endpoints_including_duplicates() {
+        let source = "a😀b\né🌍z\n";
+        let spans = [
+            Span::new(0, 5).unwrap(),
+            Span::new(7, 13).unwrap(),
+            Span::new(5, 7).unwrap(),
+            Span::new(0, 5).unwrap(),
+            Span::new(2, 999).unwrap(),
+        ];
+        let ranges = diagnostic_ranges(source, &spans);
+        assert_eq!(ranges, spans.map(|span| lsp_range(source, span)));
+        assert_eq!(ranges[0].end, Position { line: 0, character: 3 });
+        assert_eq!(ranges[1].end, Position { line: 1, character: 3 });
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_diagnostic_ranges() {
+        let source = "a😀b\n".repeat(1_000);
+        let spans = (0..1_000)
+            .map(|index| Span::new(7 * index, 7 * index + 5).unwrap())
+            .collect::<Vec<_>>();
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            let ranges = std::hint::black_box(diagnostic_ranges(
+                std::hint::black_box(&source),
+                std::hint::black_box(&spans),
+            ));
+            assert!(ranges.iter().all(|range| range.end.character == 3));
+        }
+        println!("100 iterations: {:?}", start.elapsed());
     }
 
     #[test]
@@ -1254,6 +1463,43 @@ p-4`} />;"#,
     }
 
     #[test]
+    fn unquoted_classes_support_detection_completion_and_hover_words() {
+        let compiler = Compiler::default();
+        let html = Url::parse("file:///src/index.html").unwrap();
+        for (source, value) in [
+            ("<div class=fl/>", "fl"),
+            ("<div className=p-4>", "p-4"),
+            ("<div class:list=w-1/2/>", "w-1/2"),
+            ("<div class =data-[state=open]:p-4>", "data-[state=open]:p-4"),
+        ] {
+            let offset = source.find(value).unwrap() + value.len();
+            let position = position_at(source, offset as u32);
+            assert_eq!(class_list_at_position(source, position).as_deref(), Some(value));
+            assert_eq!(word_at_position(source, position).as_deref(), Some(value));
+        }
+        let source = "<div class=fl/>";
+        let position = position_at(source, source.find("fl").unwrap() as u32 + 2);
+        assert!(completion_items(&compiler, &html, source, position)
+            .unwrap()
+            .iter()
+            .any(|item| item.label == "flex"));
+        assert!(compiler
+            .hover(
+                &word_at_position("<div class=p-4/>", Position { line: 0, character: 13 }).unwrap()
+            )
+            .is_some());
+        for source in [
+            "<div :class=dynamic>",
+            "<div v-bind:class=dynamic>",
+            "<div class={dynamic}>",
+            "<div class=foo{bar}>",
+        ] {
+            let offset = source.find("dynamic").or_else(|| source.find("foo")).unwrap() as u32;
+            assert_eq!(class_list_at_position(source, position_at(source, offset)), None);
+        }
+    }
+
+    #[test]
     fn diagnostics_coalesce_edits_without_committing_stale_text() {
         let uri = Url::parse("file:///src/index.html").expect("uri parses");
         let mut state = ServerState::default();
@@ -1348,6 +1594,85 @@ p-4`} />;"#,
     }
 
     #[tokio::test]
+    async fn rootless_documents_use_independent_reloadable_configs() {
+        let (service, socket) = LspService::new(Backend::new);
+        drop(socket);
+        let backend = service.inner();
+        let root = std::env::temp_dir().join(format!(
+            "windrust-lsp-rootless-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let first = root.join("first");
+        let second = root.join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let first_config = first.join(super::WORKSPACE_CONFIG);
+        let legacy = first.join(super::LEGACY_WORKSPACE_CONFIG);
+        std::fs::write(&legacy, r##"{"theme":{"colors":{"brand":"#333333"}}}"##).unwrap();
+        std::fs::write(&first_config, r##"{"theme":{"colors":{"brand":"#111111"}}}"##).unwrap();
+        std::fs::write(
+            second.join(super::WORKSPACE_CONFIG),
+            r##"{"theme":{"colors":{"brand":"#222222"}}}"##,
+        )
+        .unwrap();
+        let one = Url::from_file_path(first.join("index.html")).unwrap();
+        let another = Url::from_file_path(first.join("other.html")).unwrap();
+        let two = Url::from_file_path(second.join("index.html")).unwrap();
+        for uri in [&one, &another, &two] {
+            backend
+                .did_open(DidOpenTextDocumentParams {
+                    text_document: TextDocumentItem {
+                        uri: uri.clone(),
+                        language_id: "html".into(),
+                        version: 1,
+                        text: "<div class=\"bg-brand\"></div>".into(),
+                    },
+                })
+                .await;
+        }
+        let css = |uri: &Url| {
+            compiler_for_uri(&backend.lock_state(), uri)
+                .hover("bg-brand")
+                .and_then(|info| info.css)
+                .unwrap_or_default()
+        };
+        assert!(css(&one).contains("#111111"));
+        assert!(css(&two).contains("#222222"));
+        assert_eq!(backend.lock_state().implicit_roots.len(), 2);
+
+        backend.watching_config.store(true, std::sync::atomic::Ordering::Relaxed);
+        std::fs::write(&first_config, r##"{"theme":{"colors":{"brand":"#abcdef"}}}"##).unwrap();
+        backend.lock_state().last_config_poll = Some(std::time::Instant::now());
+        backend.refresh_editor_configs().await;
+        assert!(css(&one).contains("#111111"));
+        backend.refresh_unwatched_configs().await;
+        assert!(css(&one).contains("#abcdef"));
+        assert!(css(&two).contains("#222222"));
+        std::fs::remove_file(&first_config).unwrap();
+        backend.refresh_unwatched_configs().await;
+        assert!(css(&one).contains("#333333"));
+        std::fs::remove_file(&legacy).unwrap();
+        backend.refresh_unwatched_configs().await;
+        assert!(css(&one).is_empty());
+        assert!(css(&two).contains("#222222"));
+
+        for uri in [&one, &another, &two] {
+            backend
+                .did_close(DidCloseTextDocumentParams {
+                    text_document: TextDocumentIdentifier { uri: uri.clone() },
+                })
+                .await;
+            if uri == &one {
+                assert!(backend.lock_state().implicit_roots.contains(&first));
+            }
+        }
+        assert!(backend.lock_state().implicit_roots.is_empty());
+        assert!(backend.lock_state().workspaces.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn recovers_document_compilation_after_poisoned_lock() {
         let (service, _socket) = LspService::new(Backend::new);
         let backend = service.inner();
@@ -1362,6 +1687,72 @@ p-4`} />;"#,
         assert!(backend.state.is_poisoned());
         assert!(backend.lock_state().diagnostic_job(&uri).is_some());
         assert!(!backend.state.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn poisoned_in_flight_diagnostics_retry_without_touching_new_jobs() {
+        let (service, _socket) = LspService::new(Backend::new);
+        let backend = service.inner();
+        let uri = Url::parse("file:///src/index.html").unwrap();
+        let job = {
+            let mut state = backend.lock_state();
+            state.update_document(uri.clone(), "p-4".into(), 1, true);
+            state.diagnostic_job(&uri).unwrap()
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = backend.state.lock().unwrap();
+            panic!("poison");
+        }));
+        assert_eq!(
+            backend.lock_state().accept_diagnostics(job, Compiler::default()),
+            JobResult::Retry
+        );
+        let retry = backend.lock_state().diagnostic_job(&uri).unwrap();
+        assert_eq!(
+            backend.lock_state().accept_diagnostics(retry, Compiler::default()),
+            JobResult::Applied
+        );
+
+        let old = backend.lock_state().diagnostic_job(&uri).unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = backend.state.lock().unwrap();
+            panic!("poison");
+        }));
+        let current = backend.lock_state().diagnostic_job(&uri).unwrap();
+        assert_eq!(
+            backend.lock_state().accept_diagnostics(old, Compiler::default()),
+            JobResult::Closed
+        );
+        assert!(backend.lock_state().diagnostic_job(&uri).is_none());
+        assert_eq!(
+            backend.lock_state().accept_diagnostics(current, Compiler::default()),
+            JobResult::Applied
+        );
+
+        let old_open = backend.lock_state().diagnostic_job(&uri).unwrap();
+        {
+            let mut state = backend.lock_state();
+            state.documents.remove(&uri);
+            state.update_document(uri.clone(), "p-8".into(), 2, true);
+        }
+        let new_open = backend.lock_state().diagnostic_job(&uri).unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = backend.state.lock().unwrap();
+            panic!("poison");
+        }));
+        assert_eq!(
+            backend.lock_state().accept_diagnostics(old_open, Compiler::default()),
+            JobResult::Closed
+        );
+        assert_eq!(
+            backend.lock_state().accept_diagnostics(new_open, Compiler::default()),
+            JobResult::Retry
+        );
+        let retry = backend.lock_state().diagnostic_job(&uri).unwrap();
+        assert_eq!(
+            backend.lock_state().accept_diagnostics(retry, Compiler::default()),
+            JobResult::Applied
+        );
     }
 
     #[test]
