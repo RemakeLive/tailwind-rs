@@ -89,7 +89,7 @@ jobs:
           {
             printf 'runner=%s/%s\n' "$RUNNER_OS" "$RUNNER_ARCH"
             printf 'image=%s\n' "${ImageOS:-unknown}"
-            printf 'fixture=%s\n' "$(sha256sum crates/windrust-bench/benches/foundation.rs | cut -d' ' -f1)"
+            printf 'fixture=%s\n' "$(git ls-files -z crates/windrust-bench/benches | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
             grep -E '^(ID|VERSION_ID)=' /etc/os-release
             lscpu | grep -E '^(Architecture|CPU\(s\)|Model name):'
             rustc -Vv
