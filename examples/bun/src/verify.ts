@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { windrust } from "@windrust/bun";
 import { buildProduction } from "./production-build.ts";
-import { catalog, categoryDefinitions } from "./catalog.ts";
+import { catalog, categoryDefinitions, searchCatalog } from "./catalog.ts";
 import { formatHashRoute, parseHashRoute } from "./hooks/useHashRoute.ts";
 import { compileLabSource, parseLabInput, type LabCompileResult } from "./lab/compile.ts";
 import { handleCompileRequest } from "./lab/route.ts";
@@ -43,6 +43,39 @@ function sourceFiles(dir: string): string[] {
 const deadLinks = sourceFiles(import.meta.dir).filter(file => !file.endsWith("verify.ts") && readFileSync(file, "utf8").includes('href="#"'));
 assert(deadLinks.length === 0, `dead href="#" links found: ${deadLinks.join(", ")}`);
 assert(new Set(slugs).size === slugs.length, "catalog contains duplicate component slugs");
+const titleCategoryPairs = catalog.map(item => `${item.category}:${item.name.toLowerCase()}`);
+assert(new Set(titleCategoryPairs).size === titleCategoryPairs.length, "catalog contains duplicate component names within a category");
+const patternSlugs = [
+  "actions/button-group",
+  "actions/clipboard",
+  "data-display/gallery",
+  "data-display/hover-gallery",
+  "data-display/hover-3d",
+  "data-display/text-rotate",
+  "data-display/typography",
+  "data-display/charts",
+  "data-display/qr-code",
+  "data-display/video",
+  "feedback/aura",
+  "data-input/forms",
+  "data-input/datepicker",
+  "data-input/timepicker",
+  "data-input/number-input",
+  "data-input/combobox"
+];
+for (const route of patternSlugs) {
+  const [category, slug] = route.split("/");
+  assert(catalog.some(item => item.category === category && item.slug === slug), `catalog is missing focused route ${route}`);
+}
+assert(parseHashRoute(formatHashRoute()).category === undefined && parseHashRoute(formatHashRoute()).slug === undefined, "overview route did not round-trip");
+assert(parseHashRoute(formatHashRoute(undefined, "dock")).slug === "dock", "slug-only component alias did not round-trip");
+assert(searchCatalog("bottom navigation").some(item => item.slug === "dock"), "bottom navigation search did not find dock");
+assert(searchCatalog("hover gallery").some(item => item.slug === "hover-gallery"), "multi-token search did not find hover-gallery");
+assert(searchCatalog("qzxqzx").length === 0, "nonsense search unexpectedly returned results");
+for (const category of categoryDefinitions) {
+  const parsedCategory = parseHashRoute(formatHashRoute(category.value));
+  assert(parsedCategory.category === category.value && parsedCategory.slug === undefined, `category route failed to round-trip for ${category.value}`);
+}
 for (const item of catalog) {
   assert(categoryValues.has(item.category), `catalog item ${item.slug} references an unknown category`);
   assert(item.description.trim().length > 0, `catalog item ${item.slug} is missing a description`);
@@ -133,6 +166,18 @@ const expectedOutput = [
   ".aspect-video",
   ".border-gray-200",
   ".sr-only",
+  ".catalog-card",
+  ".masthead",
+  ".gallery-thumb",
+  ".tilt-card",
+  ".wordspin-track",
+  ".typography-demo",
+  ".bar-chart",
+  ".qr-demo",
+  ".video-demo",
+  ".aura-frame",
+  ".form-demo",
+  ".number-input-row",
   "@media"
 ];
 const missing = expectedOutput.filter(fragment => !css.includes(fragment));
@@ -187,6 +232,8 @@ assert(
 const outputKinds = result.outputs.map(output => output.path.split(".").pop()).filter(Boolean);
 assert(outputKinds.includes("html"), "Bun production build did not emit the HTML entry asset");
 assert(outputKinds.includes("js"), "Bun production build did not emit the Preact JavaScript asset");
+assert(outputKinds.includes("mp4"), "Bun production build did not emit the local video asset");
+assert(outputKinds.includes("svg"), "Bun production build did not emit the static QR fixture");
 
 // Rebuild + deletion exercise: one plugin instance across three in-memory
 // builds proves edited sources refresh the stylesheet and deleted sources

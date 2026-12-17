@@ -2,6 +2,7 @@ import { useState } from "preact/hooks";
 
 import { Button } from "../../components/actions/Button.tsx";
 import { AlertDemo } from "../../components/feedback/Alert.tsx";
+import { AuraDemo } from "../../components/feedback/Aura.tsx";
 import { BannerDemo } from "../../components/feedback/Banner.tsx";
 import { ProgressDemo } from "../../components/feedback/Progress.tsx";
 import { RadialProgressDemo } from "../../components/feedback/RadialProgress.tsx";
@@ -23,3 +24,5 @@ export function SkeletonPage() { return <SkeletonDemo />; }
 export function SpinnerPage() { return <SpinnerDemo />; }
 export function ToastPage() { return <ToastDemo />; }
 export function TooltipPage() { return <TooltipDemo />; }
+
+export function AuraPage() { return <AuraDemo />; }

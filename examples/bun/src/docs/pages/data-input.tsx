@@ -1,4 +1,10 @@
 import { CalendarDemo } from "../../components/data-input/Calendar.tsx";
+import { ComboboxDemo } from "../../components/data-input/Combobox.tsx";
+import { DatepickerDemo } from "../../components/data-input/Datepicker.tsx";
+import { FormsDemo } from "../../components/data-input/Forms.tsx";
+import { NumberInputDemo } from "../../components/data-input/NumberInput.tsx";
+import { TimepickerDemo } from "../../components/data-input/Timepicker.tsx";
+
 import { CheckboxDemo } from "../../components/data-input/Checkbox.tsx";
 import { FieldsetDemo } from "../../components/data-input/Fieldset.tsx";
 import { FileInputDemo } from "../../components/data-input/FileInput.tsx";
@@ -29,3 +35,9 @@ export function SelectPage() { return <SelectDemo />; }
 export function TextareaPage() { return <TextareaDemo />; }
 export function TogglePage() { return <ToggleDemo />; }
 export function ValidatorPage() { return <ValidatorDemo />; }
+
+export function ComboboxPage() { return <ComboboxDemo />; }
+export function DatepickerPage() { return <DatepickerDemo />; }
+export function FormsPage() { return <FormsDemo />; }
+export function NumberInputPage() { return <NumberInputDemo />; }
+export function TimepickerPage() { return <TimepickerDemo />; }

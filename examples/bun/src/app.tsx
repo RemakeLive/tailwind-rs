@@ -1,38 +1,47 @@
-import { render } from "preact";
-import { useState } from "preact/hooks";
+import { render, type JSX } from "preact";
+import { useEffect, useState } from "preact/hooks";
 
-import { catalog, categoryDefinitions, type CatalogItem, type Category } from "./catalog.ts";
+import { catalog, searchCatalog } from "./catalog.ts";
 import { AppShell } from "./docs/AppShell.tsx";
+import { CatalogIndex } from "./docs/CatalogIndex.tsx";
 import { ComponentPage } from "./docs/ComponentPage.tsx";
 import { ComponentSidebar } from "./docs/ComponentSidebar.tsx";
-import { useHashRoute } from "./hooks/useHashRoute.ts";
-
-function findItem(category: Category | undefined, slug: string | undefined): CatalogItem | undefined {
-  if (slug) {
-    const item = catalog.find(candidate => candidate.slug === slug);
-    if (item) return item;
-  }
-  return category ? catalog.find(candidate => candidate.category === category) : catalog[0];
-}
+import { formatHashRoute, useHashRoute } from "./hooks/useHashRoute.ts";
 
 function App() {
-  const { route, navigate } = useHashRoute({ category: "actions", slug: "button" });
+  const { route } = useHashRoute({});
   const [searchQuery, setSearchQuery] = useState("");
-  const selectedItem = findItem(route.category, route.slug);
-  const activeCategory = selectedItem?.category ?? route.category ?? categoryDefinitions[0].value;
-  const normalizedQuery = searchQuery.trim().toLowerCase();
-  const visibleItems = normalizedQuery
-    ? catalog.filter(item => `${item.name} ${item.slug} ${item.description}`.toLowerCase().includes(normalizedQuery))
-    : catalog.filter(item => item.category === activeCategory);
+  const selectedItem = route.slug ? catalog.find(item => item.slug === route.slug && (!route.category || route.category === item.category)) : undefined;
+  const activeCategory = selectedItem?.category ?? route.category;
+  const query = searchQuery.trim();
+  const visibleItems = query ? searchCatalog(query) : catalog.filter(item => !activeCategory || item.category === activeCategory);
+  const unknownRoute = Boolean(route.slug && !selectedItem);
+  const showSidebar = Boolean(activeCategory && !query);
 
-  function selectCategory(category: Category) {
-    setSearchQuery("");
-    navigate(category, catalog.find(item => item.category === category)?.slug);
+  function clearSearchOnLink(event: JSX.TargetedMouseEvent<HTMLAnchorElement>) {
+    if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) setSearchQuery("");
   }
 
-  function selectItem(item: CatalogItem) {
+  useEffect(() => {
     setSearchQuery("");
-    navigate(item.category, item.slug);
+  }, [route.category, route.slug]);
+
+  let content;
+  if (query) {
+    content = <CatalogIndex items={visibleItems} activeCategory={activeCategory} query={query} onNavigate={clearSearchOnLink} />;
+  } else if (unknownRoute) {
+    content = (
+      <section className="not-found-panel" aria-labelledby="not-found-title">
+        <span className="eyebrow">Not found</span>
+        <h1 id="not-found-title">This component route does not exist.</h1>
+        <p>The gallery no longer falls back silently to another component. Return to the index or choose a category link above.</p>
+        <a className="button button-primary" href={formatHashRoute()}>Back to all components</a>
+      </section>
+    );
+  } else if (selectedItem) {
+    content = <ComponentPage key={selectedItem.slug} item={selectedItem} category={selectedItem.category} />;
+  } else {
+    content = <CatalogIndex items={visibleItems} activeCategory={activeCategory} />;
   }
 
   return (
@@ -40,19 +49,19 @@ function App() {
       activeCategory={activeCategory}
       searchQuery={searchQuery}
       searchResultCount={visibleItems.length}
-      onCategoryChange={selectCategory}
       onSearchChange={setSearchQuery}
+      onNavigate={clearSearchOnLink}
     >
-      <main className="page-width docs-layout">
-        <ComponentSidebar
-          category={activeCategory}
-          items={visibleItems}
-          activeSlug={selectedItem?.slug}
-          searchQuery={normalizedQuery}
-          onNavigate={selectItem}
-        />
-        <section id="docs-main" className="docs-main" tabIndex={-1} aria-live="polite">
-          <ComponentPage item={selectedItem} category={activeCategory} />
+      <main className={showSidebar ? "page-width docs-layout" : "page-width docs-layout docs-layout-index"}>
+        {showSidebar && activeCategory ? (
+          <ComponentSidebar
+            category={activeCategory}
+            items={visibleItems}
+            activeSlug={selectedItem?.slug}
+          />
+        ) : null}
+        <section id="docs-main" className="docs-main" tabIndex={-1}>
+          {content}
         </section>
       </main>
     </AppShell>
