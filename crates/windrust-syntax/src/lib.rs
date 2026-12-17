@@ -1267,7 +1267,7 @@ fn matching_bracket(input: &str, open: usize) -> Result<usize, ParseError> {
         }
         match character {
             '\'' | '"' => quote = Some(character),
-            '[' => depth = depth.saturating_add(1),
+            '[' if parentheses == 0 => depth = depth.saturating_add(1),
             '(' => parentheses = parentheses.saturating_add(1),
             ')' => parentheses = parentheses.saturating_sub(1),
             ']' if parentheses == 0 => {
@@ -1312,8 +1312,8 @@ fn split_variants(input: &str) -> Result<Vec<&str>, ParseError> {
         }
         match character {
             '\'' | '"' => quote = Some(character),
-            '[' => bracket_depth = bracket_depth.saturating_add(1),
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '[' if parentheses == 0 => bracket_depth = bracket_depth.saturating_add(1),
+            ']' if parentheses == 0 => bracket_depth = bracket_depth.saturating_sub(1),
             '(' => parentheses = parentheses.saturating_add(1),
             ')' => parentheses = parentheses.saturating_sub(1),
             ':' if bracket_depth == 0 && parentheses == 0 => {
@@ -1358,8 +1358,8 @@ fn find_top_level_sequence(input: &str, target: &str) -> Option<usize> {
         }
         match character {
             '\'' | '"' => quote = Some(character),
-            '[' => bracket_depth = bracket_depth.saturating_add(1),
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '[' if parentheses == 0 => bracket_depth = bracket_depth.saturating_add(1),
+            ']' if parentheses == 0 => bracket_depth = bracket_depth.saturating_sub(1),
             '(' => parentheses = parentheses.saturating_add(1),
             ')' => parentheses = parentheses.saturating_sub(1),
             character
@@ -1401,8 +1401,8 @@ where
         }
         match character {
             '\'' | '"' => quote = Some(character),
-            '[' => bracket_depth = bracket_depth.saturating_add(1),
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '[' if parentheses == 0 => bracket_depth = bracket_depth.saturating_add(1),
+            ']' if parentheses == 0 => bracket_depth = bracket_depth.saturating_sub(1),
             '(' => parentheses = parentheses.saturating_add(1),
             ')' => parentheses = parentheses.saturating_sub(1),
             character if bracket_depth == 0 && parentheses == 0 && predicate(character) => {
@@ -1562,6 +1562,15 @@ mod tests {
         assert_eq!(candidate.utility().family(), "bg");
         assert_eq!(candidate.utility().value().map(ValueAst::content), Some("red-500"));
         assert_eq!(candidate.utility().modifier().map(ValueAst::content), Some("50"));
+    }
+
+    #[test]
+    fn parses_brackets_inside_functions_without_consuming_the_outer_delimiter() {
+        for candidate in
+            ["[&:is([data-x])]:p-2", "grid-cols-[repeat(2,[col]_1fr)]", "[&:is(foo]bar):hover]:p-2"]
+        {
+            assert!(parse(candidate).is_ok(), "{candidate}");
+        }
     }
 
     #[test]

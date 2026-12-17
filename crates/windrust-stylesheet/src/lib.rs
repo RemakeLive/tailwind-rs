@@ -612,6 +612,7 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
                         &mut CssSerializationContext {
                             mode,
                             scope: scope.clone(),
+                            authored_keyframes: authored_keyframes(&nodes),
                             keyframes_depth: 0,
                             style_depth: 0,
                         },
@@ -696,6 +697,7 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
         &mut CssSerializationContext {
             mode,
             scope: scope.clone(),
+            authored_keyframes: authored_keyframes(&document),
             keyframes_depth: 0,
             style_depth: 0,
         },
@@ -2203,7 +2205,7 @@ fn serialize_nodes(
     nodes: &[Node],
     mode: CssSerializationMode,
     indent: usize,
-    context: &mut CssSerializationContext,
+    context: &mut CssSerializationContext<'_>,
 ) -> String {
     let separator = if mode == CssSerializationMode::Pretty { "\n" } else { "" };
     nodes
@@ -2214,7 +2216,23 @@ fn serialize_nodes(
         .join(separator)
 }
 
-struct CssSerializationContext {
+// Generated animations are fallbacks. Inspect all top-level definitions before
+// serialization so their position relative to @apply does not affect precedence.
+fn authored_keyframes(nodes: &[Node]) -> std::collections::BTreeSet<&str> {
+    nodes
+        .iter()
+        .filter_map(|node| {
+            let Node::Block { prelude, .. } = node else { return None };
+            let (at_rule, name) = prelude.trim().split_once(char::is_whitespace)?;
+            at_rule
+                .eq_ignore_ascii_case("@keyframes")
+                .then(|| name.trim().trim_matches(['\'', '"']))
+        })
+        .collect()
+}
+
+struct CssSerializationContext<'a> {
+    authored_keyframes: std::collections::BTreeSet<&'a str>,
     mode: CssSerializationMode,
     scope: Option<String>,
     keyframes_depth: u32,
@@ -2225,7 +2243,7 @@ fn serialize_node(
     node: &Node,
     mode: CssSerializationMode,
     indent: usize,
-    context: &mut CssSerializationContext,
+    context: &mut CssSerializationContext<'_>,
 ) -> String {
     match node {
         Node::Statement(raw) => canonical_statement(raw, mode, indent),
@@ -2286,6 +2304,13 @@ fn serialize_node(
                     for rule in
                         generated.iter().filter(|rule| (rule.order().variant() != 0) == varianted)
                     {
+                        if rule.at_rule_name() == Some("keyframes")
+                            && rule
+                                .prelude()
+                                .is_some_and(|name| context.authored_keyframes.contains(name))
+                        {
+                            continue;
+                        }
                         document.push(rule.clone());
                     }
                     match &context.scope {
@@ -2320,7 +2345,7 @@ fn serialize_items(
     items: &[BodyItem],
     mode: CssSerializationMode,
     indent: usize,
-    context: &mut CssSerializationContext,
+    context: &mut CssSerializationContext<'_>,
 ) -> String {
     let separator = if mode == CssSerializationMode::Pretty { "\n" } else { "" };
     items
@@ -2899,6 +2924,20 @@ mod tests {
         let css = output.css();
         assert!(css.contains(".group:hover .item"), "{css}");
         assert!(!css.contains(".item:hover .item"), "{css}");
+    }
+
+    #[test]
+    fn authored_keyframes_take_precedence_over_arbitrary_animation_fallbacks() {
+        for source in [
+            "@keyframes spin { to { opacity: 0; } } .loader { @apply animate-[spin_2s_linear]; }",
+            ".loader { @apply animate-[spin_2s_linear]; } @keyframes spin { to { opacity: 0; } }",
+        ] {
+            let output = transform(source);
+            assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+            assert_eq!(output.css().matches("@keyframes spin").count(), 1, "{}", output.css());
+            assert!(output.css().contains("opacity"), "{}", output.css());
+            assert!(output.css().contains("animation:"), "{}", output.css());
+        }
     }
 
     #[test]

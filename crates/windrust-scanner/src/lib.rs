@@ -151,7 +151,7 @@ fn scan_candidate_end(source: &str, start: usize) -> usize {
 
         if bracket_depth > 0 {
             match character {
-                '[' => bracket_depth = bracket_depth.saturating_add(1),
+                '[' if parentheses == 0 => bracket_depth = bracket_depth.saturating_add(1),
                 '(' => parentheses = parentheses.saturating_add(1),
                 ')' => parentheses = parentheses.saturating_sub(1),
                 ']' if parentheses == 0 => bracket_depth = bracket_depth.saturating_sub(1),
@@ -244,11 +244,16 @@ mod tests {
 
     #[test]
     fn brackets_inside_a_function_do_not_end_the_arbitrary_value() {
-        let tokens = scan("w-[foo(bar]baz)] p-4");
-        assert_eq!(
-            tokens.iter().map(|token| token.raw()).collect::<Vec<_>>(),
-            ["w-[foo(bar]baz)]", "p-4"]
-        );
+        for candidate in
+            ["w-[foo(bar]baz)]", "[&:is([data-x])]:p-2", "grid-cols-[repeat(2,[col]_1fr)]"]
+        {
+            let source = format!("{candidate} p-4");
+            let tokens = scan(&source);
+            assert_eq!(
+                tokens.iter().map(|token| token.raw()).collect::<Vec<_>>(),
+                [candidate, "p-4"]
+            );
+        }
     }
 
     #[test]
