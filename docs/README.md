@@ -43,6 +43,7 @@ contribution requirements.
 - [`OBSERVABILITY.md`](./OBSERVABILITY.md) — optional statistics, tracing, and privacy rules.
 - [`PERFORMANCE.md`](./PERFORMANCE.md) — performance targets and benchmark guidance.
 - [`TESTING.md`](./TESTING.md) — unit, integration, snapshot, fuzz, and conformance strategy.
+- [`PRODUCTION_CONTRACT.md`](./PRODUCTION_CONTRACT.md) — compiler and adapter release requirements.
 - [`PRODUCTION_TEST_MATRIX.md`](./PRODUCTION_TEST_MATRIX.md) — executable local and CI test gates.
 - [`SECURITY.md`](./SECURITY.md) — threat model and safe handling of untrusted input.
 - [`CODE_STYLE.md`](./CODE_STYLE.md) — Rust, TypeScript, and JavaScript conventions.
