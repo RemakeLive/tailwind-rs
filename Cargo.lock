@@ -2133,6 +2133,10 @@ dependencies = [
  "windrust-diagnostics",
  "windrust-scanner",
  "windrust-span",
+ "windrust-syntax",
+ "windrust-theme",
+ "windrust-utilities",
+ "windrust-variants",
 ]
 
 [[package]]
