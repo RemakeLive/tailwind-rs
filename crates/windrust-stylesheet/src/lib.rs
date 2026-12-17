@@ -594,6 +594,7 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
             uses_ring_custom_properties: false,
             uses_mask_custom_properties: false,
             uses_contain_custom_properties: false,
+            uses_reverse_custom_properties: false,
             variant_authored_loss: false,
         };
         if validate_css_tokens(reference_text).is_ok() {
@@ -667,6 +668,7 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
         uses_ring_custom_properties: false,
         uses_mask_custom_properties: false,
         uses_contain_custom_properties: false,
+        uses_reverse_custom_properties: false,
         variant_authored_loss: false,
     };
     let document = match parse_nodes(&mut transformer, 0, content.len(), ScopeKind::Root) {
@@ -703,13 +705,14 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
         || transformer.uses_ring_custom_properties
         || transformer.uses_mask_custom_properties
         || transformer.uses_contain_custom_properties
+        || transformer.uses_reverse_custom_properties
     {
         let reset_rule = composable_custom_property_reset_rule_with_contain(
             transformer.uses_filter_custom_properties,
             transformer.uses_transform_custom_properties,
             transformer.uses_ring_custom_properties,
             transformer.uses_mask_custom_properties,
-            false,
+            transformer.uses_reverse_custom_properties,
             transformer.uses_contain_custom_properties,
         );
         transformer
@@ -745,7 +748,8 @@ pub fn transform_stylesheet(compiler: &mut Compiler, input: StylesheetInput) -> 
                 || transformer.uses_transform_custom_properties
                 || transformer.uses_ring_custom_properties
                 || transformer.uses_mask_custom_properties
-                || transformer.uses_contain_custom_properties,
+                || transformer.uses_contain_custom_properties
+                || transformer.uses_reverse_custom_properties,
         )
         .with_build_directives(build_directives)
 }
@@ -795,6 +799,7 @@ struct Transformer<'a> {
     uses_ring_custom_properties: bool,
     uses_mask_custom_properties: bool,
     uses_contain_custom_properties: bool,
+    uses_reverse_custom_properties: bool,
     /// Set when variant-prefixed custom expansion routes authored statements into generated
     /// rules: those declarations cannot re-compose further, making the resulting class lossy.
     variant_authored_loss: bool,
@@ -1659,6 +1664,7 @@ fn compose_apply_batch(
     transformer.uses_ring_custom_properties |= output.uses_ring_custom_properties;
     transformer.uses_mask_custom_properties |= output.uses_mask_custom_properties;
     transformer.uses_contain_custom_properties |= output.uses_contain_custom_properties;
+    transformer.uses_reverse_custom_properties |= output.uses_reverse_custom_properties;
     transformer.diagnostics.extend(output.diagnostics);
     let mut declarations = Vec::new();
     let mut generated = Vec::new();
@@ -1717,7 +1723,7 @@ fn statement_as_declaration(raw: &str) -> Option<CssDeclaration> {
     let trimmed = cleaned.trim().trim_end_matches(';').trim();
     let (property, value) = trimmed.split_once(':')?;
     let property = property.trim();
-    if property.is_empty() {
+    if !valid_declaration_property(property) {
         return None;
     }
     let mut value = value.trim().to_owned();
@@ -1734,6 +1740,45 @@ fn statement_as_declaration(raw: &str) -> Option<CssDeclaration> {
         return None;
     }
     Some(CssDeclaration::new(property, value).with_important(important))
+}
+
+fn valid_declaration_property(property: &str) -> bool {
+    fn identifier_character(character: char) -> bool {
+        character.is_ascii_alphabetic()
+            || character == '_'
+            || (!character.is_ascii() && !character.is_control())
+    }
+
+    let custom = property.starts_with("--");
+    let property =
+        property.strip_prefix("--").or_else(|| property.strip_prefix('-')).unwrap_or(property);
+    let mut chars = property.chars().peekable();
+    let mut first = true;
+    while let Some(character) = chars.next() {
+        if character == '\\' {
+            let Some(next) = chars.next() else { return false };
+            if next.is_control() {
+                return false;
+            }
+            if next.is_ascii_hexdigit() {
+                for _ in 0..5 {
+                    if !chars.peek().is_some_and(char::is_ascii_hexdigit) {
+                        break;
+                    }
+                    chars.next();
+                }
+                if chars.peek().is_some_and(char::is_ascii_whitespace) {
+                    chars.next();
+                }
+            }
+        } else if !(identifier_character(character)
+            || ((!first || custom) && (character.is_ascii_digit() || character == '-')))
+        {
+            return false;
+        }
+        first = false;
+    }
+    !first
 }
 
 /// Expands a variant-prefixed custom class through the compiler's variant machinery so
@@ -3260,6 +3305,27 @@ mod tests {
         assert!(output.css().contains("--tw-shadow:0 4px 6px -1px"));
         assert!(output.css().contains("--tw-ring-width:0px"));
         assert!(output.uses_composable_reset());
+    }
+
+    #[test]
+    fn space_and_divide_apply_emit_the_reverse_custom_property_reset() {
+        let output = transform(".block { @apply space-x-4 divide-y-2; }");
+        assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+        assert!(output.uses_composable_reset());
+        assert!(output.css().contains("--tw-space-x-reverse:0;"));
+        assert!(output.css().contains("--tw-divide-y-reverse:0;"));
+    }
+
+    #[test]
+    fn variant_apply_rejects_invalid_authored_property_names() {
+        let output =
+            transform(".recipe { foo bar: baz; --tone: red; } .demo { @apply hover:recipe; }");
+        assert!(output.diagnostics().iter().any(|diagnostic| {
+            diagnostic.code().as_str() == "apply.unsupported-custom-declaration"
+        }));
+        let applied = output.css().split(".demo:hover").nth(1).expect("valid declarations compose");
+        assert!(applied.contains("--tone:red;"));
+        assert!(!applied.contains("foo bar"));
     }
 
     #[test]

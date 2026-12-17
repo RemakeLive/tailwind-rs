@@ -688,6 +688,24 @@ impl CssDocument {
         render_rules(&self.rules, mode, 0)
     }
 
+    /// Serializes borrowed rules in deterministic order, optionally scoping style selectors.
+    ///
+    /// An unscoped serialization reads the rule tree directly. If a scope is provided,
+    /// selectors are transformed before sorting in the same way as [`Self::scoped`].
+    #[must_use]
+    pub fn serialize_rules<'a>(
+        rules: impl IntoIterator<Item = &'a CssRule>,
+        mode: CssSerializationMode,
+        scope: Option<&str>,
+    ) -> String {
+        if let Some(scope) = scope {
+            let scoped = rules.into_iter().map(|rule| scope_rule(rule, scope)).collect::<Vec<_>>();
+            render_rules(&scoped, mode, 0)
+        } else {
+            render_rules(rules, mode, 0)
+        }
+    }
+
     /// Returns a copy with every style selector scoped under `scope`.
     ///
     /// Scoping prefixes each complex selector in a selector list with the scope as a
@@ -1132,8 +1150,12 @@ fn map_important(kind: &RuleKind, important: bool) -> RuleKind {
     }
 }
 
-fn render_rules(rules: &[CssRule], mode: CssSerializationMode, indent: usize) -> String {
-    let mut ordered = rules.iter().collect::<Vec<_>>();
+fn render_rules<'a>(
+    rules: impl IntoIterator<Item = &'a CssRule>,
+    mode: CssSerializationMode,
+    indent: usize,
+) -> String {
+    let mut ordered = rules.into_iter().collect::<Vec<_>>();
     ordered.sort_by(|left, right| compare_rules(left, right, mode));
 
     let separator = match mode {

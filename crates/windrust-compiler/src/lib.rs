@@ -9,6 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
+    sync::Arc,
 };
 
 use serde::Serialize;
@@ -270,13 +271,13 @@ pub struct GeneratedArtifacts {
 /// Configuration for a compiler instance.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompilerConfig {
-    theme: Theme,
-    utilities: UtilityRegistry,
-    variants: VariantRegistry,
+    theme: Arc<Theme>,
+    utilities: Arc<UtilityRegistry>,
+    variants: Arc<VariantRegistry>,
     serialization_mode: CssSerializationMode,
-    preset: String,
+    preset: Arc<str>,
     browser_target: BrowserTarget,
-    scope: Option<String>,
+    scope: Option<Arc<str>>,
 }
 
 impl CompilerConfig {
@@ -289,21 +290,21 @@ impl CompilerConfig {
     /// Replaces the theme used for semantic resolution.
     #[must_use]
     pub fn with_theme(mut self, theme: Theme) -> Self {
-        self.theme = theme;
+        self.theme = Arc::new(theme);
         self
     }
 
     /// Replaces the utility registry.
     #[must_use]
     pub fn with_utility_registry(mut self, utilities: UtilityRegistry) -> Self {
-        self.utilities = utilities;
+        self.utilities = Arc::new(utilities);
         self
     }
 
     /// Replaces the variant registry.
     #[must_use]
     pub fn with_variant_registry(mut self, variants: VariantRegistry) -> Self {
-        self.variants = variants;
+        self.variants = Arc::new(variants);
         self
     }
 
@@ -317,7 +318,8 @@ impl CompilerConfig {
     /// Records the declarative preset that contributed the active semantics.
     #[must_use]
     pub fn with_preset_name(mut self, preset: impl Into<String>) -> Self {
-        self.preset = preset.into();
+        let preset: String = preset.into();
+        self.preset = Arc::from(preset);
         self
     }
 
@@ -336,7 +338,8 @@ impl CompilerConfig {
     /// `@keyframes` subtrees are never rewritten because keyframe names are global.
     #[must_use]
     pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
-        self.scope = Some(scope.into());
+        let scope: String = scope.into();
+        self.scope = Some(Arc::from(scope));
         self
     }
 
@@ -412,11 +415,11 @@ impl CompilerConfig {
 impl Default for CompilerConfig {
     fn default() -> Self {
         Self {
-            theme: Theme::default(),
-            utilities: UtilityRegistry::default(),
-            variants: VariantRegistry::default(),
+            theme: Arc::default(),
+            utilities: Arc::default(),
+            variants: Arc::default(),
             serialization_mode: CssSerializationMode::Minified,
-            preset: "windrust".to_owned(),
+            preset: Arc::from("windrust"),
             browser_target: BrowserTarget::Modern,
             scope: None,
         }
@@ -540,6 +543,8 @@ pub struct CompositionOutput {
     pub uses_mask_custom_properties: bool,
     /// Whether the composed rules use composable containment custom properties.
     pub uses_contain_custom_properties: bool,
+    /// Whether the composed rules use space/divide reverse custom properties.
+    pub uses_reverse_custom_properties: bool,
 }
 
 impl CandidateInput {
@@ -860,7 +865,20 @@ impl Compiler {
     pub fn build(&mut self) -> CompileOutput {
         let mut stats = std::mem::take(&mut self.pending_stats);
         stats.unique_candidates = self.candidate_sources.len();
-        let mut document = CssDocument::new();
+        // Populate cache misses before borrowing cached rules for the output.
+        for (raw, source_ids) in &self.candidate_sources {
+            if source_ids.is_empty() {
+                continue;
+            }
+            if self.candidate_cache.contains_key(raw) {
+                stats.cache_hits += 1;
+            } else {
+                self.candidate_cache.insert(raw.clone(), compile_candidate(raw, &self.config));
+                stats.candidates_parsed += 1;
+            }
+        }
+
+        let mut rules = Vec::new();
         let mut uses_filter_custom_properties = false;
         let mut uses_transform_custom_properties = false;
         let mut uses_ring_custom_properties = false;
@@ -873,36 +891,24 @@ impl Compiler {
             if source_ids.is_empty() {
                 continue;
             }
-            let (entry, was_cached) = if let Some(entry) = self.candidate_cache.get(raw).cloned() {
-                (entry, true)
-            } else {
-                let entry = compile_candidate(raw, &self.config);
-                self.candidate_cache.insert(raw.clone(), entry.clone());
-                (entry, false)
-            };
-            if was_cached {
-                stats.cache_hits += 1;
-            } else {
-                stats.candidates_parsed += 1;
-            }
-            for rule in entry.rules {
-                stats.rules_generated += 1;
+            let Some(entry) = self.candidate_cache.get(raw) else { continue };
+            for rule in &entry.rules {
                 uses_filter_custom_properties =
-                    uses_filter_custom_properties || rule_uses_filter_custom_properties(&rule);
-                uses_transform_custom_properties = uses_transform_custom_properties
-                    || rule_uses_transform_custom_properties(&rule);
+                    uses_filter_custom_properties || rule_uses_filter_custom_properties(rule);
+                uses_transform_custom_properties =
+                    uses_transform_custom_properties || rule_uses_transform_custom_properties(rule);
                 uses_ring_custom_properties =
-                    uses_ring_custom_properties || rule_uses_ring_custom_properties(&rule);
+                    uses_ring_custom_properties || rule_uses_ring_custom_properties(rule);
                 uses_mask_custom_properties =
-                    uses_mask_custom_properties || rule_uses_mask_custom_properties(&rule);
+                    uses_mask_custom_properties || rule_uses_mask_custom_properties(rule);
                 uses_contain_custom_properties =
-                    uses_contain_custom_properties || rule_uses_contain_custom_properties(&rule);
+                    uses_contain_custom_properties || rule_uses_contain_custom_properties(rule);
                 uses_reverse_custom_properties =
-                    uses_reverse_custom_properties || rule_uses_reverse_custom_properties(&rule);
-                collect_animation_names(&rule, &mut animation_names);
-                document.push(rule);
+                    uses_reverse_custom_properties || rule_uses_reverse_custom_properties(rule);
+                collect_animation_names(rule, &mut animation_names);
+                rules.push(rule);
             }
-            for diagnostic in entry.diagnostics {
+            for diagnostic in &entry.diagnostics {
                 for source_id in source_ids {
                     if let Some(spans) = self
                         .source_candidates
@@ -919,6 +925,7 @@ impl Compiler {
             }
         }
 
+        let mut synthesized = Vec::new();
         if uses_filter_custom_properties
             || uses_transform_custom_properties
             || uses_ring_custom_properties
@@ -939,18 +946,19 @@ impl Compiler {
             {
                 diagnostics.push(diagnostic);
             }
-            document.push(reset);
+            synthesized.push(reset);
         }
 
-        for keyframes in animation_keyframe_rules(&animation_names) {
-            document.push(keyframes);
-        }
+        synthesized.extend(animation_keyframe_rules(&animation_names));
+        rules.extend(synthesized.iter());
 
-        if let Some(scope) = self.config.scope() {
-            document = document.scoped(scope);
-        }
-
-        CompileOutput { css: document.to_css(self.config.serialization_mode()), diagnostics, stats }
+        stats.rules_generated = rules.len();
+        let css = CssDocument::serialize_rules(
+            rules,
+            self.config.serialization_mode(),
+            self.config.scope(),
+        );
+        CompileOutput { css, diagnostics, stats }
     }
 
     /// Builds deterministic CSS for one whitespace-separated class list without registering a
@@ -1064,6 +1072,7 @@ impl Compiler {
         let uses_ring_custom_properties = rules.iter().any(rule_uses_ring_custom_properties);
         let uses_mask_custom_properties = rules.iter().any(rule_uses_mask_custom_properties);
         let uses_contain_custom_properties = rules.iter().any(rule_uses_contain_custom_properties);
+        let uses_reverse_custom_properties = rules.iter().any(rule_uses_reverse_custom_properties);
         let mut animation_names = BTreeSet::new();
         for rule in &rules {
             collect_animation_names(rule, &mut animation_names);
@@ -1078,6 +1087,7 @@ impl Compiler {
             uses_ring_custom_properties,
             uses_mask_custom_properties,
             uses_contain_custom_properties,
+            uses_reverse_custom_properties,
         }
     }
 
@@ -1226,10 +1236,9 @@ impl Compiler {
         for rule in rules {
             let browser_report = rule.browser_support(config.browser_target());
             supported = supported && browser_report.is_supported();
-            diagnostics.extend(browser_diagnostics(&browser_report));
+            extend_browser_diagnostics(&mut diagnostics, &browser_report);
             document.push(rule);
         }
-        diagnostics.dedup();
         let status =
             if supported { ResolutionStatus::Valid } else { ResolutionStatus::UnsupportedBrowser };
         ExplainResult {
@@ -1715,18 +1724,22 @@ impl Compiler {
 fn collect_animation_names(rule: &CssRule, names: &mut BTreeSet<String>) {
     if let Some(declarations) = rule.declarations() {
         for declaration in declarations {
-            if declaration.property() != "animation" {
+            if !matches!(declaration.property(), "animation" | "animation-name") {
                 continue;
             }
-            for animation in top_level_comma_items(declaration.value()) {
-                let name = match animation.trim() {
-                    "spin 1s linear infinite" => Some("spin"),
-                    "ping 1s cubic-bezier(0, 0, 0.2, 1) infinite" => Some("ping"),
-                    "pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite" => Some("pulse"),
-                    "bounce 1s infinite" => Some("bounce"),
-                    _ => None,
-                };
-                if let Some(name) = name {
+            // Built-in animation names are plain identifiers. Timing functions,
+            // strings containing whitespace, and var() arguments are single components.
+            for component in top_level_css_items(declaration.value(), |byte| {
+                byte == b',' || byte.is_ascii_whitespace()
+            }) {
+                let name = component
+                    .strip_prefix('"')
+                    .and_then(|name| name.strip_suffix('"'))
+                    .or_else(|| {
+                        component.strip_prefix('\'').and_then(|name| name.strip_suffix('\''))
+                    })
+                    .unwrap_or(component);
+                if matches!(name, "spin" | "ping" | "pulse" | "bounce") {
                     names.insert(name.to_owned());
                 }
             }
@@ -2174,7 +2187,11 @@ fn container_rule_bases(base: CssRule, theme: &Theme) -> Vec<(CssRule, u16)> {
 }
 
 fn top_level_comma_items(selector: &str) -> Vec<&str> {
-    let bytes = selector.as_bytes();
+    top_level_css_items(selector, |byte| byte == b',')
+}
+
+fn top_level_css_items(value: &str, delimiter: impl Fn(u8) -> bool) -> Vec<&str> {
+    let bytes = value.as_bytes();
     let (mut items, mut start, mut index, mut parentheses, mut brackets) =
         (Vec::new(), 0, 0, 0_u32, 0_u32);
     let mut quote = None;
@@ -2191,11 +2208,26 @@ fn top_level_comma_items(selector: &str) -> Vec<&str> {
             continue;
         }
         match bytes[index] {
-            b'\'' | b'"' if parentheses > 0 || brackets > 0 => {
+            b'\'' | b'"' => {
                 quote = Some(bytes[index]);
                 index += 1;
             }
-            b'\\' => index += 2,
+            b'\\' => {
+                index += 1;
+                let hex_count = bytes[index..]
+                    .iter()
+                    .take(6)
+                    .take_while(|byte| byte.is_ascii_hexdigit())
+                    .count();
+                if hex_count == 0 {
+                    index += 1;
+                } else {
+                    index += hex_count;
+                    if bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
+                        index += 1;
+                    }
+                }
+            }
             b'(' if brackets == 0 => {
                 parentheses += 1;
                 index += 1;
@@ -2212,15 +2244,15 @@ fn top_level_comma_items(selector: &str) -> Vec<&str> {
                 brackets -= 1;
                 index += 1;
             }
-            b',' if parentheses == 0 && brackets == 0 => {
-                items.push(selector[start..index].trim());
+            byte if parentheses == 0 && brackets == 0 && delimiter(byte) => {
+                items.push(value[start..index].trim());
                 index += 1;
                 start = index;
             }
             _ => index += 1,
         }
     }
-    items.push(selector[start..].trim());
+    items.push(value[start..].trim());
     items
 }
 
@@ -2350,10 +2382,20 @@ fn compile_candidate(raw: &str, config: &CompilerConfig) -> CandidateCacheEntry 
     };
     let mut diagnostics = Vec::new();
     for rule in &rules {
-        diagnostics.extend(browser_diagnostics(&rule.browser_support(config.browser_target())));
+        extend_browser_diagnostics(
+            &mut diagnostics,
+            &rule.browser_support(config.browser_target()),
+        );
     }
-    diagnostics.dedup();
     CandidateCacheEntry { rules, diagnostics }
+}
+
+fn extend_browser_diagnostics(diagnostics: &mut Vec<Diagnostic>, report: &BrowserSupportReport) {
+    for diagnostic in browser_diagnostics(report) {
+        if !diagnostics.contains(&diagnostic) {
+            diagnostics.push(diagnostic);
+        }
+    }
 }
 
 fn browser_diagnostics(report: &BrowserSupportReport) -> Vec<Diagnostic> {
@@ -3311,9 +3353,55 @@ mod tests {
         let css = compiler.build().css().to_owned();
         assert!(css.contains("animation:spin 1s linear;"));
         assert!(
-            !css.contains("@keyframes spin"),
-            "custom spin timing must not emit built-in spin frames: {css}"
+            css.contains("@keyframes spin"),
+            "custom timing still references built-in spin frames: {css}"
         );
+    }
+
+    #[test]
+    fn arbitrary_animations_emit_keyframes_only_for_top_level_builtin_names() {
+        let compiler = Compiler::new(CompilerConfig::new());
+        let preview = compiler
+            .preview_class_list("animate-[2s_linear_spin,3s_pulse] [animation-name:bounce] animate-[var(--anim,_ping)]")
+            .expect("animation class list is valid input");
+        for name in ["spin", "pulse", "bounce"] {
+            assert_eq!(preview.css().matches(&format!("@keyframes {name}")).count(), 1);
+        }
+        assert!(!preview.css().contains("@keyframes ping"));
+    }
+
+    #[test]
+    fn build_stats_include_reset_and_keyframes_rules() {
+        let compiler = Compiler::new(CompilerConfig::new());
+        let output =
+            compiler.preview_class_list("blur-sm animate-spin").expect("class list is valid");
+        assert!(output.css().contains("@layer utilitycss-reset"));
+        assert!(output.css().contains("@keyframes spin"));
+        assert_eq!(output.stats().rules_generated(), 4);
+    }
+
+    #[test]
+    fn browser_diagnostics_keep_the_first_occurrence_when_features_repeat() {
+        use super::{extend_browser_diagnostics, BrowserSupportReport, CssFeature};
+
+        let mut diagnostics = Vec::new();
+        for unsupported in [
+            vec![CssFeature::ColorMix, CssFeature::Oklch],
+            vec![CssFeature::ColorMix, CssFeature::LightDark],
+        ] {
+            extend_browser_diagnostics(
+                &mut diagnostics,
+                &BrowserSupportReport {
+                    target: BrowserTarget::Safari15,
+                    required: unsupported.clone(),
+                    unsupported,
+                },
+            );
+        }
+        assert_eq!(diagnostics.len(), 3);
+        for (diagnostic, feature) in diagnostics.iter().zip(["color-mix", "oklch", "light-dark"]) {
+            assert!(diagnostic.message().contains(feature));
+        }
     }
 
     #[test]
@@ -3783,6 +3871,55 @@ mod tests {
         let removed = compiler.build();
         assert_eq!(removed.css(), "");
         assert!(removed.stats().rules_removed() > 0);
+    }
+
+    #[test]
+    fn warm_build_preserves_scoped_rules_and_source_diagnostics() {
+        let mut compiler = Compiler::new(
+            CompilerConfig::new()
+                .with_scope("[data-widget]")
+                .with_browser_target(BrowserTarget::Safari15),
+        );
+        let first_source = SourceId::new("first");
+        let second_source = SourceId::new("second");
+        compiler
+            .update_source(SourceInput::new(first_source.clone(), "animate-spin blur p-[]"))
+            .expect("source fits");
+        compiler
+            .update_source(SourceInput::new(second_source.clone(), "p-[]"))
+            .expect("source fits");
+
+        let cold = compiler.build();
+        let warm = compiler.build();
+
+        assert!(cold.css().contains("[data-widget] .animate-spin"));
+        assert!(cold.css().contains("@keyframes spin"));
+        for id in [&first_source, &second_source] {
+            assert!(
+                cold.diagnostics().iter().any(|diagnostic| diagnostic.source() == Some(id)),
+                "expected a diagnostic for {id}"
+            );
+        }
+        assert_eq!(warm.css(), cold.css());
+        assert_eq!(warm.diagnostics(), cold.diagnostics());
+        assert_eq!(warm.stats().rules_generated(), cold.stats().rules_generated());
+        assert_eq!(warm.stats().cache_hits(), cold.stats().candidates_parsed());
+        assert_eq!(warm.stats().candidates_parsed(), 0);
+    }
+
+    #[test]
+    fn cloned_configs_reuse_registries_and_isolate_replacements() {
+        let original = CompilerConfig::new();
+        let cloned = original.clone();
+
+        assert!(std::ptr::eq(original.theme(), cloned.theme()));
+        assert!(std::ptr::eq(original.utilities(), cloned.utilities()));
+        assert!(std::ptr::eq(original.variants(), cloned.variants()));
+
+        let customized = cloned.with_theme(windrust_theme::Theme::default());
+        assert!(!std::ptr::eq(original.theme(), customized.theme()));
+        assert!(std::ptr::eq(original.utilities(), customized.utilities()));
+        assert!(std::ptr::eq(original.variants(), customized.variants()));
     }
 
     #[test]

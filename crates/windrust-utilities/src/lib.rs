@@ -4049,6 +4049,7 @@ pub fn resolve(
                 };
                 declarations.push(
                     CssDeclaration::new(before, format!("calc({value} * var({variable}, 0))"))
+                        .with_dependency(variable)
                         .with_important(important),
                 );
                 declarations.push(
@@ -4056,6 +4057,7 @@ pub fn resolve(
                         after,
                         format!("calc({value} * calc(1 - var({variable}, 0)))"),
                     )
+                    .with_dependency(variable)
                     .with_important(important),
                 );
             } else {
@@ -4105,6 +4107,7 @@ pub fn resolve(
                 };
                 declarations.push(
                     CssDeclaration::new(before, format!("calc({value} * var({variable}, 0))"))
+                        .with_dependency(variable)
                         .with_important(important),
                 );
                 declarations.push(
@@ -4112,6 +4115,7 @@ pub fn resolve(
                         after,
                         format!("calc({value} * calc(1 - var({variable}, 0)))"),
                     )
+                    .with_dependency(variable)
                     .with_important(important),
                 );
             } else {
