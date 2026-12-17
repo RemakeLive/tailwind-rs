@@ -1,166 +1,181 @@
-//! Dependency-free benchmark for Phase 0 foundation types.
+//! Benchmark workloads for extraction, compilation, composition and class merging.
 
-use std::hint::black_box;
-use std::time::Instant;
+use std::{fmt::Write as _, hint::black_box, path::PathBuf, time::Instant};
 
-use windrust_compiler::{Compiler, CompilerConfig, SourceInput};
+use windrust_compiler::{Compiler, CompilerConfig, ExplainRequest, SourceInput};
 use windrust_extractor::{extract_for_framework, Framework};
+use windrust_merge::merge_classes;
 use windrust_scanner::scan;
 use windrust_span::{SourceId, Span};
 use windrust_stylesheet::{transform_stylesheet, StylesheetInput};
 use windrust_swc::{extract as extract_swc, SourceKind};
 use windrust_syntax::parse;
 
-fn main() {
-    const ITERATIONS: u32 = 100_000;
+const SAMPLE_COUNT: u32 = 9;
+const NANOSECONDS_PER_SECOND: f64 = 1_000_000_000.0;
 
-    benchmark_spans(ITERATIONS);
-    benchmark_scan_and_parse(ITERATIONS);
-    benchmark_static_extraction(ITERATIONS / 100);
-    benchmark_vue_bindings(ITERATIONS / 100);
-    benchmark_swc_extraction(ITERATIONS / 10);
-    benchmark_compiler(ITERATIONS / 100);
-    benchmark_introspection(ITERATIONS / 100);
-    benchmark_stylesheet();
+struct Report {
+    summary: String,
+    samples: String,
 }
 
-fn benchmark_static_extraction(iterations: u32) {
-    let source = (0..2_000)
+impl Report {
+    fn new() -> Self {
+        Self {
+            summary: "case\titerations\tsamples\tmedian_ns\tvariance_ns2\n".to_owned(),
+            samples: "case\tsample\tns_per_iteration\n".to_owned(),
+        }
+    }
+
+    fn measure(&mut self, name: &str, iterations: u32, mut operation: impl FnMut(u32)) {
+        // Run one full batch before collecting samples. Fixture construction
+        // happens outside these batches unless the workload measures startup.
+        for index in 0..iterations {
+            operation(index);
+        }
+
+        let mut timings = [0.0; SAMPLE_COUNT as usize];
+        for (sample, elapsed) in timings.iter_mut().enumerate() {
+            let started = Instant::now();
+            for index in 0..iterations {
+                operation(index);
+            }
+            *elapsed =
+                started.elapsed().as_secs_f64() * NANOSECONDS_PER_SECOND / f64::from(iterations);
+            writeln!(self.samples, "{name}\t{}\t{elapsed:.2}", sample + 1)
+                .expect("writing to a String succeeds");
+        }
+        let mean = timings.iter().sum::<f64>() / f64::from(SAMPLE_COUNT);
+        let variance = timings.iter().map(|sample| (sample - mean).powi(2)).sum::<f64>()
+            / f64::from(SAMPLE_COUNT - 1);
+        timings.sort_by(f64::total_cmp);
+        let median = timings[timings.len() / 2];
+        writeln!(self.summary, "{name}\t{iterations}\t{SAMPLE_COUNT}\t{median:.2}\t{variance:.2}")
+            .expect("writing to a String succeeds");
+    }
+
+    fn finish(self) {
+        print!("{}", self.summary);
+        if let Some(directory) = std::env::var_os("WINDRUST_BENCH_REPORT_DIR") {
+            let directory = PathBuf::from(directory);
+            std::fs::create_dir_all(&directory).expect("benchmark report directory can be created");
+            std::fs::write(directory.join("summary.tsv"), self.summary)
+                .expect("summary is written");
+            std::fs::write(directory.join("samples.tsv"), self.samples)
+                .expect("samples are written");
+        }
+    }
+}
+
+fn main() {
+    let mut report = Report::new();
+    benchmark_scan_and_extraction(&mut report);
+    benchmark_compiler(&mut report);
+    benchmark_introspection(&mut report);
+    benchmark_stylesheet(&mut report);
+    benchmark_merge(&mut report);
+    report.finish();
+}
+
+fn benchmark_scan_and_extraction(report: &mut Report) {
+    report.measure("span-construction", 20_000, |index| {
+        let span = Span::new(black_box(index), black_box(index + 12)).expect("span is ordered");
+        black_box(span.len());
+    });
+
+    let html = r#"<div class="flex gap-4 p-4 hover:bg-red-500/50 md:grid ring ring-offset-2 shadow-md cq-md:p-2"></div>"#;
+    report.measure("scan-and-parse", 1_000, |_| {
+        for token in scan(black_box(html)) {
+            black_box(parse(black_box(token.raw())).is_ok());
+        }
+    });
+
+    let large_html = (0..2_000)
         .map(|index| {
             format!(
                 "<!-- comment-{index} class=\"ignored-{index}\" --> <div class=\"flex p-{index}\" data-id=\"{index}\"></div>"
             )
         })
         .collect::<String>();
-    let started = Instant::now();
-    let mut extracted = 0_u64;
-    for _ in 0..iterations {
-        extracted = extracted.wrapping_add(
-            extract_for_framework(black_box(&source), Framework::Html)
-                .expect("benchmark fixture fits")
-                .len() as u64,
+    report.measure("html-extraction-2000-attributes", 10, |_| {
+        black_box(
+            extract_for_framework(black_box(&large_html), Framework::Html)
+                .expect("HTML fixture fits"),
         );
-    }
-    println!(
-        "static extraction: {iterations} iterations over 2,000 attributes/comments in {:?} (candidates={extracted})",
-        started.elapsed()
-    );
-}
+    });
 
-fn benchmark_vue_bindings(iterations: u32) {
-    let source = r#"
+    let vue = r#"
 <script lang="ts" setup>
 const layout = 'flex gap-4';
 const tabClass = (active: boolean) => active ? 'bg-red-500' : 'bg-transparent';
 </script>
 <template><button :class="[layout, tabClass(active)]" /></template>
 "#;
-    let started = Instant::now();
-    let mut extracted = 0;
-    for _ in 0..iterations {
-        extracted += extract_for_framework(black_box(source), Framework::Vue)
-            .expect("benchmark fixture fits")
-            .len();
-    }
-    println!(
-        "Vue binding extraction: {iterations} iterations in {:?} (candidates={extracted})",
-        started.elapsed()
-    );
-}
+    report.measure("vue-binding-extraction", 100, |_| {
+        black_box(extract_for_framework(black_box(vue), Framework::Vue).expect("Vue fixture fits"));
+    });
 
-fn benchmark_swc_extraction(iterations: u32) {
-    let source = r#"
+    let jsx = r#"
         export const Card = ({ active }) => (
             <article className={clsx("flex", active && "p-4", `text-${tone}`)} />
         );
     "#;
-    let started = Instant::now();
-    let mut extracted = 0_u64;
-    for _ in 0..iterations {
-        let candidates =
-            extract_swc(black_box(source), SourceKind::Jsx).expect("benchmark source is valid JSX");
-        extracted = extracted.wrapping_add(candidates.len() as u64);
-    }
-    let elapsed = started.elapsed();
-    println!("swc extraction: {iterations} iterations in {elapsed:?} (candidates={extracted})");
+    report.measure("swc-jsx-extraction", 100, |_| {
+        black_box(extract_swc(black_box(jsx), SourceKind::Jsx).expect("fixture is valid JSX"));
+    });
 }
 
-fn benchmark_spans(iterations: u32) {
-    let started = Instant::now();
-    let mut checksum = 0_u64;
-    for index in 0..iterations {
-        let span = Span::new(index, index + 12).expect("benchmark span is ordered");
-        checksum = checksum.wrapping_add(u64::from(black_box(span.len())));
-    }
-
-    let elapsed = started.elapsed();
-    println!("span construction: {iterations} iterations in {elapsed:?} (checksum={checksum})");
-}
-
-fn benchmark_scan_and_parse(iterations: u32) {
-    let source = r#"<div class="flex gap-4 p-4 hover:bg-red-500/50 md:grid ring ring-offset-2 shadow-md cq-md:p-2"></div>"#;
-    let started = Instant::now();
-    let mut scanned = 0_u64;
-    let mut parsed = 0_u64;
-
-    for _ in 0..iterations {
-        let tokens = scan(black_box(source));
-        scanned = scanned.wrapping_add(tokens.len() as u64);
-        for token in tokens {
-            if parse(black_box(token.raw())).is_ok() {
-                parsed = parsed.wrapping_add(1);
-            }
-        }
-    }
-
-    let elapsed = started.elapsed();
-    println!(
-        "scan+parse: {iterations} iterations in {elapsed:?} (scanned={scanned}, parsed={parsed})"
-    );
-}
-
-fn benchmark_compiler(iterations: u32) {
+fn benchmark_compiler(report: &mut Report) {
     let source_id = SourceId::new("src/app.html");
     let source = r#"<main class="flex gap-4 p-4 hover:bg-red-500/50 md:grid ring ring-offset-2 shadow-md cq-md:p-2"></main>"#;
-
-    let started = Instant::now();
-    let mut css_bytes = 0_u64;
-    for _ in 0..iterations {
+    report.measure("cold-tiny-build", 20, |_| {
         let mut compiler = Compiler::new(CompilerConfig::new());
         compiler
             .update_source(SourceInput::new(source_id.clone(), black_box(source)))
-            .expect("benchmark source is valid");
-        css_bytes = css_bytes.wrapping_add(compiler.build().css().len() as u64);
-    }
-    println!(
-        "cold compile: {iterations} iterations in {:?} (css-bytes={css_bytes})",
-        started.elapsed()
-    );
+            .expect("fixture source is valid");
+        black_box(compiler.build());
+    });
 
     let mut compiler = Compiler::new(CompilerConfig::new());
+    report.measure("class-list-preview", 50, |_| {
+        let classes =
+            "flex gap-4 p-4 hover:bg-red-500/50 md:grid ring ring-offset-2 shadow-md cq-md:p-2";
+        black_box(compiler.preview_class_list(black_box(classes)).expect("class list fits"));
+    });
+    for index in 0..64 {
+        let shared = format!(
+            r#"<div class="flex gap-4 p-4 hover:bg-red-500/50 md:grid w-[{index}px]"></div>"#
+        );
+        let large_file = shared.repeat(64);
+        compiler
+            .update_source(SourceInput::new(
+                SourceId::new(format!("src/page-{index}.html")),
+                large_file,
+            ))
+            .expect("project fixture source is valid");
+    }
     compiler
         .update_source(SourceInput::new(source_id.clone(), source))
-        .expect("benchmark source is valid");
+        .expect("fixture source is valid");
     black_box(compiler.build());
 
-    let started = Instant::now();
-    for index in 0..iterations {
-        let content = if index % 2 == 0 { source } else { "<main class=\"flex p-8\"></main>" };
+    let edited = source.replace("p-4 ", "p-8 ");
+    let mut use_edit = true;
+    report.measure("single-class-edit-in-65-file-project", 12, |_| {
+        let content = if use_edit { &edited } else { source };
+        use_edit = !use_edit;
         compiler
             .update_source(SourceInput::new(source_id.clone(), black_box(content)))
-            .expect("benchmark source is valid");
+            .expect("edited fixture source is valid");
         black_box(compiler.build());
-    }
-    println!("incremental rebuild: {iterations} iterations in {:?}", started.elapsed());
+    });
 
-    let started = Instant::now();
-    for _ in 0..iterations {
+    report.measure("no-op-rebuild-in-65-file-project", 12, |_| {
         black_box(compiler.build());
-    }
-    println!("no-op rebuild: {iterations} iterations in {:?}", started.elapsed());
+    });
 }
 
-fn benchmark_introspection(iterations: u32) {
+fn benchmark_introspection(report: &mut Report) {
     let compiler = Compiler::new(CompilerConfig::new());
     let candidates = [
         "hover:bg-red-500/50!",
@@ -168,63 +183,55 @@ fn benchmark_introspection(iterations: u32) {
         "[@supports(display:grid)]:grid",
         "[content-visibility:auto]",
     ];
-    let started = Instant::now();
-    let mut valid = 0_u64;
-    for index in 0..iterations {
-        let result = compiler.explain(windrust_compiler::ExplainRequest::new(black_box(
+    report.measure("explain-and-resolve", 80, |index| {
+        black_box(compiler.explain(ExplainRequest::new(black_box(
             candidates[index as usize % candidates.len()],
-        )));
-        valid = valid
-            .wrapping_add(u64::from(result.status == windrust_compiler::ResolutionStatus::Valid));
-    }
-    println!("explain+resolve: {iterations} iterations in {:?} (valid={valid})", started.elapsed());
+        ))));
+    });
 }
 
-fn benchmark_stylesheet() {
+fn benchmark_stylesheet(report: &mut Report) {
     let large_no_apply =
         (0..10_000).map(|index| format!(".plain-{index} {{ color: red; }}")).collect::<String>();
     let mut compiler = Compiler::new(CompilerConfig::new());
-    let started = Instant::now();
-    let output = transform_stylesheet(
-        &mut compiler,
-        StylesheetInput::new(SourceId::new("no-apply.css"), black_box(large_no_apply)),
-    );
-    println!(
-        "stylesheet no-apply fast path: 10,000 authored rules in {:?} (css-bytes={})",
-        started.elapsed(),
-        output.css().len()
-    );
+    report.measure("stylesheet-no-apply-10000-rules", 3, |_| {
+        black_box(transform_stylesheet(
+            &mut compiler,
+            StylesheetInput::new(SourceId::new("no-apply.css"), black_box(large_no_apply.as_str())),
+        ));
+    });
 
-    for count in [100_usize, 1_000, 10_000] {
+    for (count, iterations) in [(100, 5), (1_000, 2), (10_000, 1)] {
         let source = (0..count)
             .map(|index| format!(".button-{index} {{ @apply flex p-4 hover:bg-red-500; }}"))
             .collect::<String>();
         let mut compiler = Compiler::new(CompilerConfig::new());
-        let started = Instant::now();
-        let output = transform_stylesheet(
-            &mut compiler,
-            StylesheetInput::new(SourceId::new("bench.css"), black_box(source)),
-        );
-        println!(
-            "stylesheet transform: {count} @apply directives in {:?} (css-bytes={}, diagnostics={})",
-            started.elapsed(),
-            output.css().len(),
-            output.diagnostics().len()
-        );
+        report.measure(&format!("stylesheet-apply-{count}-rules"), iterations, |_| {
+            black_box(transform_stylesheet(
+                &mut compiler,
+                StylesheetInput::new(SourceId::new("bench.css"), black_box(source.as_str())),
+            ));
+        });
     }
 
     let repeated = (0..10_000)
         .map(|index| format!(".repeat-{index} {{ @apply flex p-4; }}"))
         .collect::<String>();
     let mut compiler = Compiler::new(CompilerConfig::new());
-    let started = Instant::now();
-    let output = transform_stylesheet(
-        &mut compiler,
-        StylesheetInput::new(SourceId::new("repeated.css"), black_box(repeated)),
-    );
-    println!(
-        "stylesheet repeated candidates: 10,000 directives in {:?} (css-bytes={})",
-        started.elapsed(),
-        output.css().len()
-    );
+    report.measure("stylesheet-repeated-apply-10000-rules", 1, |_| {
+        black_box(transform_stylesheet(
+            &mut compiler,
+            StylesheetInput::new(SourceId::new("repeated.css"), black_box(repeated.as_str())),
+        ));
+    });
+}
+
+fn benchmark_merge(report: &mut Report) {
+    let config = CompilerConfig::new();
+    let classes =
+        "bg-linear-to-r from-red-500 to-blue-500 from-green-500 outline-solid outline-dashed p-2 p-4 "
+            .repeat(16);
+    report.measure("merge-128-classes", 3, |_| {
+        black_box(merge_classes(black_box(&classes), config.theme(), config.utilities()));
+    });
 }

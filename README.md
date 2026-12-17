@@ -30,4 +30,5 @@ Upgrading from v0.1.0? See the [WindRust migration guide](./docs/MIGRATION_WINDR
 - [Documentation index](./docs/README.md) for user guides, technical reference, and release work.
 - [Architecture](./docs/ARCHITECTURE.md) and [compatibility](./docs/COMPATIBILITY.md) for compiler behavior.
 - [Contributing](./docs/CONTRIBUTING.md) and the [test matrix](./docs/PRODUCTION_TEST_MATRIX.md) for changes.
+- [Performance methodology](./docs/PERFORMANCE.md) for Rust benchmarks and CI reports.
 - [Roadmap](./docs/ROADMAP.md) for release milestones.

@@ -137,7 +137,9 @@ semantic work to the compiler crates.
 
 ### `windrust-bench`
 
-Benchmark fixtures and harness.
+Workloads for source extraction, parsing, cold and incremental builds, introspection, stylesheet
+composition, and class merging. The harness depends on the Rust crates it measures. See the
+[performance methodology](./PERFORMANCE.md).
 
 ## Dependency constraints
 

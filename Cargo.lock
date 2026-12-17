@@ -1973,6 +1973,7 @@ version = "0.1.0"
 dependencies = [
  "windrust-compiler",
  "windrust-extractor",
+ "windrust-merge",
  "windrust-scanner",
  "windrust-span",
  "windrust-stylesheet",

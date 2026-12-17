@@ -1,8 +1,25 @@
+[graph]
+all-features = true
+
 [advisories]
+db-urls = ["https://github.com/RustSec/advisory-db"]
+yanked = "deny"
 version = 2
 
 [bans]
-multiple-versions = "warn"
+multiple-versions = "deny"
+# Only the exact legacy versions below are permitted alongside current ones.
+# Refresh these exceptions against the dependency trees when upgrading their parents.
+skip = [
+    { crate = "bitflags@1.3.2", reason = "lsp-types 0.94 requires bitflags 1" },
+    { crate = "phf@0.11.3", reason = "SWC uses PHF 0.11 while cssparser uses 0.13" },
+    { crate = "phf_generator@0.11.3", reason = "SWC PHF generator" },
+    { crate = "phf_macros@0.11.3", reason = "SWC PHF macros" },
+    { crate = "phf_shared@0.11.3", reason = "SWC PHF shared types" },
+    { crate = "siphasher@0.3.11", reason = "swc_common requires siphasher 0.3" },
+    { crate = "syn@2.0.119", reason = "SWC ast_node and other macros still require syn 2" },
+    { crate = "windows-sys@0.60.2", reason = "notify 8 depends on windows-sys 0.60" },
+]
 wildcards = "deny"
 
 [licenses]

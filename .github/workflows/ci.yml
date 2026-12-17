@@ -24,26 +24,110 @@ permissions:
 jobs:
   rust-stable:
     name: Rust with Forge
+    timeout-minutes: 45
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/forge
+      - name: Record compiler and backend identities
+        run: |
+          rustc -Vv
+          cargo --version
+          test "$(command -v forge)" = "$WINDRUST_FORGE"
+          "$WINDRUST_FORGE" --forge-version
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: forge clippy --locked --no-store --workspace --all-targets --all-features -- -D warnings
       - name: Run workspace tests
         run: forge test --locked --no-store --workspace --all-features
-      - name: Run conformance tests
-        run: forge test --locked --no-store -p windrust-compiler --test conformance
-      - name: Run property-focused tests
-        run: forge test --locked --no-store -p windrust-scanner -p windrust-syntax -p windrust-extractor -p windrust-swc
-      - name: Record foundation benchmark
-        run: forge test --locked --no-store --profile bench -p windrust-bench --bench foundation
+      - name: Measure compiler and merge benchmarks
+        id: benchmark
+        timeout-minutes: 12
+        shell: bash
+        env:
+          WINDRUST_BENCH_REPORT_DIR: ${{ runner.temp }}/windrust-benchmark
+          LC_ALL: C
+        run: |
+          report="$WINDRUST_BENCH_REPORT_DIR"
+          mkdir -p "$report"
+          {
+            printf 'runner=%s/%s\n' "$RUNNER_OS" "$RUNNER_ARCH"
+            printf 'image=%s\n' "${ImageOS:-unknown}"
+            printf 'fixture=%s\n' "$(sha256sum crates/windrust-bench/benches/foundation.rs | cut -d' ' -f1)"
+            grep -E '^(ID|VERSION_ID)=' /etc/os-release
+            lscpu | grep -E '^(Architecture|CPU\(s\)|Model name):'
+            rustc -Vv
+            "$WINDRUST_FORGE" --forge-version
+          } > "$report/comparison-key.txt"
+          {
+            cat "$report/comparison-key.txt"
+            printf 'revision=%s\n' "$(git rev-parse HEAD)"
+            printf 'runner-image-version=%s\n' "${ImageVersion:-unknown}"
+            uname -sr
+            cat /etc/os-release
+            cargo --version
+          } > "$report/environment.txt"
+          { time forge test --locked --no-store --profile bench -p windrust-bench --bench foundation; } \
+            2>&1 | tee "$report/run.log"
+          test -s "$report/summary.tsv"
+          test -s "$report/samples.tsv"
+      - name: Compare benchmark medians with main
+        if: steps.benchmark.outcome == 'success'
+        timeout-minutes: 2
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WINDRUST_BENCH_REPORT_DIR: ${{ runner.temp }}/windrust-benchmark
+        run: |
+          report="$WINDRUST_BENCH_REPORT_DIR"
+          baseline=
+          runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
+            --branch main --event push --status success --limit 5 \
+            --json databaseId --jq '.[].databaseId' || true)
+          for run in $runs; do
+            candidate="$RUNNER_TEMP/windrust-benchmark-base-$run"
+            if gh run download "$run" --repo "$GITHUB_REPOSITORY" \
+              --name windrust-benchmark --dir "$candidate" \
+              && test -s "$candidate/summary.tsv" \
+              && cmp -s "$candidate/comparison-key.txt" "$report/comparison-key.txt"; then
+              baseline="$candidate/summary.tsv"
+              baseline_run="$run"
+              break
+            fi
+          done
+          {
+            echo '## WindRust benchmarks'
+            if [[ -n "$baseline" ]]; then
+              printf 'Baseline [main run %s](%s/%s/actions/runs/%s).\n\n' \
+                "$baseline_run" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$baseline_run"
+              echo '| Case | Current median (ns) | Main median (ns) | Median change | Current standard deviation (ns) |'
+              echo '| --- | ---: | ---: | ---: | ---: |'
+              awk -F '\t' 'NR == FNR { if (FNR > 1) baseline[$1] = $4; next }
+                FNR > 1 && baseline[$1] > 0 {
+                  delta = ($4 / baseline[$1] - 1) * 100
+                  printf "| %s | %.2f | %.2f | %+.1f%% | %.2f |\n", $1, $4, baseline[$1], delta, sqrt($5)
+                }' "$baseline" "$report/summary.tsv"
+            else
+              echo 'No comparable successful main report was available among the five most recent runs.'
+              echo
+              echo '| Case | Current median (ns) | Current standard deviation (ns) |'
+              echo '| --- | ---: | ---: |'
+              awk -F '\t' 'FNR > 1 { printf "| %s | %.2f | %.2f |\n", $1, $4, sqrt($5) }' "$report/summary.tsv"
+            fi
+          } | tee "$report/comparison.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload benchmark measurements
+        if: ${{ !cancelled() && steps.benchmark.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windrust-benchmark
+          path: ${{ runner.temp }}/windrust-benchmark/
+          if-no-files-found: error
       - name: Package every Rust crate
-        # Sibling crates are versioned together but are not published yet. Workspace tests and
-        # Clippy provide compilation coverage; package here validates manifests and tarballs.
-        run: cargo package --allow-dirty --workspace --no-verify
+        run: cargo package --locked --workspace
       - uses: ./.github/actions/linux-rust-tool
         with:
           tool: cargo-audit
@@ -57,15 +141,26 @@ jobs:
 
   rust-msrv:
     name: Rust 1.88 MSRV
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@2eae45db285e407f22119950686d47e1101e071b # 1.88
-      - run: cargo check --workspace --all-targets --all-features
-      - run: cargo test --workspace --all-features
+        with:
+          toolchain: 1.88.0
+          components: rustfmt, clippy
+      - name: Verify the minimum Rust toolchain
+        run: |
+          rustc -Vv
+          rustc -Vv | grep -Fx 'release: 1.88.0'
+          cargo --version
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --workspace --all-features
 
   javascript:
     name: JavaScript adapters
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -90,6 +185,7 @@ jobs:
 
   bun:
     name: Bun bundler and fullstack integration
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -128,6 +224,7 @@ jobs:
 
   wasm:
     name: WASM build and runtime smoke
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -172,6 +269,7 @@ jobs:
           - name: macOS x64
             os: macos-15
             target: x86_64-apple-darwin
+    timeout-minutes: 45
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -219,6 +317,7 @@ jobs:
   native-package:
     name: Assemble N-API release packages
     needs: native-smoke
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -265,6 +364,7 @@ jobs:
 
   license-validation:
     name: License metadata
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

@@ -53,19 +53,35 @@ Include:
 - many unique candidates,
 - arbitrary-value-heavy input,
 - variant-heavy input,
-- large TSX files.
+- large TSX files,
 - authored CSS with 100, 1,000, and 10,000 `@apply` directives,
 - repeated and unique composition candidates,
 - large CSS with no `@apply` directives.
 
 ## Methodology
 
-- pin benchmark fixtures,
-- record CPU/OS/Rust version,
-- run multiple iterations,
-- report median and variance,
-- compare against previous main branch,
-- avoid claiming improvements from one noisy run.
+The Rust harness exercises scanning and parsing, HTML/Vue/JSX extraction, cold and warm
+compilation, introspection, stylesheet composition and class merging. The warm workloads use
+a 65-file synthetic project and measure a one-class edit and a rebuild with no input changes.
+Fixtures and iteration counts are pinned in the harness.
+
+Each workload runs one untimed warm-up batch followed by nine timed batches. It reports the
+median and sample variance of elapsed nanoseconds per operation across batches. Use the raw
+samples to investigate noise. These workloads do not measure memory use or adapter overhead.
+
+Run the same harness locally with the pinned Forge toolchain.
+
+```bash
+WINDRUST_BENCH_REPORT_DIR=/tmp/windrust-bench \
+  forge test --locked --no-store --profile bench -p windrust-bench --bench foundation
+```
+
+CI uploads the summary, sample timings, run log, CPU/OS/toolchain metadata and comparison as
+the `windrust-benchmark` artifact. The job summary compares medians to a recent successful
+`main` run when the fixture, CPU, operating system family, and toolchain metadata match.
+Otherwise it shows the measurements without a delta. These comparisons are advisory
+because hosted runner timings vary even with matching metadata. Repeat measurements before
+attributing a regression to a code change.
 
 ## Allocation strategy
 

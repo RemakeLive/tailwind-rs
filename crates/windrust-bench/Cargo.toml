@@ -1,6 +1,6 @@
 [package]
 name = "windrust-bench"
-description = "Deterministic benchmark harness for WindRust compiler and foundation work."
+description = "Repeatable benchmark workloads for the WindRust compiler and its Rust integrations."
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -12,6 +12,7 @@ readme.workspace = true
 [dependencies]
 windrust-compiler = { version = "0.1.0", path = "../windrust-compiler" }
 windrust-extractor = { version = "0.1.0", path = "../windrust-extractor" }
+windrust-merge = { version = "0.1.0", path = "../windrust-merge" }
 windrust-scanner = { version = "0.1.0", path = "../windrust-scanner" }
 windrust-span = { version = "0.1.0", path = "../windrust-span" }
 windrust-syntax = { version = "0.1.0", path = "../windrust-syntax" }
