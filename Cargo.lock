@@ -2132,10 +2132,15 @@ dependencies = [
  "serde",
  "serde_json",
  "windrust-compiler",
+ "windrust-config",
  "windrust-css-ir",
  "windrust-diagnostics",
  "windrust-scanner",
  "windrust-span",
+ "windrust-syntax",
+ "windrust-theme",
+ "windrust-utilities",
+ "windrust-variants",
 ]
 
 [[package]]

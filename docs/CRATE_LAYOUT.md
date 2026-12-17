@@ -127,6 +127,27 @@ WASM bindings for Deno/browser-compatible hosts when justified.
 Versioned plain-data request/response messages for external hosts. It may depend on the compiler
 facade, but MUST NOT expose internal AST or CSS IR implementation details.
 
+Version 2 accepts `{"type":"initialize","protocolVersion":2}` and the optional
+`configSource` (declarative JSON or CSS) and `pretty` fields. When present,
+`pretty` overrides the config's output mode. Unknown request fields are rejected.
+Existing response keys remain unchanged, including snake_case build counters and
+introspection payloads. The protocol bounds each JSON request and combined typed
+string payload to 16 MiB and permits up to 100,000 explicit candidates per source
+update. Stream transports SHOULD enforce the byte limit while framing messages.
+
+Version 3 is opt-in through `{"type":"initialize","protocolVersion":3}`. The initialization
+response echoes `protocolVersion: 3` and selects the v3 response schema until the next successful
+initialization. Request types and their keys are the same as in v2. Response discriminants remain
+`build`, `explained`, `validated`, and `capabilities`. Version 3 uses camelCase field names
+throughout those payloads (for example, `sourcesScanned`, `grammarVersion`, `browserTarget`, and
+`valueSchema.allowedValues`). Introspection enum values use camelCase, such as `valid` and
+`invalidSyntax`. Build diagnostic suggestions are objects with `replacement` and `reason`.
+Ranked suggestions in explanations and validations use `candidate`, `score`, and `reason`.
+
+Rust hosts use `ProtocolSession::handle_v3` and `windrust_protocol::v3::Response` for the typed v3
+schema. Existing Rust hosts can continue using `ProtocolSession::handle` with `PROTOCOL_VERSION`
+(v2). JSON hosts can use either version through `ProtocolSession::handle_json`.
+
 ### `windrust-swc`
 
 AST-assisted candidate extractor for JavaScript-family sources. It may depend on SWC crates and
