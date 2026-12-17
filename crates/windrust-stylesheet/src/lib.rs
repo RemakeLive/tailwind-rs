@@ -2319,16 +2319,12 @@ fn serialize_node(
                                     .is_some_and(|name| context.authored_keyframes.contains(name)))
                         })
                         .collect::<Vec<_>>();
-                    if varianted {
-                        rules.sort_by(|left, right| left.compare_variant_order(right));
-                        CssDocument::serialize_rules_in_order(
-                            rules,
-                            context.mode,
-                            context.scope.as_deref(),
-                        )
-                    } else {
-                        CssDocument::serialize_rules(rules, context.mode, context.scope.as_deref())
-                    }
+                    rules.sort_by(|left, right| left.compare_variant_order(right));
+                    CssDocument::serialize_rules_in_order(
+                        rules,
+                        context.mode,
+                        context.scope.as_deref(),
+                    )
                 };
                 let unvarianted_css = render_group(false);
                 if !unvarianted_css.is_empty() {
@@ -2839,6 +2835,20 @@ mod tests {
             output.css(),
             ".btn{padding:2rem;}.x{}.x:hover{padding:2rem;}.x:hover{padding:1rem;}.y{}.y:hover{padding:1rem;}.y:hover{padding:2rem;}"
         );
+    }
+
+    #[test]
+    fn apply_keeps_order_for_utilities_with_a_child_selector() {
+        for ((first, first_css), (second, second_css)) in [
+            (("red-500", "#ef4444"), ("blue-500", "#3b82f6")),
+            (("blue-500", "#3b82f6"), ("red-500", "#ef4444")),
+        ] {
+            let output = transform(&format!(".x{{@apply divide-{first} divide-{second};}}"));
+            assert!(output.diagnostics().is_empty(), "{:?}", output.diagnostics());
+            let first = output.css().find(first_css).expect(output.css());
+            let second = output.css().find(second_css).expect(output.css());
+            assert!(first < second, "{}", output.css());
+        }
     }
 
     #[test]

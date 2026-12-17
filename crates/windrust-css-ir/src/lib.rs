@@ -588,7 +588,12 @@ impl CssRule {
                 let prelude = prelude.to_ascii_lowercase();
                 if name.eq_ignore_ascii_case("supports") {
                     let mut input = cssparser::ParserInput::new(&prelude);
-                    supports_features(&mut cssparser::Parser::new(&mut input), 0, &mut features);
+                    supports_features(
+                        &mut cssparser::Parser::new(&mut input),
+                        0,
+                        true,
+                        &mut features,
+                    );
                 } else {
                     features.extend(scanned_value_features(&prelude));
                 }
@@ -1049,6 +1054,7 @@ fn declaration_features(property: &str, value: &str) -> Vec<CssFeature> {
 fn supports_features(
     parser: &mut cssparser::Parser<'_, '_>,
     depth: usize,
+    positive: bool,
     features: &mut Vec<CssFeature>,
 ) {
     use cssparser::Token;
@@ -1058,12 +1064,10 @@ fn supports_features(
         while parser.next().is_ok() {}
         return;
     }
+    // A fallback test under `not` is not itself a requirement. Nested `not` flips the
+    // polarity again, while the at-rule's declarations are always analyzed separately.
     let negated = parser.try_parse(|parser| parser.expect_ident_matching("not")).is_ok();
-    if negated {
-        // The condition tested by `not` is a fallback, independent of the rule body.
-        while parser.next().is_ok() {}
-        return;
-    }
+    let positive = positive != negated;
     let property = parser.try_parse(|parser| {
         let property = parser.expect_ident_cloned()?;
         parser.expect_colon()?;
@@ -1072,16 +1076,18 @@ fn supports_features(
     if let Ok(property) = property {
         let value_start = parser.position();
         while parser.next().is_ok() {}
-        features.extend(declaration_features(&property, parser.slice_from(value_start)));
+        if positive {
+            features.extend(declaration_features(&property, parser.slice_from(value_start)));
+        }
         return;
     }
     while let Ok(token) = parser.next() {
         if matches!(token, Token::ParenthesisBlock) {
             let _ = parser.parse_nested_block(|nested| {
-                supports_features(nested, depth + 1, features);
+                supports_features(nested, depth + 1, positive, features);
                 Ok::<_, cssparser::ParseError<'_, ()>>(())
             });
-        } else if matches!(token, Token::Function(_)) {
+        } else if positive && matches!(token, Token::Function(_)) {
             let _ = parser.parse_nested_block(|nested| {
                 let start = nested.position();
                 while nested.next().is_ok() {}
@@ -1544,6 +1550,17 @@ mod tests {
             OrderKey::new(0, 0, 0, 0),
             "supports",
             "(not (width: 1cqw)) and (height: 100dvh)",
+            Vec::new(),
+        );
+        assert_eq!(rule.required_features(), vec![CssFeature::ViewportUnitVariants]);
+    }
+
+    #[test]
+    fn supports_double_negation_counts_as_a_positive_condition() {
+        let rule = CssRule::at_rule(
+            OrderKey::default(),
+            "supports",
+            "not (not (height: 100dvh))",
             Vec::new(),
         );
         assert_eq!(rule.required_features(), vec![CssFeature::ViewportUnitVariants]);

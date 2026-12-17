@@ -334,6 +334,7 @@ pub fn parse_json(input: &str) -> Result<ConfigFile, ConfigError> {
         .map(|definition| match definition {
             RawUtilityDefinition::Composite { declarations, .. }
             | RawUtilityDefinition::Match { declarations, .. } => 1 + declarations.len(),
+            RawUtilityDefinition::Static { .. } => 2,
             _ => 1,
         })
         .sum::<usize>();
