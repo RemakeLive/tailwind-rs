@@ -1,7 +1,7 @@
 # Migrate from v0.1.0 to WindRust
 
 Use this guide when moving from the [v0.1.0 release](https://github.com/RemakeLive/windrust/releases/tag/v0.1.0)
-to the current WindRust checkout. The v0.1.0 tag and its tarballs keep their original names,
+to WindRust v0.2.0. The v0.1.0 tag and its tarballs keep their original names,
 including the `@utilitycss/*` package scope. Use that release's instructions when installing its
 tarballs.
 
@@ -44,6 +44,17 @@ native binding and TypeScript packages together. The [Vite guide](./VITE.md) and
 - The language server checks for `windrust.json` first and falls back to `utilitycss.json`.
 - The native preset accepts `utilitycss` as an alias. Compiler metadata reports its canonical
   name, `windrust`.
-- Candidate grammar and transport protocol versions stay the same. The existing
+- The existing
   `utilitycss-reset` CSS layer name and capability schema identifier remain stable for consumers
   that reference generated CSS or parse capability data.
+
+## Rust and protocol changes in v0.2.0
+
+- Match `ValueAst::Fraction` with `..` or include the new `raw` field. Handle
+  `ParseErrorKind::TooManyVariants` when matching parser errors exhaustively.
+- When constructing `Initialize` in Rust, pass an optional `pretty` and a
+  `config_source`. Set both to `None` to use the defaults. JSON clients can omit them.
+- The default protocol response is v2. Request `protocolVersion: 3` for typed camelCase
+  responses. Remove unknown request fields and use `custom:<name>` for custom profiles.
+- Keep variant chains and CSS block nesting within 32 levels. The CLI limits individual
+  source files and stylesheets to 64 MiB. Protocol messages are limited to 16 MiB.

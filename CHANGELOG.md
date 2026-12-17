@@ -5,7 +5,13 @@ versions MAY contain breaking API or grammar changes until 1.0.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-17
+
 ### Added
+
+- Ship the WebAssembly binary and web bindings with the WASM adapter.
+- Offer a typed camelCase protocol v3 alongside the default v2 wire format.
+- Support an optional CLI project root for stylesheet dependencies.
 
 - Scope generated selectors and authored rules to a host selector while preserving keyframe offsets.
 - Compose custom classes with `@apply`, including variant-prefixed recipes and
@@ -13,6 +19,11 @@ versions MAY contain breaking API or grammar changes until 1.0.
 - Preview CSS for class lists and supported JavaScript helper calls.
 
 ### Fixed
+
+- Preserve stacked variant ordering, scoped keyframes and arbitrary value boundaries.
+- Respect helper shadowing and static framework bindings during class extraction.
+- Keep the last valid CLI output across failed builds and recover from edited dependencies.
+- Refresh incremental Bun dependencies, batch Vite diagnostics and serialize LSP publication.
 
 - Treat a leading UTF-8 byte order mark as trivia while preserving stylesheet byte offsets.
 - Resolve static Vue class bindings declared in `<script setup>` and include template utilities in Vite production builds.
@@ -26,12 +37,16 @@ versions MAY contain breaking API or grammar changes until 1.0.
 
 ### Changed
 
+- Limit nested CSS blocks and variant chains to 32 levels. Limit individual CLI inputs to
+  64 MiB and protocol messages to 16 MiB.
+- Validate theme namespaces, compatibility labels and protocol fields.
+
 - Build and verify Rust artifacts with pinned Forge tooling in CI. Assemble native package
   tarballs before release validation.
 
 - Adopted WindRust as the project name, with the `windrust` CLI and `@windrust/*` packages. See
   the [migration guide](docs/MIGRATION_WINDRUST.md) for the commands and imports to update.
-- Bumped the transport protocol to version 2 for structured diagnostic severity and help fields.
+- Use transport protocol version 2 by default for structured diagnostic severity and help fields.
 
 ### Security
 

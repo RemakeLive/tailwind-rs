@@ -12,10 +12,10 @@ readme.workspace = true
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
-windrust-css-ir = { version = "0.1.0", path = "../windrust-css-ir" }
-windrust-utilities = { version = "0.1.0", path = "../windrust-utilities" }
-windrust-variants = { version = "0.1.0", path = "../windrust-variants" }
-windrust-theme = { version = "0.1.0", path = "../windrust-theme" }
+windrust-css-ir = { version = "0.2.0", path = "../windrust-css-ir" }
+windrust-utilities = { version = "0.2.0", path = "../windrust-utilities" }
+windrust-variants = { version = "0.2.0", path = "../windrust-variants" }
+windrust-theme = { version = "0.2.0", path = "../windrust-theme" }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["fs"] }

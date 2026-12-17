@@ -14,8 +14,8 @@ swc_common = "=26.0.0"
 swc_ecma_ast = "=29.0.0"
 swc_ecma_parser = { version = "=45.0.1", default-features = false, features = ["typescript"] }
 swc_ecma_visit = "=29.0.0"
-windrust-scanner = { version = "0.1.0", path = "../windrust-scanner" }
-windrust-span = { version = "0.1.0", path = "../windrust-span" }
+windrust-scanner = { version = "0.2.0", path = "../windrust-scanner" }
+windrust-span = { version = "0.2.0", path = "../windrust-span" }
 
 [dev-dependencies]
 proptest = "=1.11.0"
