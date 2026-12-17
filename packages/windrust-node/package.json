@@ -20,14 +20,17 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "lint": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test test/*.test.mjs",
+    "pretest": "npm run build",
+    "test": "node --test test/index.test.mjs",
+    "pretest:native": "npm run build",
+    "test:native": "node --test test/native.test.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "optionalDependencies": {
     "@windrust/napi": "0.1.0"
   },
   "devDependencies": {
-    "@types/node": "^24.0.0",
-    "typescript": "^5.9.0"
+    "@types/node": "24.13.3",
+    "typescript": "5.9.3"
   }
 }

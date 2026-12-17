@@ -1,7 +1,7 @@
 {
   "name": "@windrust/wasm",
   "version": "0.1.0",
-  "description": "Thin Deno/browser-compatible wrapper for the windrust WASM binding.",
+  "description": "WindRust compiler with bundled WebAssembly bindings for browser builds.",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/RemakeLive/windrust",
   "type": "module",
@@ -14,16 +14,20 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
-    }
+    },
+    "./module.wasm": "./dist/bindings/windrust_wasm_bg.wasm"
   },
   "files": ["dist"],
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "build:bindings": "wasm-bindgen ../../target/wasm32-unknown-unknown/release/windrust_wasm.wasm --target web --out-dir dist/bindings",
+    "prepack": "node check-artifacts.mjs",
     "lint": "tsc -p tsconfig.json --noEmit",
+    "pretest": "npm run build",
     "test": "node --test test/*.test.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "devDependencies": {
-    "typescript": "^5.9.0"
+    "typescript": "5.9.3"
   }
 }

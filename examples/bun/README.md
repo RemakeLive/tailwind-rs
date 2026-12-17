@@ -75,6 +75,10 @@ bun install --frozen-lockfile
 bun run setup
 ```
 
+The example resolves `@windrust/bun` and `@windrust/node` through the root
+workspace's package exports. Run setup again after editing either adapter to
+rebuild its JavaScript and declarations.
+
 Verify, build, or dev:
 
 ```bash

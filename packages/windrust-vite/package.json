@@ -20,6 +20,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "lint": "tsc -p tsconfig.json --noEmit",
+    "pretest": "node ../../scripts/run-workspace.mjs build @windrust/node @windrust/vite",
     "test": "node --test test/*.test.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
@@ -27,10 +28,10 @@
     "@windrust/node": "0.1.0"
   },
   "devDependencies": {
-    "@types/node": "^24.0.0",
-    "typescript": "^5.9.0"
+    "@types/node": "24.13.3",
+    "typescript": "5.9.3"
   },
   "peerDependencies": {
-    "vite": ">=5"
+    "vite": ">=5 <9"
   }
 }

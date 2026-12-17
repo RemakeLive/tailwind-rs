@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 
-import type { BrowserTarget } from "../../../../packages/windrust-node/src/index.ts";
+import type { BrowserTarget } from "@windrust/node";
 import { Button } from "../components/actions/Button.tsx";
 import { Badge } from "../components/data-display/Badge.tsx";
 import { Tabs } from "../components/ui/Tabs.tsx";

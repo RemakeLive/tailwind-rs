@@ -111,11 +111,20 @@ Avoid making Deno support dependent on Node globals.
 The WASM compiler (`WasmCompiler`) mirrors the N-API adapter surface: the constructor accepts an
 optional `pretty`/`configSource`/`browserTarget` triple, `updateSource` and `transformStylesheet`
 take an optional host-language `path`, and `extractCandidates` runs the same SWC/framework dispatch
-as native extraction. `build()` returns `{ css, diagnostics, stats }` with N-API-matching camel-case
-counters. Introspection payloads (`explain`, `validate`, `capabilities`) are JSON strings in both
-adapters; hosts `JSON.parse` one stable encoding. Hosts that already parse JavaScript-family or
-framework source SHOULD call `updateSourceWithCandidates` with exact source spans. Method names are
-camelCase (`updateSource`, `removeSource`) on both sides.
+as native extraction.
+
+The bundled Node-compatible WASM facade is available through
+`createBundledWasmCompilerAdapter`. Like the Node adapter, it accepts optional
+candidate spans in `updateSource(id, content, path, candidates)` and runs
+host-language extraction when candidates are omitted. `explain`, `validate`,
+and `capabilities` return typed objects that retain the compiler's existing
+introspection field names, such as `grammar_version`. `build()` returns
+`{ css, diagnostics, stats }` with camelCase counters.
+
+Use `createWasmCompilerAdapter(module, ...)` with a module you initialize.
+Existing raw factories return `WasmCompiler`, whose introspection methods
+return JSON strings and whose explicit candidate method is
+`updateSourceWithCandidates`.
 
 ## Vite
 
@@ -204,4 +213,5 @@ Adapters should avoid hidden process-global singleton compilers.
 
 The Node adapter's `dispose()` releases the native handle and blocks further use; every later call
 throws. N-API instances are otherwise garbage-collected, so the native binding exposes no explicit
-dispose entry point. WASM instances are released with the wasm-bindgen-generated `free()`.
+dispose entry point. The WASM facade also uses `dispose()`; raw wasm-bindgen instances use
+`free()`.

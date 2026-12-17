@@ -19,13 +19,11 @@ cargo test -p windrust-swc
 cargo test -p windrust-extractor
 cargo test -p windrust-compiler --test conformance
 cargo test -p windrust-lsp
-npm run build --workspace=@windrust/node
 npm test --workspace=@windrust/node
-npm run build --workspace=@windrust/bun
 npm test --workspace=@windrust/bun
 bun install --cwd examples/bun --frozen-lockfile
-npm --prefix examples/bun run typecheck
 npm --prefix examples/bun run setup
+npm --prefix examples/bun run typecheck
 npm --prefix examples/bun run verify
 ```
 
@@ -71,8 +69,7 @@ The native package must be built for each declared target before running the Nod
 
 ```bash
 npm run build:native
-npm run build --workspace=@windrust/node
-npm test --workspace=@windrust/node
+npm run test:native --workspace=@windrust/node
 ```
 
 The current-platform native smoke should also be followed by the Vite and packed Bun checks:
@@ -82,8 +79,9 @@ npm run smoke:vite
 npm run smoke:packed-bun
 ```
 
-The native test is skipped when no platform binary is installed, but the native CI matrix MUST run
-it on Linux, Windows, and macOS. A skipped test is not release evidence.
+The workspace `npm test` runs mocked adapter tests and requires Bun 1.4 or later.
+The explicit `test:native` command fails if the platform binary cannot be loaded.
+The native CI matrix MUST run it on Linux, Windows, and macOS.
 
 ## Bun integration gate
 
@@ -93,8 +91,8 @@ The Bun gate uses Bun's plugin lifecycle, not a CLI watcher:
 npm run build --workspace=@windrust/bun
 npm test --workspace=@windrust/bun
 bun install --cwd examples/bun --frozen-lockfile
-npm --prefix examples/bun run typecheck
 npm --prefix examples/bun run setup
+npm --prefix examples/bun run typecheck
 npm --prefix examples/bun run verify
 npm --prefix examples/bun run build
 ```

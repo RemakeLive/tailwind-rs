@@ -60,11 +60,32 @@ updates the optional dependencies in the root package and validates the package
 layout. CI uploads the prepared npm tarballs and their SHA-256 checksums.
 Publish the verified packages from the same immutable GitHub tag.
 
+The checkout leaves the platform dependencies for the release preparation step
+so `npm ci` can run before the platform packages exist on npm. A local
+`npm pack --workspace=@windrust/napi` requires a bundled native build. The
+assembled release pack MUST declare all four exact optional dependency versions
+and pass validation with a nonempty native binary in each platform tarball.
+
+The WASM package MUST include the binary and web bindings verified by the WASM
+CI job. The packaging job downloads those bindings alongside the native
+artifacts. To build the equivalent package locally, install the
+`wasm32-unknown-unknown` Rust target and the version of `wasm-bindgen` pinned by
+CI, then run:
+
+```sh
+CARGO_PROFILE_RELEASE_PANIC=abort forge build --locked --no-store -p windrust-wasm --release --target wasm32-unknown-unknown
+npm run build --workspace=@windrust/wasm
+npm run build:bindings --workspace=@windrust/wasm
+npm run smoke:packed-wasm
+```
+
 Before publishing, run `cargo package --allow-dirty --workspace`,
-`npm run validate:packages`, `npm run smoke:packed-node`, and `npm run smoke:packed-bun` in a clean
-checkout that contains a native artifact. The smoke tests MUST install packed tarballs in separate
-temporary projects and compile CSS without workspace symlinks. `@windrust/bun` MUST be packed and
-installed together with `@windrust/node`, `@windrust/napi`, and the current platform package.
+`npm run validate:packages`, `npm run smoke:packed-node`,
+`npm run smoke:packed-bun`, and `npm run smoke:packed-wasm` in a clean
+checkout containing the built native and WASM artifacts. The smoke tests MUST
+install packed tarballs in separate temporary projects and compile CSS without
+workspace symlinks. `@windrust/bun` MUST be packed and installed together with
+`@windrust/node`, `@windrust/napi`, and the current platform package.
 
 ## Local release sequence
 
@@ -80,6 +101,7 @@ npm run validate:packages
     ↓
 npm run smoke:packed-node
 npm run smoke:packed-bun
+npm run smoke:packed-wasm
     ↓
 verify current-platform native artifact
     ↓

@@ -12,7 +12,7 @@
       "MANIFEST.json"
     ]
   },
-  "file_count": 286,
+  "file_count": 290,
   "files": [
     ".cargo/config.toml",
     ".gitattributes",
@@ -29,7 +29,6 @@
     "LICENSE-MIT",
     "LLMS.md",
     "README.md",
-    "bun.lock",
     "crates/windrust-bench/Cargo.toml",
     "crates/windrust-bench/benches/foundation.rs",
     "crates/windrust-cli/Cargo.toml",
@@ -282,9 +281,14 @@
     "packages/windrust-vite/src/index.ts",
     "packages/windrust-vite/test/index.test.mjs",
     "packages/windrust-vite/tsconfig.json",
+    "packages/windrust-wasm/README.md",
+    "packages/windrust-wasm/check-artifacts.mjs",
     "packages/windrust-wasm/package.json",
+    "packages/windrust-wasm/src/bindings/windrust_wasm.d.ts",
     "packages/windrust-wasm/src/index.ts",
     "packages/windrust-wasm/test/index.test.mjs",
+    "packages/windrust-wasm/test/packed-runtime.mjs",
+    "packages/windrust-wasm/test/packed-types.mts",
     "packages/windrust-wasm/tsconfig.json",
     "rustfmt.toml",
     "scripts/exec.test.mjs",

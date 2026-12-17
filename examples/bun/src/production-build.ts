@@ -1,6 +1,6 @@
 import { rm } from "node:fs/promises";
 import { resolve } from "node:path";
-import { windrust } from "../../../packages/windrust-bun/src/index.ts";
+import { windrust } from "@windrust/bun";
 
 const projectRoot = resolve(import.meta.dir, "..");
 const outputDirectory = resolve(projectRoot, "dist");

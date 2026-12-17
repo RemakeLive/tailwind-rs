@@ -1,5 +1,4 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { nodeExecutable, spawnEnv } from "./lib/exec.mjs";
@@ -120,29 +119,19 @@ function runWasmGate() {
     skip("WASM runtime smoke", "wasm32-unknown-unknown target is not installed");
     return;
   }
-  if (!run("WASM Rust build", "cargo", ["build", "-p", "windrust-wasm", "--release", "--target", "wasm32-unknown-unknown"])) {
+  if (!run("WASM Rust build", "cargo", ["build", "--locked", "-p", "windrust-wasm", "--release", "--target", "wasm32-unknown-unknown"], {
+    env: { ...process.env, CARGO_PROFILE_RELEASE_PANIC: "abort" }
+  })) {
     return;
   }
   if (!commandAvailable("wasm-bindgen", ["--version"])) {
     skip("WASM binding generation and runtime", "wasm-bindgen CLI is not installed");
     return;
   }
-  const outputDirectory = join(repositoryRoot, "target", "release-check-wasm-bindgen");
-  rmSync(outputDirectory, { recursive: true, force: true });
-  mkdirSync(outputDirectory, { recursive: true });
-  if (!run("WASM binding generation", "wasm-bindgen", [
-    join(repositoryRoot, "target", "wasm32-unknown-unknown", "release", "windrust_wasm.wasm"),
-    "--target",
-    "nodejs",
-    "--out-dir",
-    outputDirectory
-  ])) {
+  if (!runReleaseNpm("WASM binding generation", ["run", "build:bindings", "--workspace=@windrust/wasm"])) {
     return;
   }
-  run("WASM runtime smoke", process.execPath, [join(repositoryRoot, "scripts", "wasm-runtime-smoke.mjs")], {
-    cwd: repositoryRoot,
-    env: { ...process.env, WINDRUST_WASM_BINDINGS: outputDirectory }
-  });
+  runReleaseNpm("Packed WASM runtime smoke", ["run", "smoke:packed-wasm"]);
 }
 
 console.log(`windrust local release check${strict ? " (strict: required skips fail)" : ""}`);
@@ -185,10 +174,12 @@ run("Rust 1.88 tests", "cargo", ["+1.88", "test", "--workspace", "--all-features
 runJsTask("JavaScript lint", "lint");
 runJsTask("JavaScript typecheck", "typecheck");
 runJsTask("JavaScript build", "build");
-runJsTask("JavaScript tests", "test");
-runWorkspaceScript("Node @apply smoke", "test", "@windrust/node");
+runJsTask("JavaScript tests", "test", {
+  when: () => commandAvailable("bun", ["--version"]),
+  skipReason: "Bun is required for the workspace test suite"
+});
 runReleaseNpm("JavaScript dependency audit", ["audit", "--audit-level=high"]);
-runReleaseNpm("Package-content validation", ["run", "validate:packages"]);
+runReleaseNpm("JavaScript package-content validation", ["run", "validate:packages", "--", "--without-wasm", "--without-native-platforms"]);
 
 const currentPlatform = currentPlatformLabel();
 let currentPlatformEvidence = false;
@@ -197,7 +188,7 @@ if (currentPlatform) {
   if (nativeBuild) {
     const nodeBuild = runWorkspaceScript("Current-platform Node adapter build", "build", "@windrust/node");
     runWorkspaceScript("Current-platform Bun adapter build", "build", "@windrust/bun");
-    const nodeSmoke = runWorkspaceScript("Current-platform native Node smoke", "test", "@windrust/node");
+    const nodeSmoke = runWorkspaceScript("Current-platform native Node smoke", "test:native", "@windrust/node");
     currentPlatformEvidence = nodeBuild && nodeSmoke;
     runReleaseNpm("Vite production smoke", ["run", "smoke:vite"]);
     runReleaseNpm("Packed Node clean-project smoke", ["run", "smoke:packed-node"]);

@@ -20,6 +20,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "lint": "tsc -p tsconfig.json --noEmit",
+    "pretest": "node ../../scripts/run-workspace.mjs build @windrust/node @windrust/bun",
     "test": "bun test ./test",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
@@ -27,8 +28,8 @@
     "@windrust/node": "0.1.0"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.0",
-    "@types/node": "^24.0.0",
-    "typescript": "^5.9.0"
+    "@types/bun": "1.4.0",
+    "@types/node": "24.13.3",
+    "typescript": "5.9.3"
   }
 }

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { windrust } from "../../../packages/windrust-bun/src/index.ts";
+import { windrust } from "@windrust/bun";
 
 const config = readFileSync(resolve(import.meta.dir, "..", "windrust.config.css"), "utf8");
 

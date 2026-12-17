@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createWasmCompiler } from "../dist/index.js";
+import { createWasmCompiler, createWasmCompilerAdapter } from "../dist/index.js";
 
 test("forwards the WASM compiler surface", () => {
   const stats = {
@@ -60,7 +60,12 @@ test("forwards the WASM compiler surface", () => {
       };
     }
     transformStylesheet() {
-      return { css: ".button{display:flex;}", diagnostics: [] };
+      return {
+        css: ".button{display:flex;}",
+        diagnostics: [],
+        plugins: ["./plugin.json"],
+        sources: [{ kind: "path", value: "./src" }]
+      };
     }
     free() {}
   }
@@ -96,7 +101,70 @@ test("forwards the WASM compiler surface", () => {
   assert.equal(result.stats.sourcesScanned, 1);
   assert.deepEqual(
     compiler.transformStylesheet("styles.css", ".button { @apply flex; }"),
-    { css: ".button{display:flex;}", diagnostics: [] }
+    {
+      css: ".button{display:flex;}",
+      diagnostics: [],
+      plugins: ["./plugin.json"],
+      sources: [{ kind: "path", value: "./src" }]
+    }
   );
   compiler.free();
+});
+
+test("the Node-compatible facade uses explicit or extracted candidates and decodes introspection", () => {
+  const calls = [];
+  const selected = [{ raw: "flex", start: 0, end: 4, extractionMode: "ast" }];
+  class FakeCompiler {
+    extractCandidates(...args) {
+      calls.push(["extractCandidates", ...args]);
+      return selected;
+    }
+    updateSourceWithCandidates(...args) {
+      calls.push(["updateSourceWithCandidates", ...args]);
+    }
+    explain(candidate) {
+      return JSON.stringify({ candidate, status: "Valid", grammar_version: 2 });
+    }
+    validate(candidate) {
+      return JSON.stringify({ candidate, status: "Unresolved", valid: false });
+    }
+    capabilities() {
+      return JSON.stringify({ schema_version: 1, browser_target: "modern" });
+    }
+    free() {
+      calls.push(["free"]);
+    }
+  }
+
+  const compiler = createWasmCompilerAdapter({ WasmCompiler: FakeCompiler });
+  compiler.updateSource("app", "flex", "app.tsx", selected);
+  compiler.updateSource("empty", "flex", "empty.tsx", []);
+  compiler.updateSource("auto", "flex", "auto.html");
+
+  assert.deepEqual(calls, [
+    ["updateSourceWithCandidates", "app", "flex", "app.tsx", selected],
+    ["updateSourceWithCandidates", "empty", "flex", "empty.tsx", []],
+    ["extractCandidates", "flex", "auto.html"],
+    ["updateSourceWithCandidates", "auto", "flex", "auto.html", selected]
+  ]);
+  assert.deepEqual(compiler.explain("flex"), { candidate: "flex", status: "Valid", grammar_version: 2 });
+  assert.deepEqual(compiler.validate("flx"), { candidate: "flx", status: "Unresolved", valid: false });
+  assert.deepEqual(compiler.capabilities(), { schema_version: 1, browser_target: "modern" });
+
+  compiler.dispose();
+  compiler.dispose();
+  assert.deepEqual(calls.at(-1), ["free"]);
+  assert.equal(calls.filter(([method]) => method === "free").length, 1);
+  assert.throws(() => compiler.build(), /has been disposed/);
+});
+
+test("the Node-compatible facade rejects non-object introspection results", () => {
+  class FakeCompiler {
+    explain() {
+      return "[]";
+    }
+  }
+  const compiler = createWasmCompilerAdapter({ WasmCompiler: FakeCompiler });
+
+  assert.throws(() => compiler.explain("flex"), /invalid introspection result/);
 });

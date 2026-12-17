@@ -73,6 +73,9 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.0
       - name: Install dependencies
         run: npm ci
       - name: Audit JavaScript dependencies
@@ -86,7 +89,7 @@ jobs:
       - name: Test JavaScript adapters
         run: npm test
       - name: Validate package contents
-        run: npm run validate:packages
+        run: npm run validate:packages -- --without-wasm --without-native-platforms
 
   bun:
     name: Bun bundler and fullstack integration
@@ -148,11 +151,15 @@ jobs:
         with:
           tool: wasm-bindgen
       - name: Generate JavaScript WASM bindings
-        run: |
-          wasm-bindgen target/wasm32-unknown-unknown/release/windrust_wasm.wasm \
-            --target nodejs --out-dir target/wasm-bindgen
-      - name: Run WASM runtime smoke test
-        run: node scripts/wasm-runtime-smoke.mjs
+        run: npm run build:bindings --workspace=@windrust/wasm
+      - name: Run packed WASM runtime smoke test
+        run: npm run smoke:packed-wasm
+      - name: Upload verified WASM bindings for packaging
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windrust-wasm-bindings
+          path: packages/windrust-wasm/dist/bindings
+          if-no-files-found: error
 
   native-smoke:
     name: Native ${{ matrix.name }} smoke
@@ -204,7 +211,7 @@ jobs:
       - name: Build Vite adapter
         run: npm run build --workspace=@windrust/vite
       - name: Run native adapter smoke tests
-        run: npm test --workspace=@windrust/node
+        run: npm run test:native --workspace=@windrust/node
       - name: Verify packed native artifacts
         run: npm run smoke:packed-node
       - name: Verify Vite production build
@@ -217,8 +224,8 @@ jobs:
           if-no-files-found: error
 
   native-package:
-    name: Assemble N-API release packages
-    needs: native-smoke
+    name: Assemble npm release packages
+    needs: [native-smoke, wasm]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -238,6 +245,11 @@ jobs:
           merge-multiple: true
       - name: Build JavaScript adapters
         run: npm run build
+      - name: Download verified WASM bindings
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windrust-wasm-bindings
+          path: packages/windrust-wasm/dist/bindings
       - name: Copy native binaries into platform packages
         run: npm exec --offline -- napi artifacts --cwd packages/windrust-napi --output-dir .
       - name: Assemble platform packages

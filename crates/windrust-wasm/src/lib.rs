@@ -13,6 +13,7 @@ use wasm_bindgen::prelude::*;
 use windrust_compiler::{CandidateInput, Compiler, CompilerConfig, SourceInput};
 use windrust_config::{parse_css, parse_json, ConfigFile};
 use windrust_css_ir::{BrowserTarget, CssSerializationMode};
+use windrust_diagnostics::{Diagnostic, Severity};
 use windrust_extractor::{extract_for_framework, Framework};
 use windrust_scanner::ExtractionMode;
 use windrust_span::{validate_source_len, SourceId, Span};
@@ -31,7 +32,7 @@ pub struct WasmCompiler {
 
 #[derive(Serialize)]
 struct WasmDiagnostic {
-    severity: String,
+    severity: &'static str,
     code: String,
     message: String,
     source: Option<String>,
@@ -77,9 +78,14 @@ struct WasmBuildResult {
     stats: WasmBuildStats,
 }
 
-fn wasm_diagnostic(diagnostic: &windrust_diagnostics::Diagnostic) -> WasmDiagnostic {
+fn wasm_diagnostic(diagnostic: &Diagnostic) -> WasmDiagnostic {
     WasmDiagnostic {
-        severity: format!("{:?}", diagnostic.severity()).to_ascii_lowercase(),
+        severity: match diagnostic.severity() {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Note => "note",
+            Severity::Help => "help",
+        },
         code: diagnostic.code().to_string(),
         message: diagnostic.message().to_owned(),
         source: diagnostic.source().map(ToString::to_string),
@@ -147,7 +153,7 @@ impl WasmCompiler {
     ) -> Result<Self, JsValue> {
         build_compiler(pretty, config_source.as_deref(), browser_target.as_deref())
             .map(|(inner, theme, utilities)| Self { inner, theme, utilities })
-            .map_err(|error| JsValue::from_str(&error))
+            .map_err(js_error)
     }
 
     /// Inserts or replaces one source unit.
@@ -168,7 +174,7 @@ impl WasmCompiler {
             Some(path) => SourceInput::new(source_id, content).with_path(path),
             None => SourceInput::new(source_id, content),
         };
-        self.inner.update_source(source).map_err(|error| JsValue::from_str(&error.to_string()))
+        self.inner.update_source(source).map_err(js_error)
     }
 
     /// Inserts or replaces one source unit using host-selected candidate spans.
@@ -184,7 +190,7 @@ impl WasmCompiler {
         candidates: JsValue,
     ) -> Result<(), JsValue> {
         let inputs = serde_wasm_bindgen::from_value::<Vec<WasmCandidateInput>>(candidates)
-            .map_err(|error| JsValue::from_str(&format!("invalid candidate list: {error}")))?
+            .map_err(|error| js_error(format_args!("invalid candidate list: {error}")))?
             .into_iter()
             .map(|candidate| {
                 let span = Span::new(candidate.start, candidate.end)
@@ -198,16 +204,14 @@ impl WasmCompiler {
                 }
             })
             .collect::<Result<Vec<_>, String>>()
-            .map_err(|error| JsValue::from_str(&error))?;
+            .map_err(js_error)?;
 
         let source_id = SourceId::new(id);
         let source = match path {
             Some(path) => SourceInput::new(source_id, content).with_path(path),
             None => SourceInput::new(source_id, content),
         };
-        self.inner
-            .update_source_with_candidates(source, inputs)
-            .map_err(|error| JsValue::from_str(&error.to_string()))
+        self.inner.update_source_with_candidates(source, inputs).map_err(js_error)
     }
 
     /// Extracts static class candidates using SWC or the selected framework adapter.
@@ -220,16 +224,15 @@ impl WasmCompiler {
         content: String,
         path: Option<String>,
     ) -> Result<JsValue, JsValue> {
-        validate_source_len(content.len())
-            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        validate_source_len(content.len()).map_err(js_error)?;
         let candidates = match source_kind(path.as_deref()) {
             SourceKind::JavaScript(kind) => extract_swc(&content, kind)
-                .map_err(|error| JsValue::from_str(&error.to_string()))?
+                .map_err(js_error)?
                 .into_iter()
                 .map(|candidate| (candidate.raw(), candidate.span(), ExtractionMode::Ast))
                 .collect::<Vec<_>>(),
             SourceKind::Framework(framework) => extract_for_framework(&content, framework)
-                .map_err(|error| JsValue::from_str(&error.to_string()))?
+                .map_err(js_error)?
                 .into_iter()
                 .map(|candidate| (candidate.raw(), candidate.span(), ExtractionMode::Static))
                 .collect(),
@@ -243,7 +246,7 @@ impl WasmCompiler {
                 extraction_mode: Some(mode.as_str().to_owned()),
             })
             .collect::<Vec<_>>();
-        serde_wasm_bindgen::to_value(&out).map_err(|error| JsValue::from_str(&error.to_string()))
+        serde_wasm_bindgen::to_value(&out).map_err(js_error)
     }
 
     /// Removes one source unit and returns whether it existed.
@@ -255,14 +258,12 @@ impl WasmCompiler {
     /// Builds the current sources and returns CSS, structured diagnostics, and
     /// work counters, matching the N-API adapter result shape.
     pub fn build(&mut self) -> Result<JsValue, JsValue> {
-        serde_wasm_bindgen::to_value(&wasm_build_result(&self.inner.build()))
-            .map_err(|error| JsValue::from_str(&error.to_string()))
+        serde_wasm_bindgen::to_value(&wasm_build_result(&self.inner.build())).map_err(js_error)
     }
 
     /// Explains one candidate and returns the stable JSON introspection payload.
     pub fn explain(&self, candidate: String) -> Result<String, JsValue> {
-        serde_json::to_string(&self.inner.explain_candidate(&candidate))
-            .map_err(|error| JsValue::from_str(&error.to_string()))
+        serde_json::to_string(&self.inner.explain_candidate(&candidate)).map_err(js_error)
     }
 
     /// Validates one candidate and returns the stable JSON validation payload.
@@ -270,7 +271,7 @@ impl WasmCompiler {
         serde_json::to_string(
             &self.inner.validate(windrust_compiler::ExplainRequest::new(&candidate)),
         )
-        .map_err(|error| JsValue::from_str(&error.to_string()))
+        .map_err(js_error)
     }
 
     /// Returns the active machine-readable capability manifest as JSON.
@@ -316,8 +317,12 @@ impl WasmCompiler {
                 })
                 .collect(),
         })
-        .map_err(|error| JsValue::from_str(&error.to_string()))
+        .map_err(js_error)
     }
+}
+
+fn js_error(error: impl std::fmt::Display) -> JsValue {
+    JsError::new(&error.to_string()).into()
 }
 
 fn parse_config_source(source: &str) -> Result<ConfigFile, String> {
@@ -420,6 +425,19 @@ mod tests {
         assert_eq!(mapped.help.as_deref(), Some("fix it"));
         assert_eq!(mapped.explanation.as_deref(), Some("because reasons"));
         assert_eq!(mapped.suggestions, vec!["p-4".to_owned()]);
+    }
+
+    #[test]
+    fn diagnostic_severities_use_stable_wire_names() {
+        for (severity, expected) in [
+            (Severity::Error, "error"),
+            (Severity::Warning, "warning"),
+            (Severity::Note, "note"),
+            (Severity::Help, "help"),
+        ] {
+            let diagnostic = Diagnostic::new(severity, DiagnosticCode::new("test.code"), "details");
+            assert_eq!(wasm_diagnostic(&diagnostic).severity, expected);
+        }
     }
 
     #[test]
