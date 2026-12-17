@@ -147,7 +147,7 @@ pub fn extract_with_mode(
 /// Returns [`ExtractionError::SourceTooLarge`] when the source exceeds the representable size
 /// limit, so oversized inputs are never mistaken for sources without candidates.
 pub fn extract(source: &str) -> Result<Vec<ExtractedCandidate<'_>>, ExtractionError> {
-    extract_for_framework(source, Framework::Html)
+    extract_source(source, Framework::Html, true)
 }
 
 /// Extracts candidates using the static class forms of a supported framework template.
@@ -165,9 +165,17 @@ pub fn extract_for_framework(
     source: &str,
     framework: Framework,
 ) -> Result<Vec<ExtractedCandidate<'_>>, ExtractionError> {
+    extract_source(source, framework, false)
+}
+
+fn extract_source(
+    source: &str,
+    framework: Framework,
+    standalone_script: bool,
+) -> Result<Vec<ExtractedCandidate<'_>>, ExtractionError> {
     validate_source_len(source.len())
         .map_err(|_: SourceSizeError| ExtractionError::SourceTooLarge)?;
-    let template = template_regions(source, framework);
+    let template = template_regions(source, framework, standalone_script);
     let mut ranges = template.classes;
     for binding in &template.vue_bindings {
         ranges.extend(string_ranges(source.as_bytes(), binding.start, binding.end));
@@ -266,11 +274,15 @@ struct ScriptRegion {
     setup: bool,
 }
 
-fn template_regions(source: &str, framework: Framework) -> TemplateRegions {
+fn template_regions(
+    source: &str,
+    framework: Framework,
+    standalone_script: bool,
+) -> TemplateRegions {
     let bytes = source.as_bytes();
     let mut regions = TemplateRegions::default();
     let mut elements = Vec::<&[u8]>::new();
-    let mut cursor = 0;
+    let mut cursor = if framework == Framework::Astro { astro_template_start(source) } else { 0 };
     while cursor < bytes.len() {
         if bytes[cursor..].starts_with(b"<!--") {
             cursor = source[cursor + 4..].find("-->").map_or(bytes.len(), |end| cursor + 7 + end);
@@ -283,7 +295,8 @@ fn template_regions(source: &str, framework: Framework) -> TemplateRegions {
             }
             // Apostrophes between text characters belong to prose. Quotes in a standalone
             // script hide tag lookalikes. Inside markup, attributes handle their own quotes.
-            if matches!(bytes[cursor], b'\'' | b'"' | b'`')
+            if standalone_script
+                && matches!(bytes[cursor], b'\'' | b'"' | b'`')
                 && !(bytes[cursor] == b'\''
                     && cursor > 0
                     && bytes[cursor - 1].is_ascii_alphanumeric())
@@ -336,6 +349,22 @@ fn template_regions(source: &str, framework: Framework) -> TemplateRegions {
         }
     }
     regions
+}
+
+fn astro_template_start(source: &str) -> usize {
+    let mut lines = source.split_inclusive('\n');
+    let Some(opening) = lines.next() else { return 0 };
+    if opening.trim_start_matches('\u{feff}').trim() != "---" {
+        return 0;
+    }
+    let mut end = opening.len();
+    for line in lines {
+        end += line.len();
+        if line.trim() == "---" {
+            return end;
+        }
+    }
+    end
 }
 
 fn read_attributes(
@@ -674,6 +703,30 @@ mod tests {
         "#;
 
         assert_eq!(raws(source), vec!["p-12"]);
+    }
+
+    #[test]
+    fn static_markup_keeps_classes_after_top_level_prose_quotes() {
+        let source = r#"He said "hello <div class="p-4"></div>" and it's fine."#;
+        for framework in [Framework::Html, Framework::Vue, Framework::Svelte, Framework::Astro] {
+            let candidates =
+                extract_with_mode(source, ExtractionMode::Static, framework).expect("valid markup");
+            assert_eq!(candidates.iter().map(|item| item.raw()).collect::<Vec<_>>(), ["p-4"]);
+        }
+    }
+
+    #[test]
+    fn standalone_script_strings_do_not_contribute_tag_attributes() {
+        let source =
+            r#"const fake = '<div class="p-4"></div>'; const real = <div className="p-6" />;"#;
+        assert_eq!(raws(source), ["p-6"]);
+    }
+
+    #[test]
+    fn astro_frontmatter_strings_do_not_contribute_tag_attributes() {
+        let source = "---\nconst fake = '<div class=\"p-4\"></div>';\n---\nHe said \"hello <div class=\"p-6\"></div>";
+        let candidates = extract_for_framework(source, Framework::Astro).expect("valid Astro");
+        assert_eq!(candidates.iter().map(|item| item.raw()).collect::<Vec<_>>(), ["p-6"]);
     }
 
     #[test]
