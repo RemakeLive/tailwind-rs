@@ -23,7 +23,21 @@ fn shared_apply_fixtures_match_the_rust_semantic_layer() {
         .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
         .collect::<Vec<_>>();
     paths.sort();
-    assert!(!paths.is_empty(), "the shared apply fixture directory is empty");
+    let basenames = paths
+        .iter()
+        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        basenames,
+        [
+            "arbitrary.json",
+            "basic.json",
+            "diagnostics.json",
+            "important.json",
+            "ordering.json",
+            "variants.json"
+        ]
+    );
 
     for path in paths {
         let fixture: Fixture =
@@ -32,7 +46,7 @@ fn shared_apply_fixtures_match_the_rust_semantic_layer() {
         let mut compiler = Compiler::new(CompilerConfig::new());
         let output = transform_stylesheet(
             &mut compiler,
-            StylesheetInput::new(SourceId::new(path.to_string_lossy()), fixture.input),
+            StylesheetInput::new(SourceId::new(path.to_string_lossy()), fixture.input.clone()),
         );
         let diagnostics = output
             .diagnostics()
@@ -42,5 +56,13 @@ fn shared_apply_fixtures_match_the_rust_semantic_layer() {
 
         assert_eq!(output.css(), fixture.expected, "fixture {} CSS", path.display());
         assert_eq!(diagnostics, fixture.diagnostics, "fixture {} diagnostics", path.display());
+        if path.file_name().is_some_and(|name| name == "diagnostics.json") {
+            assert_eq!(output.diagnostics().len(), 1);
+            let diagnostic = &output.diagnostics()[0];
+            assert_eq!(diagnostic.source().unwrap().as_str(), path.to_string_lossy());
+            let span = diagnostic.span().expect("diagnostic span");
+            assert_eq!(&fixture.input[span.start() as usize..span.end() as usize], "unknown-thing");
+            assert_eq!(format!("{:?}", diagnostic.severity()), "Error");
+        }
     }
 }

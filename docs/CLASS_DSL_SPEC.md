@@ -10,7 +10,8 @@ Compatibility profiles MAY accept additional spellings, but native semantics MUS
 ## Candidate structure
 
 ```text
-candidate       = [important], variant_chain, utility, [important] ;
+candidate       = [important], candidate_body | candidate_body, [important] ;
+candidate_body  = variant_chain, utility ;
 variant_chain   = { variant, ":" } ;
 variant         = variant_name, ["-", value], [variant_modifier]
                 | "@", value, [variant_modifier]
@@ -33,6 +34,7 @@ negative        = "-" ;
 
 The canonical native important form is trailing `!`, for example `hover:bg-red-500!`. A leading
 `!` remains accepted for migration and is normalized by introspection to the trailing form.
+Only one important marker is permitted, at either end of the candidate.
 Separators are recognized only at top level. Escaped characters, quotes, parentheses, and nested
 brackets remain inside the current token.
 
@@ -87,6 +89,10 @@ underscores become CSS-token whitespace where appropriate:
 [url('/what_a_rush.png')] -> url('/what_a_rush.png')
 ['hello\_world']          -> 'hello_world'
 ```
+
+Escaped declaration delimiters `\;`, `\{`, and `\}` retain their backslashes during
+arbitrary-value decoding. An exclamation mark inside arbitrary content is value content, not
+an important marker.
 
 Arbitrary properties are a validated escape hatch:
 

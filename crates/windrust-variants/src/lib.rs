@@ -11,7 +11,7 @@ use windrust_diagnostics::{Diagnostic, DiagnosticCode};
 use windrust_span::{SourceId, Span};
 use windrust_syntax::selector_subject_end;
 use windrust_syntax::{decode_arbitrary, CandidateAst, ValueAst, VariantAst, VariantKind};
-use windrust_theme::{breakpoint_width_px, Theme};
+use windrust_theme::{breakpoint_width_px, split_length, Theme};
 
 /// Stable semantic identifier for a named variant.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -268,13 +268,13 @@ impl VariantRegistry {
             ("user-invalid", ":user-invalid", 160),
             ("details-content", "::details-content", 161),
         ] {
-            registry.register(name, VariantDefinition::pseudo(suffix, order));
+            registry.register_builtin(name, VariantDefinition::pseudo(suffix, order));
         }
-        registry.register(
+        registry.register_builtin(
             "dark",
             VariantDefinition::media("media", "(prefers-color-scheme: dark)", 300),
         );
-        registry.register("group-hover", VariantDefinition::ancestor(".group:hover ", 150));
+        registry.register_builtin("group-hover", VariantDefinition::ancestor(".group:hover ", 150));
         for (name, suffix, order) in [
             ("group-focus", ".group:focus ", 151),
             ("group-active", ".group:active ", 152),
@@ -282,9 +282,10 @@ impl VariantRegistry {
             ("group-disabled", ".group:disabled ", 154),
             ("group-checked", ".group:checked ", 155),
         ] {
-            registry.register(name, VariantDefinition::ancestor(suffix, order));
+            registry.register_builtin(name, VariantDefinition::ancestor(suffix, order));
         }
-        registry.register("peer-checked", VariantDefinition::ancestor(".peer:checked ~ ", 160));
+        registry
+            .register_builtin("peer-checked", VariantDefinition::ancestor(".peer:checked ~ ", 160));
         for (name, suffix, order) in [
             ("peer-hover", ".peer:hover ~ ", 161),
             ("peer-focus", ".peer:focus ~ ", 162),
@@ -293,7 +294,7 @@ impl VariantRegistry {
             ("peer-invalid", ".peer:invalid ~ ", 165),
             ("peer-valid", ".peer:valid ~ ", 166),
         ] {
-            registry.register(name, VariantDefinition::ancestor(suffix, order));
+            registry.register_builtin(name, VariantDefinition::ancestor(suffix, order));
         }
         for (name, at_name, prelude, order) in [
             ("motion-safe", "media", "(prefers-reduced-motion: no-preference)", 310),
@@ -306,17 +307,27 @@ impl VariantRegistry {
             ("forced-colors", "media", "(forced-colors: active)", 317),
             ("noscript", "media", "(scripting: none)", 318),
         ] {
-            registry.register(name, VariantDefinition::media(at_name, prelude, order));
+            registry.register_builtin(name, VariantDefinition::media(at_name, prelude, order));
         }
-        registry.register("rtl", VariantDefinition::selector("[dir=\"rtl\"] &", 320));
-        registry.register("ltr", VariantDefinition::selector("[dir=\"ltr\"] &", 321));
-        registry.register("inert", VariantDefinition::selector("&:is([inert], [inert] *)", 322));
-        registry.register(
+        registry.register_builtin("rtl", VariantDefinition::selector("[dir=\"rtl\"] &", 320));
+        registry.register_builtin("ltr", VariantDefinition::selector("[dir=\"ltr\"] &", 321));
+        registry.register_builtin(
+            "inert",
+            VariantDefinition::selector("&:is([inert], [inert] *)", 322),
+        );
+        registry.register_builtin(
             "supports-grid",
             VariantDefinition::at_rule("supports", "(display: grid)", 330),
         );
-        registry.register("starting", VariantDefinition::at_rule("starting-style", "", 331));
         registry
+            .register_builtin("starting", VariantDefinition::at_rule("starting-style", "", 331));
+        registry
+    }
+
+    fn register_builtin(&mut self, name: impl Into<String>, definition: VariantDefinition) {
+        let name = name.into();
+        assert!(!self.definitions.contains_key(&name), "duplicate built-in variant: {name}");
+        self.register(name, definition);
     }
 
     /// Registers or replaces a named variant.
@@ -1350,52 +1361,50 @@ fn breakpoint_rank_at(index: usize) -> u16 {
 /// name. Returns `None` when `name` is not a configured breakpoint.
 #[must_use]
 pub fn breakpoint_rank(name: &str, theme: &Theme) -> Option<u16> {
-    theme.ordered_breakpoints().position(|(key, _)| key == name).map(breakpoint_rank_at)
+    theme.breakpoint_index(name).map(breakpoint_rank_at)
 }
 
 fn inverse_breakpoint_rank(name: &str, theme: &Theme) -> Option<u16> {
-    let mut parseable =
-        theme.ordered_breakpoints().map_while(|(key, width)| width.map(|width| (key, width)));
-    parseable.position(|(key, _)| key == name)?;
-    Some(breakpoint_rank_at(parseable.count()))
+    let index = theme.breakpoint_index(name)?;
+    theme.resolved_breakpoint_count().checked_sub(index + 1).map(breakpoint_rank_at)
 }
 
 fn responsive_width_order(width: f32, is_max: bool, theme: &Theme) -> u16 {
-    let parseable = theme.ordered_breakpoints().map_while(|(_, width)| width);
-    let parseable: Vec<(usize, f32)> = if is_max {
-        let mut values = parseable.collect::<Vec<_>>();
-        values.reverse();
-        values.into_iter().enumerate().map(|(index, width)| (index, -width)).collect()
-    } else {
-        parseable.enumerate().collect()
+    let count = theme.resolved_breakpoint_count();
+    if count == 0 {
+        return 500;
+    }
+    let coordinate_at = |index| {
+        if is_max {
+            -theme.breakpoint_width_at(count - 1 - index).expect("resolved breakpoint")
+        } else {
+            theme.breakpoint_width_at(index).expect("resolved breakpoint")
+        }
     };
     let coordinate = if is_max { -width } else { width };
-    let Some(&(first_index, first_width)) = parseable.first() else {
-        return 500;
-    };
-    let &(last_index, last_width) = parseable.last().expect("parseable breakpoints are non-empty");
-    if coordinate < first_width {
-        return breakpoint_rank_at(first_index).saturating_sub(1);
+    if coordinate < coordinate_at(0) {
+        return breakpoint_rank_at(0).saturating_sub(1);
     }
-    if coordinate > last_width {
-        return breakpoint_rank_at(last_index).saturating_add(1);
+    if coordinate > coordinate_at(count - 1) {
+        return breakpoint_rank_at(count - 1).saturating_add(1);
     }
-    for (lower, upper) in parseable.iter().zip(parseable.iter().skip(1)) {
-        if coordinate == lower.1 {
-            return breakpoint_rank_at(lower.0);
-        }
-        if coordinate == upper.1 {
-            return breakpoint_rank_at(upper.0);
-        }
-        if coordinate > lower.1 && coordinate < upper.1 {
-            let lower_rank = breakpoint_rank_at(lower.0);
-            let ratio = (coordinate - lower.1) / (upper.1 - lower.1);
-            let offset = ((ratio * f32::from(BREAKPOINT_RANK_STEP)).round() as u16)
-                .clamp(1, BREAKPOINT_RANK_STEP - 1);
-            return lower_rank.saturating_add(offset);
+    let (mut left, mut right) = (0, count);
+    while left < right {
+        let middle = left + (right - left) / 2;
+        if coordinate_at(middle) < coordinate {
+            left = middle + 1;
+        } else {
+            right = middle;
         }
     }
-    breakpoint_rank_at(first_index)
+    if coordinate_at(left) == coordinate {
+        return breakpoint_rank_at(left);
+    }
+    let lower = left - 1;
+    let ratio = (coordinate - coordinate_at(lower)) / (coordinate_at(left) - coordinate_at(lower));
+    let offset = ((ratio * f32::from(BREAKPOINT_RANK_STEP)).round() as u16)
+        .clamp(1, BREAKPOINT_RANK_STEP - 1);
+    breakpoint_rank_at(lower).saturating_add(offset)
 }
 
 #[derive(Clone, Copy)]
@@ -1573,14 +1582,10 @@ fn container_width_key(
 }
 
 fn container_length_key(value: &str) -> (usize, u32) {
-    let trimmed = value.trim();
-    let split = trimmed
-        .char_indices()
-        .find(|(_, character)| !character.is_ascii_digit() && !matches!(character, '.' | '+' | '-'))
-        .map_or(trimmed.len(), |(index, _)| index);
-    let (number, unit) = trimmed.split_at(split);
-    let magnitude = number.parse::<f32>().ok().filter(|value| value.is_finite());
-    let unit_rank = match unit.trim().to_ascii_lowercase().as_str() {
+    let Some((magnitude, unit)) = split_length(value) else {
+        return (15, 1);
+    };
+    let unit_rank = match unit.to_ascii_lowercase().as_str() {
         "" | "px" => 0,
         "rem" => 1,
         "em" => 2,
@@ -1594,9 +1599,6 @@ fn container_length_key(value: &str) -> (usize, u32) {
         "cqmax" => 10,
         "%" => 11,
         _ => 15,
-    };
-    let Some(magnitude) = magnitude else {
-        return (15, 1);
     };
     (unit_rank, ordered_float_bits(magnitude) >> 4)
 }
@@ -1664,6 +1666,48 @@ mod tests {
             ".hover\\:bg-red-500",
             vec![CssDeclaration::new("color", "red")],
         )
+    }
+
+    #[test]
+    fn indexed_breakpoints_keep_rank_interpolation_and_equal_width_ties() {
+        let theme = windrust_theme::ThemeBuilder::empty()
+            .breakpoint("a", "100px")
+            .breakpoint("b", "1e2px")
+            .breakpoint("c", "200px")
+            .breakpoint("unresolved", "var(--width)")
+            .build();
+        assert_eq!(super::breakpoint_rank("a", &theme), Some(200));
+        assert_eq!(super::breakpoint_rank("b", &theme), Some(210));
+        assert_eq!(super::breakpoint_rank("unresolved", &theme), Some(230));
+        assert_eq!(super::inverse_breakpoint_rank("a", &theme), Some(220));
+        assert_eq!(super::inverse_breakpoint_rank("unresolved", &theme), None);
+        assert_eq!(super::responsive_width_order(100.0, false, &theme), 200);
+        assert_eq!(super::responsive_width_order(100.0, true, &theme), 210);
+        assert_eq!(super::responsive_width_order(150.0, false, &theme), 215);
+        assert_eq!(super::responsive_width_order(50.0, false, &theme), 199);
+        assert_eq!(super::responsive_width_order(250.0, false, &theme), 221);
+        assert_eq!(super::responsive_width_order(250.0, true, &theme), 199);
+        assert_eq!(super::responsive_width_order(50.0, true, &theme), 221);
+        let empty =
+            windrust_theme::ThemeBuilder::empty().breakpoint("unresolved", "var(--x)").build();
+        assert_eq!(super::responsive_width_order(100.0, false, &empty), 500);
+        assert_eq!(super::container_length_key("1e2em"), super::container_length_key("100em"));
+        assert_ne!(super::container_length_key("1em"), super::container_length_key("1rem"));
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate built-in variant")]
+    fn duplicate_builtin_variant_panics() {
+        let mut registry = VariantRegistry::new();
+        registry.register_builtin("hover", VariantDefinition::pseudo(":hover", 0));
+    }
+
+    #[test]
+    fn public_registration_can_replace_builtin_variant() {
+        let mut registry = VariantRegistry::new();
+        let replacement = VariantDefinition::pseudo(":focus", 1);
+        registry.register("hover", replacement.clone());
+        assert_eq!(registry.get("hover"), Some(&replacement));
     }
 
     #[test]

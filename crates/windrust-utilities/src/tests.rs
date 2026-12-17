@@ -34,6 +34,17 @@ fn negative_padding_is_rejected_while_negative_margin_remains_supported() {
 }
 
 #[test]
+fn scale_descriptor_matches_negative_resolution() {
+    let registry = UtilityRegistry::new();
+    assert_eq!(
+        registry.descriptor("scale").expect("scale descriptor").negative_policy,
+        super::NegativePolicy::Allowed
+    );
+    resolve(&parse("-scale-50").expect("valid candidate"), &Theme::default(), &registry)
+        .expect("negative scale resolves");
+}
+
+#[test]
 fn negative_spacing_rejects_keyword_values() {
     let theme = windrust_theme::Theme::default();
     let registry = super::UtilityRegistry::new();

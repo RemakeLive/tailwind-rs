@@ -82,6 +82,7 @@ impl<'source> CandidateToken<'source> {
 /// use [`scan_checked`]. This convenience function is lossy and returns no candidates for
 /// oversized input. Use [`scan_checked`] at host and compiler boundaries.
 #[must_use]
+#[deprecated(note = "use scan_checked to detect oversized input")]
 pub fn scan(source: &str) -> Vec<CandidateToken<'_>> {
     scan_checked(source).unwrap_or_default()
 }
@@ -192,7 +193,7 @@ fn is_candidate_continue(character: char) -> bool {
 mod tests {
     use proptest::prelude::*;
 
-    use super::{scan, scan_checked, ExtractionMode};
+    use super::{scan_checked, ExtractionMode};
 
     #[test]
     fn extraction_modes_have_stable_wire_names() {
@@ -202,7 +203,7 @@ mod tests {
     }
 
     fn contains(source: &str, expected: &str) -> bool {
-        scan(source).iter().any(|token| token.raw() == expected)
+        scan_checked(source).expect("source fits").iter().any(|token| token.raw() == expected)
     }
 
     #[test]
@@ -228,7 +229,7 @@ mod tests {
     #[test]
     fn preserves_unicode_and_arbitrary_value_whitespace() {
         let source = "class=\"text-élan w-[calc(100% - 2rem)]\"";
-        let tokens = scan(source);
+        let tokens = scan_checked(source).expect("source fits");
 
         assert!(contains(source, "text-élan"));
         assert!(contains(source, "w-[calc(100% - 2rem)]"));
@@ -249,7 +250,7 @@ mod tests {
             ["w-[foo(bar]baz)]", "[&:is([data-x])]:p-2", "grid-cols-[repeat(2,[col]_1fr)]"]
         {
             let source = format!("{candidate} p-4");
-            let tokens = scan(&source);
+            let tokens = scan_checked(&source).expect("source fits");
             assert_eq!(
                 tokens.iter().map(|token| token.raw()).collect::<Vec<_>>(),
                 [candidate, "p-4"]
@@ -259,7 +260,7 @@ mod tests {
 
     #[test]
     fn malformed_brackets_are_collected_without_panicking() {
-        let tokens = scan("class=\"w-[calc(100% - 2rem) p-4\"");
+        let tokens = scan_checked("class=\"w-[calc(100% - 2rem) p-4\"").expect("source fits");
 
         assert!(tokens.iter().any(|token| token.raw().starts_with("w-[")));
     }
@@ -281,7 +282,7 @@ mod tests {
     #[test]
     fn long_input_is_scanned_linearly() {
         let source = format!("class=\"{}\"", "p-4 ".repeat(10_000));
-        let tokens = scan(&source);
+        let tokens = scan_checked(&source).expect("source fits");
 
         assert_eq!(tokens.iter().filter(|token| token.raw() == "p-4").count(), 10_000);
     }

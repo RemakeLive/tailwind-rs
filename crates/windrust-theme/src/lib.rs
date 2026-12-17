@@ -14,6 +14,7 @@ pub struct Theme {
     spacing: BTreeMap<String, String>,
     breakpoints: BTreeMap<String, String>,
     ordered_breakpoints: Vec<(String, Option<u32>)>,
+    breakpoint_indices: BTreeMap<String, usize>,
     radii: BTreeMap<String, String>,
     widths: BTreeMap<String, String>,
     heights: BTreeMap<String, String>,
@@ -175,7 +176,25 @@ impl Theme {
     /// Returns the cached pixel width for a configured breakpoint, if resolvable.
     #[must_use]
     pub fn resolved_breakpoint_width(&self, name: &str) -> Option<f32> {
-        self.ordered_breakpoints().find(|(key, _)| *key == name).and_then(|(_, width)| width)
+        self.breakpoint_width_at(self.breakpoint_index(name)?)
+    }
+
+    /// Returns the position of a named breakpoint in ascending breakpoint order.
+    #[must_use]
+    pub fn breakpoint_index(&self, name: &str) -> Option<usize> {
+        self.breakpoint_indices.get(name).copied()
+    }
+
+    /// Returns the resolved pixel width at an ordered breakpoint position.
+    #[must_use]
+    pub fn breakpoint_width_at(&self, index: usize) -> Option<f32> {
+        self.ordered_breakpoints.get(index).and_then(|(_, width)| width.map(f32::from_bits))
+    }
+
+    /// Returns the number of breakpoints with resolvable pixel widths.
+    #[must_use]
+    pub fn resolved_breakpoint_count(&self) -> usize {
+        self.ordered_breakpoints.partition_point(|(_, width)| width.is_some())
     }
 
     fn namespaces(&self) -> impl Iterator<Item = (&str, &BTreeMap<String, String>)> {
@@ -216,29 +235,26 @@ impl Theme {
 
     /// Overlays explicitly authored tokens without rebuilding or cloning existing tokens.
     pub fn extend(&mut self, overlay: &Self) {
-        self.colors.extend(overlay.colors.clone());
-        self.spacing.extend(overlay.spacing.clone());
+        extend_tokens(&mut self.colors, &overlay.colors);
+        extend_tokens(&mut self.spacing, &overlay.spacing);
         if !overlay.breakpoints.is_empty() {
-            self.breakpoints.extend(overlay.breakpoints.clone());
+            extend_tokens(&mut self.breakpoints, &overlay.breakpoints);
             self.ordered_breakpoints = order_breakpoints(&self.breakpoints);
+            self.breakpoint_indices = breakpoint_indices(&self.ordered_breakpoints);
         }
-        self.radii.extend(overlay.radii.clone());
-        self.widths.extend(overlay.widths.clone());
-        self.heights.extend(overlay.heights.clone());
-        self.font_families.extend(overlay.font_families.clone());
-        self.font_sizes.extend(overlay.font_sizes.clone());
-        self.line_heights.extend(overlay.line_heights.clone());
-        self.letter_spacings.extend(overlay.letter_spacings.clone());
-        self.shadows.extend(overlay.shadows.clone());
-        self.durations.extend(overlay.durations.clone());
-        self.easings.extend(overlay.easings.clone());
-        self.z_indices.extend(overlay.z_indices.clone());
+        extend_tokens(&mut self.radii, &overlay.radii);
+        extend_tokens(&mut self.widths, &overlay.widths);
+        extend_tokens(&mut self.heights, &overlay.heights);
+        extend_tokens(&mut self.font_families, &overlay.font_families);
+        extend_tokens(&mut self.font_sizes, &overlay.font_sizes);
+        extend_tokens(&mut self.line_heights, &overlay.line_heights);
+        extend_tokens(&mut self.letter_spacings, &overlay.letter_spacings);
+        extend_tokens(&mut self.shadows, &overlay.shadows);
+        extend_tokens(&mut self.durations, &overlay.durations);
+        extend_tokens(&mut self.easings, &overlay.easings);
+        extend_tokens(&mut self.z_indices, &overlay.z_indices);
         for (namespace, values) in &overlay.custom {
-            if let Some(existing) = self.custom.get_mut(namespace) {
-                existing.extend(values.clone());
-            } else {
-                self.custom.insert(namespace.clone(), values.clone());
-            }
+            extend_tokens(self.custom.entry(namespace.clone()).or_default(), values);
         }
     }
 
@@ -710,10 +726,13 @@ impl ThemeBuilder {
     /// Builds an immutable theme.
     #[must_use]
     pub fn build(self) -> Theme {
+        let ordered_breakpoints = order_breakpoints(&self.breakpoints);
+        let breakpoint_indices = breakpoint_indices(&ordered_breakpoints);
         Theme {
             colors: self.colors,
             spacing: self.spacing,
-            ordered_breakpoints: order_breakpoints(&self.breakpoints),
+            ordered_breakpoints,
+            breakpoint_indices,
             breakpoints: self.breakpoints,
             radii: self.radii,
             widths: self.widths,
@@ -860,29 +879,7 @@ impl<'a> CalcParser<'a> {
             false
         };
         let start = self.position;
-        while self
-            .input
-            .get(self.position)
-            .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.')
-        {
-            self.position += 1;
-        }
-        if self.input.get(self.position) == Some(&b'e')
-            || self.input.get(self.position) == Some(&b'E')
-        {
-            let exponent = self.position;
-            self.position += 1;
-            if matches!(self.input.get(self.position), Some(b'+') | Some(b'-')) {
-                self.position += 1;
-            }
-            let digits = self.position;
-            while self.input.get(self.position).is_some_and(u8::is_ascii_digit) {
-                self.position += 1;
-            }
-            if self.position == digits {
-                self.position = exponent;
-            }
-        }
+        self.position = number_end(self.input, start);
         let number = std::str::from_utf8(&self.input[start..self.position]).ok()?;
         if number.is_empty() {
             return None;
@@ -930,19 +927,7 @@ pub fn breakpoint_width_px(value: &str) -> Option<f32> {
     if trimmed.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("calc(")) {
         return parse_calc_length(trimmed);
     }
-    let split = trimmed
-        .char_indices()
-        .find(|(_, character)| !character.is_ascii_digit() && !matches!(character, '.' | '+' | '-'))
-        .map_or(trimmed.len(), |(index, _)| index);
-    let (number, unit) = trimmed.split_at(split);
-    if number.is_empty() {
-        return None;
-    }
-    let magnitude: f32 = number.parse().ok()?;
-    if !magnitude.is_finite() {
-        return None;
-    }
-    let unit = unit.trim();
+    let (magnitude, unit) = split_length(trimmed)?;
     let scale = if unit.eq_ignore_ascii_case("px") || unit.is_empty() {
         1.0
     } else if unit.eq_ignore_ascii_case("rem") || unit.eq_ignore_ascii_case("em") {
@@ -952,6 +937,46 @@ pub fn breakpoint_width_px(value: &str) -> Option<f32> {
     };
     let width = magnitude * scale;
     width.is_finite().then_some(width)
+}
+
+fn number_end(input: &[u8], start: usize) -> usize {
+    let mut end = start;
+    while input.get(end).is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.') {
+        end += 1;
+    }
+    if matches!(input.get(end), Some(b'e' | b'E')) {
+        let exponent = end;
+        end += 1;
+        if matches!(input.get(end), Some(b'+' | b'-')) {
+            end += 1;
+        }
+        let digits = end;
+        while input.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        if end == digits {
+            end = exponent;
+        }
+    }
+    end
+}
+
+/// Splits a finite numeric magnitude and its trimmed CSS unit suffix.
+#[must_use]
+pub fn split_length(value: &str) -> Option<(f32, &str)> {
+    let value = value.trim();
+    let start = usize::from(matches!(value.as_bytes().first(), Some(b'+' | b'-')));
+    let end = number_end(value.as_bytes(), start);
+    let magnitude: f32 = value[..end].parse().ok()?;
+    magnitude.is_finite().then_some((magnitude, value[end..].trim()))
+}
+
+fn extend_tokens(dest: &mut BTreeMap<String, String>, source: &BTreeMap<String, String>) {
+    dest.extend(source.iter().map(|(key, value)| (key.clone(), value.clone())));
+}
+
+fn breakpoint_indices(ordered: &[(String, Option<u32>)]) -> BTreeMap<String, usize> {
+    ordered.iter().enumerate().map(|(index, (name, _))| (name.clone(), index)).collect()
 }
 
 fn order_breakpoints(values: &BTreeMap<String, String>) -> Vec<(String, Option<u32>)> {
@@ -985,6 +1010,36 @@ fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn breakpoint_index_tracks_replacements_and_unresolved_values() {
+        let mut theme = super::ThemeBuilder::empty()
+            .breakpoint("a", "2em")
+            .breakpoint("b", "32px")
+            .breakpoint("unresolved", "var(--width)")
+            .build();
+        assert_eq!(theme.resolved_breakpoint_count(), 2);
+        assert_eq!(theme.breakpoint_index("a"), Some(0));
+        assert_eq!(theme.breakpoint_index("b"), Some(1));
+        assert_eq!(theme.breakpoint_width_at(1), Some(32.0));
+        assert_eq!(theme.resolved_breakpoint_width("unresolved"), None);
+        theme.extend(&super::ThemeBuilder::empty().breakpoint("a", "4em").build());
+        assert_eq!(theme.breakpoint_index("b"), Some(0));
+        assert_eq!(theme.breakpoint_index("a"), Some(1));
+        assert_eq!(theme.resolved_breakpoint_width("a"), Some(64.0));
+        assert_eq!(theme.breakpoint_index("unresolved"), Some(2));
+    }
+
+    #[test]
+    fn lengths_support_exponents_and_em_units() {
+        for (value, expected) in
+            [("1e2px", 100.0), ("+1.5e+1px", 15.0), ("2em", 32.0), ("1e-1rem", 1.6)]
+        {
+            assert_eq!(super::breakpoint_width_px(value), Some(expected), "{value}");
+        }
+        assert_eq!(super::breakpoint_width_px("calc(1e2px + 2em)"), Some(132.0));
+        assert_eq!(super::split_length(" 2em "), Some((2.0, "em")));
+        assert_eq!(super::split_length("1e999px"), None);
+    }
     use super::Theme;
 
     #[test]

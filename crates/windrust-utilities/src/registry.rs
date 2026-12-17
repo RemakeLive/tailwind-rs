@@ -975,8 +975,10 @@ impl UtilityRegistry {
             ("pb", SpacingEdge::Bottom),
             ("pl", SpacingEdge::Left),
         ] {
-            registry
-                .register(family, UtilityDefinition::Spacing { margin: false, edge, order: 20 });
+            registry.register_builtin(
+                family,
+                UtilityDefinition::Spacing { margin: false, edge, order: 20 },
+            );
         }
         for (family, edge) in [
             ("m", SpacingEdge::All),
@@ -1012,14 +1014,18 @@ impl UtilityRegistry {
             registry.register_builtin(family, UtilityDefinition::Size { dimension, order: 30 });
         }
 
-        registry
-            .register("bg", UtilityDefinition::Color { kind: ColorKind::Background, order: 40 });
+        registry.register_builtin(
+            "bg",
+            UtilityDefinition::Color { kind: ColorKind::Background, order: 40 },
+        );
         registry.register_builtin(
             "text",
             UtilityDefinition::Color { kind: ColorKind::Text, order: 41 },
         );
-        registry
-            .register("border", UtilityDefinition::Color { kind: ColorKind::Border, order: 42 });
+        registry.register_builtin(
+            "border",
+            UtilityDefinition::Color { kind: ColorKind::Border, order: 42 },
+        );
         registry.register_builtin("rounded", UtilityDefinition::Radius { order: 50 });
         for (family, edge) in [
             ("rounded-s", SpacingEdge::Start),
@@ -1350,11 +1356,7 @@ fn descriptor_for(name: &str, definition: &UtilityDefinition) -> UtilityDescript
                         true,
                         ArbitraryPolicy::Allowed,
                     ),
-                    if operation.is_scale() {
-                        NegativePolicy::Unsupported
-                    } else {
-                        NegativePolicy::Allowed
-                    },
+                    NegativePolicy::Allowed,
                     ArbitraryPolicy::Allowed,
                     properties,
                     UtilityCategory::TransformsTransitions,
@@ -1818,5 +1820,25 @@ fn radius_properties(edge: SpacingEdge) -> Vec<CssProperty> {
             CssProperty::new("border-end-end-radius"),
             CssProperty::new("border-radius"),
         ],
+    }
+}
+
+#[cfg(test)]
+mod builtin_tests {
+    use super::{UtilityDefinition, UtilityRegistry};
+
+    #[test]
+    #[should_panic(expected = "duplicate built-in utility")]
+    fn duplicate_builtin_utility_panics() {
+        let mut registry = UtilityRegistry::new();
+        registry.register_builtin("p", UtilityDefinition::static_declaration("color", "red", 0));
+    }
+
+    #[test]
+    fn public_registration_still_replaces_builtins() {
+        let mut registry = UtilityRegistry::new();
+        let definition = UtilityDefinition::static_declaration("color", "red", 0);
+        registry.register("p", definition.clone());
+        assert_eq!(registry.get("p"), Some(&definition));
     }
 }
