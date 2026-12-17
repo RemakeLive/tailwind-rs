@@ -122,12 +122,10 @@ Because inlining copies declarations at each reference, the total number of inli
 When a custom class shares its name with a registered utility, the
 custom class takes precedence within that stylesheet.
 
-CSS Modules are transformed using the selector text supplied by the CSS module. Cross-file custom
-utility or custom-class resolution is not provided; projects requiring that behavior should keep
-composition local or wait for a future explicit registry/reference design.
-
-`@reference` is not required or interpreted by this release. Shared theme, utility, and variant
-references are a separate build-context feature and MUST NOT be assumed to work across files.
+CSS Modules use the selector text supplied by the host. To compose a custom class from
+another stylesheet, use [`@reference`](#cross-file-composition-with-reference) and supply
+the referenced stylesheets through the host adapter. Each entry has its own class registry.
+Theme tokens, utilities and variants still come from the compiler configuration.
 
 ## APIs
 

@@ -1,4 +1,4 @@
-# Proposed Cargo Workspace
+# Cargo workspace
 
 ## Workspace
 
@@ -14,6 +14,7 @@ crates/
   windrust-stylesheet/
   windrust-utilities/
   windrust-variants/
+  windrust-merge/
   windrust-compiler/
   windrust-introspect/
   windrust-compat/
@@ -27,9 +28,9 @@ crates/
   windrust-bench/
 ```
 
-Not every crate should be created immediately. Split only when boundaries are useful.
+The tree lists every member of the [Cargo workspace](../Cargo.toml).
 
-## Suggested responsibilities
+## Responsibilities
 
 ### `windrust-span`
 
@@ -84,6 +85,12 @@ Built-in utility registry and lowering.
 
 Built-in variant registry and transformations.
 
+### `windrust-merge`
+
+Merges conflicting utility classes within the same variant and importance scope. It uses
+the syntax, theme, utility registry and CSS IR crates to compare declaration coverage.
+Callers can merge a class list without running the compiler or loading a host adapter.
+
 ### `windrust-compiler`
 
 High-level compiler facade, caches, incremental indexes.
@@ -118,7 +125,7 @@ No compiler semantics.
 
 ### `windrust-wasm`
 
-WASM bindings for Deno/browser-compatible hosts when justified.
+WebAssembly bindings and conversions between JavaScript and Rust values.
 
 ### `windrust-protocol`
 
