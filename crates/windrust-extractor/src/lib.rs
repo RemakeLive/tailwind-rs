@@ -1,9 +1,10 @@
 //! Conservative static candidate extraction for template and class-helper source.
 //!
 //! This crate narrows the language-agnostic scanner to contexts where a candidate is statically
-//! visible: quoted `class`/`className` attributes and string literals inside known class helpers.
-//! It does not evaluate user code. The JavaScript parser checks helper calls in whole source
-//! units or in script blocks, leaving framework-specific markup to the template extractor.
+//! visible: quoted `class`/`className` attributes and framework template literals. The default
+//! `script-extraction` feature uses a JavaScript parser to extract known class helper calls and
+//! resolve Vue script-setup literals without evaluating user code. Disable default features for
+//! template and text extraction without a JavaScript parser.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -135,7 +136,8 @@ pub fn extract_with_mode(
     }
 }
 
-/// Extracts candidates from static class attributes and known class helper calls.
+/// Extracts candidates from static class attributes and, with `script-extraction`, known class
+/// helper calls.
 ///
 /// The result preserves scanner order and duplicate occurrences. Dynamic template strings and
 /// unrelated string literals are intentionally ignored.
@@ -152,7 +154,8 @@ pub fn extract(source: &str) -> Result<Vec<ExtractedCandidate<'_>>, ExtractionEr
 ///
 /// This supplements [`extract`] with Vue `:class`/`v-bind:class` literals, Svelte `class:`
 /// directives, and Astro `class:list` expressions. It deliberately does not evaluate bindings;
-/// only source literals and directive names are returned.
+/// only source literals and directive names are returned. The `script-extraction` feature also
+/// resolves class literals referenced from Vue's `<script setup>`.
 ///
 /// # Errors
 ///
@@ -166,27 +169,32 @@ pub fn extract_for_framework(
         .map_err(|_: SourceSizeError| ExtractionError::SourceTooLarge)?;
     let template = template_regions(source, framework);
     let mut ranges = template.classes;
-    let bindings: Vec<_> =
-        template.vue_bindings.iter().filter_map(|range| source.get(range.clone())).collect();
     for binding in &template.vue_bindings {
         ranges.extend(string_ranges(source.as_bytes(), binding.start, binding.end));
     }
 
     let mut candidates = Vec::new();
     let mut seen = BTreeSet::new();
-    for script in &template.scripts {
-        let Some(body) = source.get(script.body.clone()) else { continue };
-        collect_helpers(source, body, script.body.start, &mut candidates, &mut seen);
-        if script.setup && !bindings.is_empty() {
-            ranges.extend(
-                windrust_swc::vue_class_literal_ranges(body, bindings.iter().copied())
-                    .into_iter()
-                    .map(|range| script.body.start + range.start..script.body.start + range.end),
-            );
+    #[cfg(feature = "script-extraction")]
+    {
+        let bindings: Vec<_> =
+            template.vue_bindings.iter().filter_map(|range| source.get(range.clone())).collect();
+        for script in &template.scripts {
+            let Some(body) = source.get(script.body.clone()) else { continue };
+            collect_helpers(source, body, script.body.start, &mut candidates, &mut seen);
+            if script.setup && !bindings.is_empty() {
+                ranges.extend(
+                    windrust_swc::vue_class_literal_ranges(body, bindings.iter().copied())
+                        .into_iter()
+                        .map(|range| {
+                            script.body.start + range.start..script.body.start + range.end
+                        }),
+                );
+            }
         }
-    }
-    if template.scripts.is_empty() {
-        collect_helpers(source, source, 0, &mut candidates, &mut seen);
+        if template.scripts.is_empty() {
+            collect_helpers(source, source, 0, &mut candidates, &mut seen);
+        }
     }
 
     normalize_ranges(&mut ranges);
@@ -209,6 +217,7 @@ fn translate_span(span: Span, base: usize) -> Option<Span> {
     Span::new(base.checked_add(span.start())?, base.checked_add(span.end())?)
 }
 
+#[cfg(feature = "script-extraction")]
 fn collect_helpers<'a>(
     source: &'a str,
     fragment: &str,
@@ -247,9 +256,11 @@ fn normalize_ranges(ranges: &mut Vec<Range<usize>>) {
 struct TemplateRegions {
     classes: Vec<Range<usize>>,
     vue_bindings: Vec<Range<usize>>,
+    #[cfg(feature = "script-extraction")]
     scripts: Vec<ScriptRegion>,
 }
 
+#[cfg(feature = "script-extraction")]
 struct ScriptRegion {
     body: Range<usize>,
     setup: bool,
@@ -300,6 +311,8 @@ fn template_regions(source: &str, framework: Framework) -> TemplateRegions {
         let name = &bytes[start..end];
         let (tag_end, self_closing, setup) =
             read_attributes(source, end, closing, framework, &mut regions);
+        #[cfg(not(feature = "script-extraction"))]
+        let _ = setup;
         cursor = tag_end;
         if closing {
             if elements.last().is_some_and(|element| element.eq_ignore_ascii_case(name)) {
@@ -308,8 +321,9 @@ fn template_regions(source: &str, framework: Framework) -> TemplateRegions {
         } else if !self_closing {
             if let Some(close) = raw_element_close(name) {
                 let closing = close.find_at(source, cursor);
-                let body_end = closing.as_ref().map_or(bytes.len(), regex::Match::start);
+                #[cfg(feature = "script-extraction")]
                 if name.eq_ignore_ascii_case(b"script") {
+                    let body_end = closing.as_ref().map_or(bytes.len(), regex::Match::start);
                     regions.scripts.push(ScriptRegion {
                         body: cursor..body_end,
                         setup: framework == Framework::Vue && setup,
@@ -593,6 +607,7 @@ mod tests {
         assert_eq!(candidates, vec!["flex", "p-4"]);
     }
 
+    #[cfg(feature = "script-extraction")]
     #[test]
     fn extracts_known_helper_literals_without_evaluating_code() {
         let source = r#"
@@ -605,6 +620,7 @@ mod tests {
         assert_eq!(candidates, vec!["p-4", "bg-red-500", "rounded", "w-4"]);
     }
 
+    #[cfg(feature = "script-extraction")]
     #[test]
     fn text_extraction_ignores_unrelated_helper_arguments() {
         let source = r#"
@@ -614,6 +630,7 @@ mod tests {
         assert_eq!(raws(source), vec!["p-2", "p-6"]);
     }
 
+    #[cfg(feature = "script-extraction")]
     #[test]
     fn text_extraction_respects_shadowing_in_markup_script_blocks() {
         let source = r#"
@@ -686,6 +703,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "script-extraction")]
     #[test]
     fn preserves_known_helpers_in_standalone_jsx() {
         assert_eq!(raws(r#"const view = <div className={clsx("p-4")} />;"#), vec!["p-4"]);
@@ -712,6 +730,7 @@ mod tests {
         assert!(extract(source).expect("fixture fits").is_empty());
     }
 
+    #[cfg(feature = "script-extraction")]
     #[test]
     fn ignores_class_like_text_inside_comments() {
         let source = r#"
@@ -721,6 +740,22 @@ mod tests {
         "#;
 
         assert_eq!(raws(source), vec!["p-8"]);
+    }
+
+    #[cfg(not(feature = "script-extraction"))]
+    #[test]
+    fn template_literals_are_available_without_script_extraction() {
+        let source = r#"
+            <script setup>
+                const classes = 'p-4';
+                clsx('p-8');
+            </script>
+            <template><div :class="[classes, 'flex']" class="grid" /></template>
+        "#;
+        let candidates = extract_for_framework(source, Framework::Vue).expect("valid template");
+        let classes = candidates.iter().map(|candidate| candidate.raw()).collect::<Vec<_>>();
+
+        assert_eq!(classes, ["flex", "grid"]);
     }
 
     #[test]
@@ -737,6 +772,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "script-extraction")]
     #[test]
     fn resolves_vue_script_setup_constants_and_simple_helper_returns() {
         let source = r#"

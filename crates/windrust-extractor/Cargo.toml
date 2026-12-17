@@ -9,10 +9,14 @@ repository.workspace = true
 homepage.workspace = true
 readme.workspace = true
 
+[features]
+default = ["script-extraction"]
+script-extraction = ["dep:windrust-swc"]
+
 [dependencies]
 regex = "=1.13.1"
 windrust-scanner = { version = "0.1.0", path = "../windrust-scanner" }
-windrust-swc = { version = "0.1.0", path = "../windrust-swc" }
+windrust-swc = { version = "0.1.0", path = "../windrust-swc", optional = true }
 windrust-span = { version = "0.1.0", path = "../windrust-span" }
 
 [dev-dependencies]
